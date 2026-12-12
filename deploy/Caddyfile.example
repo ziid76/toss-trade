@@ -1,0 +1,5 @@
+# 도메인을 본인 것으로 바꾸세요. Caddy가 Let's Encrypt 인증서를 자동 발급·갱신합니다.
+# 전제: 도메인 A 레코드가 이 서버의 Elastic IP를 가리키고, 보안 그룹에서 80/443이 열려 있어야 합니다.
+toss.example.com {
+	reverse_proxy 127.0.0.1:8080
+}

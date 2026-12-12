@@ -1,0 +1,506 @@
+package main
+
+// 설정·상태·후보·판단·로그를 서버 로컬 JSON 파일에 저장합니다.
+// 모든 쓰기는 임시 파일 + rename으로 원자적으로 교체하고 권한 600을 적용합니다.
+// 토스 키(client_id/client_secret)는 이 서버 밖으로 나가지 않습니다.
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const tossAPIBase = "https://openapi.tossinvest.com"
+
+// 코드에 박힌 하드캡. 관리 화면 설정으로는 줄일 수만 있고 늘릴 수 없습니다.
+const (
+	hardBudgetCap      = 1000000 // 총 투입 한도 (원)
+	hardMaxTrades      = 6       // 하루 최대 진입 횟수
+	hardDailyLossLimit = 30000   // 하루 누적 실현손실 한도 (원)
+	takeProfitRate     = 0.02    // 익절 +2%
+	stopLossRate       = -0.012  // 손절 -1.2%
+	entryStart         = "09:10"
+	entryEnd           = "14:30"
+	forceCloseTime     = "15:15"
+	marketCloseTime    = "15:30"
+
+	decisionWaitSeconds  = 1200 // Muse 판단 대기 최대 20분
+	candidatesMaxAgeDays = 4    // 후보 목록 유효 기간(주말 포함)
+)
+
+var symbolRe = regexp.MustCompile(`^[0-9A-Z]{6}$`)
+var dateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+var proxyPathRe = regexp.MustCompile(`^/api/v1/[a-zA-Z0-9/_-]+$`)
+
+func defaultUniverse() []string {
+	return []string{"005930", "000660", "035420", "035720", "005380", "000270", "105560", "373220"}
+}
+
+func universeNames() map[string]string {
+	return map[string]string{
+		"005930": "삼성전자", "000660": "SK하이닉스", "035420": "NAVER",
+		"035720": "카카오", "005380": "현대차", "000270": "기아",
+		"105560": "KB금융", "373220": "LG에너지솔루션",
+	}
+}
+
+type TradingSettings struct {
+	Mode           string   `json:"mode"`
+	Budget         int64    `json:"budget"`
+	MaxTrades      int      `json:"max_trades"`
+	DailyLossLimit int64    `json:"daily_loss_limit"`
+	Universe       []string `json:"universe"`
+	RequireMuse    bool     `json:"require_muse"`
+}
+
+func defaultTrading() TradingSettings {
+	return TradingSettings{
+		Mode:           "off",
+		Budget:         hardBudgetCap,
+		MaxTrades:      hardMaxTrades,
+		DailyLossLimit: hardDailyLossLimit,
+		Universe:       defaultUniverse(),
+		RequireMuse:    true, // 기본은 Muse 판단 대기 ON
+	}
+}
+
+// 설정값을 하드캡 안으로 정규화합니다.
+func normalizeTrading(t TradingSettings) TradingSettings {
+	if t.Mode != "off" && t.Mode != "paper" && t.Mode != "live" {
+		t.Mode = "off"
+	}
+	if t.Budget < 0 {
+		t.Budget = 0
+	}
+	if t.Budget > hardBudgetCap {
+		t.Budget = hardBudgetCap
+	}
+	if t.MaxTrades < 0 {
+		t.MaxTrades = 0
+	}
+	if t.MaxTrades > hardMaxTrades {
+		t.MaxTrades = hardMaxTrades
+	}
+	if t.DailyLossLimit < 0 {
+		t.DailyLossLimit = 0
+	}
+	if t.DailyLossLimit > hardDailyLossLimit {
+		t.DailyLossLimit = hardDailyLossLimit
+	}
+	seen := map[string]bool{}
+	clean := []string{}
+	for _, s := range t.Universe {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if symbolRe.MatchString(s) && !seen[s] {
+			seen[s] = true
+			clean = append(clean, s)
+		}
+	}
+	if len(clean) == 0 {
+		clean = defaultUniverse()
+	}
+	t.Universe = clean
+	return t
+}
+
+type Config struct {
+	AdminPasswordHash string          `json:"admin_password_hash"`
+	ProxyToken        string          `json:"proxy_token"`
+	ClientID          string          `json:"client_id"`
+	ClientSecret      string          `json:"client_secret"`
+	Trading           TradingSettings `json:"trading"`
+	TradingSet        bool            `json:"trading_set"`
+}
+
+func (c *Config) settings() TradingSettings {
+	if !c.TradingSet {
+		return defaultTrading()
+	}
+	return normalizeTrading(c.Trading)
+}
+
+type Position struct {
+	Symbol     string  `json:"symbol"`
+	Qty        int64   `json:"qty"`
+	EntryPrice float64 `json:"entry_price"`
+	EntryTime  int64   `json:"entry_time"`
+	Date       string  `json:"date"`
+	Mode       string  `json:"mode"`
+	BuyOrderID string  `json:"buy_order_id,omitempty"`
+}
+
+type PendingOrder struct {
+	OrderID       string  `json:"order_id"`
+	Symbol        string  `json:"symbol"`
+	Side          string  `json:"side"`
+	Qty           int64   `json:"qty"`
+	Mode          string  `json:"mode"`
+	PlacedAt      int64   `json:"placed_at"`
+	Reason        string  `json:"reason"`
+	RefPrice      float64 `json:"ref_price"`
+	ClientOrderID string  `json:"client_order_id"`
+}
+
+type UnknownOrder struct {
+	Symbol        string  `json:"symbol"`
+	Side          string  `json:"side"`
+	Qty           int64   `json:"qty"`
+	PlacedAt      int64   `json:"placed_at"`
+	Reason        string  `json:"reason"`
+	RefPrice      float64 `json:"ref_price"`
+	ClientOrderID string  `json:"client_order_id"`
+}
+
+type PendingDecision struct {
+	ID        string  `json:"id"`
+	Symbol    string  `json:"symbol"`
+	Name      string  `json:"name"`
+	Price     float64 `json:"price"`
+	Momentum  float64 `json:"momentum"`
+	Avg30     float64 `json:"avg30"`
+	QtyEst    int64   `json:"qty_est"`
+	Mode      string  `json:"mode"`
+	CreatedAt int64   `json:"created_at"`
+	ExpiresAt int64   `json:"expires_at"`
+}
+
+type ApprovedDecision struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+	At     int64  `json:"at"`
+}
+
+type State struct {
+	Date            string                 `json:"date"`
+	Snapshots       map[string][][2]float64 `json:"snapshots"`
+	Position        *Position              `json:"position"`
+	Pending         *PendingOrder          `json:"pending"`
+	Unknown         *UnknownOrder          `json:"unknown"`
+	TradesToday     int                    `json:"trades_today"`
+	RealizedToday   float64                `json:"realized_today"`
+	ForceClose      bool                   `json:"force_close"`
+	Cooldown        map[string]int64       `json:"cooldown"`
+	AccountSeq      string                 `json:"account_seq"`
+	LastRun         int64                  `json:"last_run"`
+	LastBlock       string                 `json:"last_block"`
+	HaltedDate      string                 `json:"halted_date"`
+	AlertedDate     string                 `json:"alerted_date"`
+	PendingDecision *PendingDecision       `json:"pending_decision"`
+	Approved        *ApprovedDecision      `json:"approved_decision"`
+	LastDecisionID  string                 `json:"last_decision_id"`
+}
+
+func newState() *State {
+	return &State{
+		Snapshots: map[string][][2]float64{},
+		Cooldown:  map[string]int64{},
+	}
+}
+
+type Candidate struct {
+	Symbol string `json:"symbol"`
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+type CandidatesData struct {
+	Date       string      `json:"date"`
+	Candidates []Candidate `json:"candidates"`
+	ReceivedAt int64       `json:"received_at"`
+}
+
+type DecisionData struct {
+	DecisionID string `json:"decisionId"`
+	Action     string `json:"action"`
+	Reason     string `json:"reason"`
+	ReceivedAt int64  `json:"received_at"`
+}
+
+type tokenCache struct {
+	AccessToken string `json:"access_token"`
+	ExpiresAt   int64  `json:"expires_at"`
+}
+
+// store는 데이터 파일 접근을 직렬화합니다.
+type store struct {
+	dir string
+	mu  sync.Mutex
+}
+
+func newStore(dir string) (*store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &store{dir: dir}, nil
+}
+
+func (s *store) path(name string) string { return filepath.Join(s.dir, name) }
+
+// 원자적 쓰기: 임시 파일에 쓰고 rename. 권한 600.
+func writeJSONAtomic(path string, v interface{}) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func readJSON(path string, v interface{}) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return json.Unmarshal(data, v) == nil
+}
+
+func (s *store) loadConfig() *Config {
+	var cfg Config
+	if !readJSON(s.path("config.json"), &cfg) {
+		return nil
+	}
+	return &cfg
+}
+
+func (s *store) saveConfig(cfg *Config) error {
+	return writeJSONAtomic(s.path("config.json"), cfg)
+}
+
+func (s *store) loadState() *State {
+	st := newState()
+	readJSON(s.path("state.json"), st)
+	if st.Snapshots == nil {
+		st.Snapshots = map[string][][2]float64{}
+	}
+	if st.Cooldown == nil {
+		st.Cooldown = map[string]int64{}
+	}
+	return st
+}
+
+func (s *store) saveState(st *State) error {
+	return writeJSONAtomic(s.path("state.json"), st)
+}
+
+func (s *store) loadCandidates() *CandidatesData {
+	var c CandidatesData
+	if !readJSON(s.path("candidates.json"), &c) || len(c.Candidates) == 0 {
+		return nil
+	}
+	return &c
+}
+
+func (s *store) saveCandidates(c *CandidatesData) error {
+	return writeJSONAtomic(s.path("candidates.json"), c)
+}
+
+func (s *store) loadDecision() *DecisionData {
+	var d DecisionData
+	if !readJSON(s.path("decision.json"), &d) || d.Action == "" {
+		return nil
+	}
+	return &d
+}
+
+func (s *store) saveDecision(d *DecisionData) error {
+	return writeJSONAtomic(s.path("decision.json"), d)
+}
+
+func (s *store) clearDecision() { os.Remove(s.path("decision.json")) }
+
+func (s *store) loadToken() *tokenCache {
+	var t tokenCache
+	if !readJSON(s.path("token.json"), &t) || t.AccessToken == "" {
+		return nil
+	}
+	return &t
+}
+
+func (s *store) saveToken(t *tokenCache) {
+	writeJSONAtomic(s.path("token.json"), t)
+}
+
+func (s *store) clearToken() { os.Remove(s.path("token.json")) }
+
+// 후보 목록이 오늘 사용할 수 있는 상태인지. 날짜가 너무 오래됐으면 후보 없음으로 취급합니다.
+func candidatesActive(c *CandidatesData, today string) bool {
+	if c == nil || c.Date == "" {
+		return false
+	}
+	d, err1 := time.ParseInLocation("2006-01-02", c.Date, kst)
+	t, err2 := time.ParseInLocation("2006-01-02", today, kst)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	ageDays := t.Sub(d).Hours() / 24
+	return ageDays <= candidatesMaxAgeDays && ageDays >= -candidatesMaxAgeDays
+}
+
+// 실제 사용할 후보군: Muse 후보 목록이 유효할 때만 그 목록을 씁니다.
+// 후보가 없거나 만료됐으면 빈 목록을 반환해 진입하지 않습니다(고정 기본 후보군 폴백 없음).
+func (s *store) effectiveUniverse(today string) []string {
+	cand := s.loadCandidates()
+	if candidatesActive(cand, today) {
+		seen := map[string]bool{}
+		symbols := []string{}
+		for _, c := range cand.Candidates {
+			if symbolRe.MatchString(c.Symbol) && !seen[c.Symbol] {
+				seen[c.Symbol] = true
+				symbols = append(symbols, c.Symbol)
+			}
+		}
+		if len(symbols) > 0 {
+			return symbols
+		}
+	}
+	return []string{}
+}
+
+func (s *store) candidateNames() map[string]string {
+	names := universeNames()
+	if cand := s.loadCandidates(); cand != nil {
+		for _, c := range cand.Candidates {
+			if c.Name != "" {
+				names[c.Symbol] = c.Name
+			}
+		}
+	}
+	return names
+}
+
+func (s *store) symbolLabel(symbol string) string {
+	if name, ok := s.candidateNames()[symbol]; ok && name != "" {
+		return symbol + "(" + name + ")"
+	}
+	return symbol
+}
+
+// ---- 로그 ----
+
+func (s *store) engineLog(msg string) {
+	path := s.path("engine.log")
+	if info, err := os.Stat(path); err == nil && info.Size() > 1048576 {
+		lines := readLines(path)
+		if len(lines) > 1000 {
+			lines = lines[len(lines)-1000:]
+		}
+		os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	}
+	line := "[" + time.Now().In(kst).Format("2006-01-02 15:04:05") + "] " + msg + "\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	f.WriteString(line)
+	f.Close()
+}
+
+func readLines(path string) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	text := strings.TrimRight(string(data), "\n")
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+func (s *store) recentLogLines(n int) []string {
+	lines := readLines(s.path("engine.log"))
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	if lines == nil {
+		return []string{}
+	}
+	return lines
+}
+
+// ---- 비밀번호 해시 (표준 라이브러리만 사용: 솔트 + SHA-256 반복) ----
+
+const pwIterations = 200000
+
+func hashPassword(pw string) string {
+	salt := make([]byte, 16)
+	rand.Read(salt)
+	h := sha256.Sum256(append(salt, []byte(pw)...))
+	for i := 1; i < pwIterations; i++ {
+		h = sha256.Sum256(append(salt, h[:]...))
+	}
+	return fmt.Sprintf("sha256$%d$%s$%s", pwIterations, hex.EncodeToString(salt), hex.EncodeToString(h[:]))
+}
+
+func verifyPassword(pw, stored string) bool {
+	parts := strings.Split(stored, "$")
+	if len(parts) != 4 || parts[0] != "sha256" {
+		return false
+	}
+	iter, err := strconv.Atoi(parts[1])
+	if err != nil || iter <= 0 || iter > 10000000 {
+		return false
+	}
+	salt, err1 := hex.DecodeString(parts[2])
+	want, err2 := hex.DecodeString(parts[3])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	h := sha256.Sum256(append(salt, []byte(pw)...))
+	for i := 1; i < iter; i++ {
+		h = sha256.Sum256(append(salt, h[:]...))
+	}
+	return subtle.ConstantTimeCompare(h[:], want) == 1
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// 천 단위 구분 숫자 포맷 (PHP number_format 대응)
+func fmtNum(v float64) string {
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	intPart := int64(v + 0.5)
+	s := strconv.FormatInt(intPart, 10)
+	var out []byte
+	for i, c := range []byte(s) {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			out = append(out, ',')
+		}
+		out = append(out, c)
+	}
+	if neg {
+		return "-" + string(out)
+	}
+	return string(out)
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}

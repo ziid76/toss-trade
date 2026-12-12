@@ -1,0 +1,26 @@
+[Unit]
+Description=Toss Open API proxy and trading engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=toss
+Group=toss
+WorkingDirectory=/opt/toss-aws-server
+ExecStart=/opt/toss-aws-server/toss-server
+Environment=DATA_DIR=/var/lib/toss-aws-server
+Environment=BIND=127.0.0.1
+Environment=PORT=8080
+Restart=always
+RestartSec=5
+
+# 하드닝: 키가 저장되는 데이터 폴더 외에는 쓰기 금지
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/toss-aws-server
+
+[Install]
+WantedBy=multi-user.target
