@@ -60,6 +60,7 @@ var adminSessions = newSessionStore()
 func h(s string) string { return html.EscapeString(s) }
 
 func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	cfg := s.store.loadConfig()
 	if cfg == nil {
 		cfg = &Config{Trading: defaultTrading()}
@@ -133,6 +134,9 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 
 		case loggedIn && !s.validCSRF(r, sessionToken):
 			message = "요청이 만료됐습니다. 페이지를 새로고침한 뒤 다시 시도하세요."
+
+		case loggedIn && form.Has("gpt_action"):
+			message = s.store.gptAdmin(form)
 
 		// 키 저장 / 토큰 재생성
 		case loggedIn && form.Has("save"):
@@ -552,6 +556,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 		b.WriteString(`    </section>
   </div>
 
+  ` + s.store.gptPanel(csrf, st.PendingDecision) + `
   <section class="card">
     <div class="card-head">
       <h2 class="card-title">자동매매 엔진 설정</h2>

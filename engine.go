@@ -37,6 +37,9 @@ func (e *engine) processDecisionFile(st *State) {
 		return
 	}
 	pending := st.PendingDecision
+	if pending != nil && pending.ID == d.DecisionID && (d.Action == "approve" || d.Action == "reject") {
+		e.store.recordMuse(pending.ID, d.Action)
+	}
 	switch d.Action {
 	case "approve":
 		if pending != nil && d.DecisionID == pending.ID {
@@ -460,6 +463,7 @@ func (e *engine) tickLocked(source string) string {
 		addSymbol(st.PendingDecision.Symbol)
 	}
 	prices, times := e.fetchPrices(cfg, symbols)
+	e.store.markReviews(prices, nowUnix)
 	if len(symbols) > 0 && len(prices) == 0 {
 		e.store.saveState(st)
 		return "시세 조회 실패"
@@ -669,6 +673,14 @@ func (e *engine) tickLocked(source string) string {
 	// 4-1) Muse 판단 대기 중인 신호 처리
 	if st.PendingDecision != nil {
 		pd := st.PendingDecision
+		nowUnix = time.Now().Unix()
+		if nowUnix >= pd.ExpiresAt {
+			st.Cooldown[pd.Symbol] = nowUnix + 1200
+			st.PendingDecision, st.Approved = nil, nil
+			e.log("판단 만료: " + e.label(pd.Symbol))
+			e.store.saveState(st)
+			return "판단 만료"
+		}
 		if pd.Mode != mode {
 			e.log("모드가 바뀌어 판단 대기 신호를 취소합니다: " + e.label(pd.Symbol))
 			st.PendingDecision = nil
@@ -677,6 +689,19 @@ func (e *engine) tickLocked(source string) string {
 			return "모드 변경으로 대기 신호 취소"
 		}
 		approved := st.Approved != nil && st.Approved.ID == pd.ID
+		if !approved && set.RequireMuse {
+			e.store.startReview(*pd, nowUnix)
+			switch e.store.backupAction(pd, nowUnix) {
+			case "approve":
+				approved = true
+				e.log("GPT 백업 승인 반영 (" + mode + "): " + pd.Symbol)
+			case "reject":
+				st.PendingDecision, st.Approved = nil, nil
+				st.Cooldown[pd.Symbol] = nowUnix + 1800
+				e.store.saveState(st)
+				return "GPT 백업 거절"
+			}
+		}
 		if approved {
 			st.PendingDecision = nil
 			st.Approved = nil
@@ -706,18 +731,10 @@ func (e *engine) tickLocked(source string) string {
 				e.store.saveState(st)
 				return "승인 후 재검증 실패"
 			}
-			e.log(fmt.Sprintf("Muse 승인 신호 재검증 통과: %s 현재가 %s원", e.label(pd.Symbol), fmtNum(price)))
+			e.log(fmt.Sprintf("승인 신호 재검증 통과: %s 현재가 %s원", e.label(pd.Symbol), fmtNum(price)))
 			result := e.executeEntry(cfg, st, set, accountSeq, universe, pd.Symbol, price, mode, nowUnix)
 			e.store.saveState(st)
 			return result
-		}
-		if nowUnix > pd.ExpiresAt {
-			e.log("Muse 판단 타임아웃(20분)으로 진입하지 않습니다: " + e.label(pd.Symbol) +
-				" - 해당 종목 20분 쿨다운")
-			st.Cooldown[pd.Symbol] = nowUnix + 1200
-			st.PendingDecision = nil
-			e.store.saveState(st)
-			return "Muse 판단 타임아웃"
 		}
 		e.store.saveState(st)
 		remainMin := int64(math.Ceil(float64(pd.ExpiresAt-nowUnix) / 60))
@@ -809,7 +826,9 @@ func (e *engine) tickLocked(source string) string {
 			ExpiresAt: nowUnix + decisionWaitSeconds,
 		}
 		e.log("Muse 판단 대기 시작: " + e.label(best.symbol) + " (최대 20분, 승인 없으면 진입하지 않음)")
-		e.store.saveState(st)
+		if e.store.saveState(st) == nil {
+			e.store.startReview(*st.PendingDecision, nowUnix)
+		}
 		return "Muse 판단 대기 시작: " + e.label(best.symbol)
 	}
 
