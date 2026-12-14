@@ -1,0 +1,39 @@
+name: Deploy toss-aws-server to EC2
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-ec2
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Pull, test, build, install, and restart service
+        run: |
+          ssh -i ~/.ssh/deploy_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" '
+            set -e
+            export PATH="$PATH:/usr/local/go/bin"
+            cd ~/toss-trade
+            git pull --ff-only origin main
+            go test ./...
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o toss-server .
+            if [ -f /opt/toss-aws-server/toss-server ]; then
+              sudo cp /opt/toss-aws-server/toss-server /opt/toss-aws-server/toss-server.bak
+            fi
+            sudo install -m 755 toss-server /opt/toss-aws-server/toss-server
+            sudo systemctl restart toss-aws-server
+            sudo systemctl is-active toss-aws-server
+            sudo journalctl -u toss-aws-server -n 20 --no-pager
+          '
