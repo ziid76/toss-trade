@@ -3,7 +3,7 @@
 NAS PHP 패키지를 Go 단일 바이너리로 재작성한 버전입니다.
 표준 라이브러리만 사용하므로 외부 모듈 다운로드 없이 빌드됩니다.
 경로와 동작은 PHP 버전과 동일합니다(`/toss-proxy/proxy.php`, `candidates.php`,
-`state.php`, `decision.php`, `admin.php`). 엔진은 프로세스 안에서 1분마다
+`state.php`, `decision.php`, `admin.php`, `today.php`). 엔진은 프로세스 안에서 1분마다
 자동 실행되므로 별도 cron/스케줄러 등록이 필요 없습니다.
 
 구성: `인터넷 → Caddy(HTTPS 종료) → Go 서버(localhost:8080) → 토스 API`
@@ -89,7 +89,7 @@ Go가 없으면 패키지 매니저로 설치해 소스에서 빌드합니다(�
 - 로그 확인: `sudo journalctl -u toss-aws-server -f`
   엔진 로그 파일: `/var/lib/toss-aws-server/engine.log`
 - 데이터 파일: `/var/lib/toss-aws-server/` 아래 `config.json`(키 포함),
-  `state.json`, `candidates.json`, `decision.json`, `token.json` (모두 권한 600)
+  `state.json`, `trades.json`, `candidates.json`, `decision.json`, `token.json` (모두 권한 600)
 - 업데이트: 새 바이너리로 교체 후 `sudo systemctl restart toss-aws-server`
   데이터 폴더는 그대로 두면 설정·상태가 유지됩니다.
 - 백업: 데이터 폴더를 통째로 복사하면 됩니다. 키가 들어 있으니 보관에 주의하세요.
@@ -114,18 +114,56 @@ Go가 없으면 패키지 매니저로 설치해 소스에서 빌드합니다(�
   마이그레이션됩니다. 저장할 때도 `position`에 첫 포지션을 복사해 두어
   구버전 바이너리로 롤백해도 첫 포지션은 보입니다(나머지 포지션은 안 보이니 주의).
 
-### 재배포 방법
+### 재배포 방법 (로컬 → GitHub → AWS `git pull`)
 
-데이터 폴더(`/var/lib/toss-aws-server`)는 그대로 두면 설정·상태·후보가 유지됩니다.
+데이터 폴더(`/var/lib/toss-aws-server`)는 그대로 두면 설정·상태·후보·거래 이력이 유지됩니다.
 장 마감 후나 포지션이 없을 때 교체하는 것을 권장합니다.
 
+#### 1) 로컬 PC에서 변경 사항을 GitHub에 푸시
+
 ```bash
-# 서버에서 새 패키지를 푼 뒤
-cd toss-aws-server
+git status
+git add .
+git commit -m "업데이트 내용 요약"
+git push origin main
+```
+
+#### 2) AWS 서버에서 `git pull` 후 빌드·재시작
+
+서버에 저장소가 아직 없다면 최초 1회만 클론합니다:
+
+```bash
+git clone https://github.com/<계정>/<저장소>.git ~/toss-trade
+```
+
+이후 배포할 때마다 아래 순서로 실행합니다:
+
+```bash
+# 1. 최신 소스 받기
+cd ~/toss-trade
+git pull --ff-only origin main
+
+# 2. 테스트 및 바이너리 빌드
+go test ./...
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o toss-server .
+
+# 3. 기존 바이너리 백업(선택) 및 새 바이너리 교체 후 서비스 재시작
+sudo cp /opt/toss-aws-server/toss-server /opt/toss-aws-server/toss-server.bak
 sudo install -m 755 toss-server /opt/toss-aws-server/toss-server
 sudo systemctl restart toss-aws-server
+
+# 4. 기동 로그 확인
 sudo journalctl -u toss-aws-server -n 20 --no-pager
 ```
 
-관리 화면에서 보유 종목 수·투입 합계·잔여 한도가 표시되는지 확인하세요.
+> **참고**: `git pull` 시 로컬 수정 충돌이 나면 `git status`로 확인 후 필요 시 `git reset --hard origin/main`으로 원격 기준에 맞춥니다.
+
+#### 3) 배포 후 확인 및 롤백
+
+- 브라우저에서 `/toss-proxy/today.php` (퀀트 대시보드) 및 `/toss-proxy/admin.php` (관리 화면)가 정상 동작하는지 확인합니다.
+- 문제가 있으면 백업해 둔 바이너리로 즉시 되돌릴 수 있습니다:
+
+```bash
+sudo install -m 755 /opt/toss-aws-server/toss-server.bak /opt/toss-aws-server/toss-server
+sudo systemctl restart toss-aws-server
+```

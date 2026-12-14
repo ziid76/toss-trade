@@ -933,9 +933,9 @@ function renderTrades() {
     const sellLabel = isOpen ? '현재 평가' : '매도';
     const sellVal = isOpen
       ? (t.hasLivePrice ? fmtNum(t.currentPrice) + '원 (보유 중)' : '장중 시세 대기')
-      : `${fmtNum(t.sellPrice)}원`;
+      : fmtNum(t.sellPrice) + '원';
     const sellTime = isOpen ? '아직 매도하지 않음' : (t.sellTime || '-');
-    const pnlText = (isOpen && !t.hasLivePrice) ? '-' : `${fmtSignedNum(t.pnl)}원 (${fmtPct(t.returnRate)})`;
+    const pnlText = (isOpen && !t.hasLivePrice) ? '-' : (fmtSignedNum(t.pnl) + '원 (' + fmtPct(t.returnRate) + ')');
     return ` + "`" + `
       <div class="trade-card">
         <div class="trade-card-top">
