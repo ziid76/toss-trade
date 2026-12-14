@@ -318,10 +318,8 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	today := time.Now().In(kst).Format("2006-01-02")
 	names := s.store.candidateNames()
 
-	var position interface{}
-	if st.Position != nil {
-		p := st.Position
-		position = map[string]interface{}{
+	positionJSON := func(p *Position) map[string]interface{} {
+		return map[string]interface{}{
 			"symbol":     p.Symbol,
 			"name":       names[p.Symbol],
 			"qty":        p.Qty,
@@ -330,6 +328,15 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 			"date":       p.Date,
 			"mode":       p.Mode,
 		}
+	}
+	// positions: 전체 보유 목록(최대 3종목). position: 기존 대시보드 호환용 첫 포지션.
+	positions := []map[string]interface{}{}
+	for _, p := range st.positions() {
+		positions = append(positions, positionJSON(p))
+	}
+	var position interface{}
+	if len(positions) > 0 {
+		position = positions[0]
 	}
 
 	var pendingDecision interface{}
@@ -382,17 +389,19 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, 200, map[string]interface{}{
-		"ok":                   true,
-		"mode":                 set.Mode,
-		"requireMuseApproval":  set.RequireMuse,
-		"position":             position,
-		"pendingDecision":      pendingDecision,
-		"todayPnl":             todayPnl,
-		"tradesToday":          tradesToday,
-		"candidates":           candidates,
-		"universe":             s.store.effectiveUniverse(today),
-		"lastRunAt":            lastRunAt,
-		"recentLog":            s.store.recentLogLines(30),
+		"ok":                  true,
+		"mode":                set.Mode,
+		"requireMuseApproval": set.RequireMuse,
+		"position":            position,
+		"positions":           positions,
+		"maxPositions":        maxPositions,
+		"pendingDecision":     pendingDecision,
+		"todayPnl":            todayPnl,
+		"tradesToday":         tradesToday,
+		"candidates":          candidates,
+		"universe":            s.store.effectiveUniverse(today),
+		"lastRunAt":           lastRunAt,
+		"recentLog":           s.store.recentLogLines(30),
 	})
 }
 

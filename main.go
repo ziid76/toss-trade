@@ -15,12 +15,15 @@ import (
 
 var kst *time.Location
 
-func main() {
+func init() {
 	var err error
 	kst, err = time.LoadLocation("Asia/Seoul")
 	if err != nil {
 		kst = time.FixedZone("KST", 9*3600)
 	}
+}
+
+func main() {
 
 	dataDir := os.Getenv("DATA_DIR")
 	if dataDir == "" {

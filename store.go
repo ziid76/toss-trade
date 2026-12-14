@@ -24,8 +24,9 @@ const tossAPIBase = "https://openapi.tossinvest.com"
 
 // 코드에 박힌 하드캡. 관리 화면 설정으로는 줄일 수만 있고 늘릴 수 없습니다.
 const (
-	hardBudgetCap      = 1000000 // 총 투입 한도 (원)
+	hardBudgetCap      = 1000000 // 총 투입 한도 (원, 전 포지션 합산)
 	hardMaxTrades      = 6       // 하루 최대 진입 횟수
+	maxPositions       = 3       // 동시 보유 종목 수 상한
 	hardDailyLossLimit = 30000   // 하루 누적 실현손실 한도 (원)
 	takeProfitRate     = 0.02    // 익절 +2%
 	stopLossRate       = -0.012  // 손절 -1.2%
@@ -181,23 +182,27 @@ type ApprovedDecision struct {
 }
 
 type State struct {
-	Date            string                 `json:"date"`
-	Snapshots       map[string][][2]float64 `json:"snapshots"`
-	Position        *Position              `json:"position"`
-	Pending         *PendingOrder          `json:"pending"`
-	Unknown         *UnknownOrder          `json:"unknown"`
-	TradesToday     int                    `json:"trades_today"`
-	RealizedToday   float64                `json:"realized_today"`
-	ForceClose      bool                   `json:"force_close"`
-	Cooldown        map[string]int64       `json:"cooldown"`
-	AccountSeq      string                 `json:"account_seq"`
-	LastRun         int64                  `json:"last_run"`
-	LastBlock       string                 `json:"last_block"`
-	HaltedDate      string                 `json:"halted_date"`
-	AlertedDate     string                 `json:"alerted_date"`
-	PendingDecision *PendingDecision       `json:"pending_decision"`
-	Approved        *ApprovedDecision      `json:"approved_decision"`
-	LastDecisionID  string                 `json:"last_decision_id"`
+	Date      string                  `json:"date"`
+	Snapshots map[string][][2]float64 `json:"snapshots"`
+	// Positions가 실제 보유 목록입니다(최대 maxPositions종목).
+	Positions []*Position `json:"positions"`
+	// Position은 구버전 단일 포지션 상태 파일 호환용입니다.
+	// 읽을 때 Positions로 마이그레이션하고, 저장할 때는 첫 포지션을 복사해 둡니다.
+	Position        *Position         `json:"position"`
+	Pending         *PendingOrder     `json:"pending"`
+	Unknown         *UnknownOrder     `json:"unknown"`
+	TradesToday     int               `json:"trades_today"`
+	RealizedToday   float64           `json:"realized_today"`
+	ForceClose      bool              `json:"force_close"`
+	Cooldown        map[string]int64  `json:"cooldown"`
+	AccountSeq      string            `json:"account_seq"`
+	LastRun         int64             `json:"last_run"`
+	LastBlock       string            `json:"last_block"`
+	HaltedDate      string            `json:"halted_date"`
+	AlertedDate     string            `json:"alerted_date"`
+	PendingDecision *PendingDecision  `json:"pending_decision"`
+	Approved        *ApprovedDecision `json:"approved_decision"`
+	LastDecisionID  string            `json:"last_decision_id"`
 }
 
 func newState() *State {
@@ -205,6 +210,42 @@ func newState() *State {
 		Snapshots: map[string][][2]float64{},
 		Cooldown:  map[string]int64{},
 	}
+}
+
+// 보유 포지션 목록. 구버전 상태 파일(position만 있는 경우)도 여기서 흡수합니다.
+func (st *State) positions() []*Position {
+	if len(st.Positions) == 0 && st.Position != nil {
+		st.Positions = []*Position{st.Position}
+	}
+	return st.Positions
+}
+
+func (st *State) findPosition(symbol string) *Position {
+	for _, p := range st.positions() {
+		if p.Symbol == symbol {
+			return p
+		}
+	}
+	return nil
+}
+
+func (st *State) removePosition(symbol string) {
+	kept := st.positions()[:0]
+	for _, p := range st.positions() {
+		if p.Symbol != symbol {
+			kept = append(kept, p)
+		}
+	}
+	st.Positions = kept
+}
+
+// 전 포지션 투입액 합계 (진입가 × 수량). 총 한도 판정의 기준입니다.
+func (st *State) investedAmount() float64 {
+	total := 0.0
+	for _, p := range st.positions() {
+		total += p.EntryPrice * float64(p.Qty)
+	}
+	return total
 }
 
 type Candidate struct {
@@ -292,10 +333,18 @@ func (s *store) loadState() *State {
 	if st.Cooldown == nil {
 		st.Cooldown = map[string]int64{}
 	}
+	// 구버전 단일 포지션(position 필드만 있는 상태 파일)을 목록으로 마이그레이션
+	st.positions()
 	return st
 }
 
 func (s *store) saveState(st *State) error {
+	// 구버전 바이너리로 롤백해도 첫 포지션은 보이도록 position에 복사해 둡니다.
+	if pos := st.positions(); len(pos) > 0 {
+		st.Position = pos[0]
+	} else {
+		st.Position = nil
+	}
 	return writeJSONAtomic(s.path("state.json"), st)
 }
 

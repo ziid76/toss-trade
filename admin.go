@@ -340,8 +340,9 @@ code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
 		b.WriteString(`<hr>
   <h2>자동매매 엔진</h2>
   <p class="warn">기본값은 꺼짐입니다. 실거래는 실제 돈으로 주문이 나갑니다.
-  총 투입 한도 100만 원, 하루 최대 6회, 하루 손실 한도 -3만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
-  익절 +2%, 손절 -1.2%, 15:15 강제 청산, 신규 진입 09:10~14:30, 평일만 동작합니다.</p>
+  총 투입 한도 100만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 6회, 하루 손실 한도 -3만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
+  고가 종목 1주를 사고 남은 한도로 다른 종목에 추가 진입할 수 있습니다.
+  익절 +2%, 손절 -1.2%(포지션별), 15:15 전 포지션 강제 청산, 신규 진입 09:10~14:30, 평일만 동작합니다.</p>
   <form method="post">` + csrf + `
     <label>모드</label>
     <label style="font-weight:normal"><input type="radio" name="mode" value="off"` + checked(set.Mode == "off") + `> 꺼짐</label>
@@ -381,12 +382,16 @@ code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
   / 오늘 실현손익: ` + fmtNum(st.RealizedToday) + `원
   / 마지막 엔진 실행: ` + h(lastRun) + `</p>
 `)
-		if st.Position != nil {
-			p := st.Position
-			b.WriteString(`<p>보유: ` + h(s.store.symbolLabel(p.Symbol)) + ` ` + strconv.FormatInt(p.Qty, 10) + `주
+		if pos := st.positions(); len(pos) > 0 {
+			b.WriteString(`<p>보유 ` + strconv.Itoa(len(pos)) + `종목 / 투입 합계 ` +
+				fmtNum(st.investedAmount()) + `원 / 잔여 한도 ` +
+				fmtNum(float64(set.Budget)-st.investedAmount()) + `원</p><ul>`)
+			for _, p := range pos {
+				b.WriteString(`<li>` + h(s.store.symbolLabel(p.Symbol)) + ` ` + strconv.FormatInt(p.Qty, 10) + `주
     @ ` + fmtNum(p.EntryPrice) + `원 (` + h(p.Mode) + `, ` +
-				time.Unix(p.EntryTime, 0).In(kst).Format("15:04:05") + ` 진입)</p>
-`)
+					time.Unix(p.EntryTime, 0).In(kst).Format("15:04:05") + ` 진입)</li>`)
+			}
+			b.WriteString(`</ul>`)
 		} else {
 			b.WriteString(`<p>보유 포지션 없음</p>`)
 		}

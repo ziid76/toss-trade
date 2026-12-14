@@ -1,8 +1,9 @@
 package main
 
 // 자동매매 엔진. 서버 프로세스 안에서 1분마다 틱이 돕니다.
-// 안전 원칙: 기본 꺼짐, 총 투입 100만 원 하드캡, 한 종목만, 하루 거래/손실 제한,
-// 익절 +2% / 손절 -1.2% / 15:15 강제 청산(오버나잇 금지), 미체결·상태 불명 시 신규 주문 금지.
+// 안전 원칙: 기본 꺼짐, 총 투입 100만 원 하드캡(전 포지션 합산), 동시 보유 최대 3종목,
+// 하루 거래/손실 제한, 익절 +2% / 손절 -1.2%(포지션별) / 15:15 전 포지션 강제 청산(오버나잇 금지),
+// 미체결·상태 불명 시 신규 주문 금지. 고가 종목 1주를 사고 남은 한도로 다른 종목에 추가 진입할 수 있습니다.
 // 진입 신호 시 Muse 판단을 최대 20분 기다리며, 손절/익절/강제 청산은 판단과 무관하게 기계적으로 실행됩니다.
 
 import (
@@ -62,9 +63,13 @@ func (e *engine) processDecisionFile(st *State) {
 			e.log("Muse 거절 명령을 무시합니다(대기 중인 신호와 일치하지 않음, id=" + d.DecisionID + ").")
 		}
 	case "sell":
-		if st.Position != nil {
+		if pos := st.positions(); len(pos) > 0 {
 			st.ForceClose = true
-			msg := "Muse 명령 수신: 보유분 조기 청산 " + e.label(st.Position.Symbol)
+			labels := make([]string, 0, len(pos))
+			for _, p := range pos {
+				labels = append(labels, e.label(p.Symbol))
+			}
+			msg := "Muse 명령 수신: 보유분 전량 조기 청산 " + fmt.Sprintf("%v", labels)
 			if d.Reason != "" {
 				msg += " - " + d.Reason
 			}
@@ -91,24 +96,32 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 		e.log("매수 미체결 종료: " + e.label(symbol))
 		return
 	}
-	st.Position = &Position{
-		Symbol:     symbol,
-		Qty:        filledQty,
-		EntryPrice: avgPrice,
-		EntryTime:  time.Now().Unix(),
-		Date:       time.Now().In(kst).Format("2006-01-02"),
-		Mode:       mode,
-		BuyOrderID: orderID,
+	if existing := st.findPosition(symbol); existing != nil {
+		// 같은 종목 중복 진입은 진입 단계에서 막지만, 체결이 겹친 경우 평균단가로 합칩니다.
+		totalQty := existing.Qty + filledQty
+		existing.EntryPrice = (existing.EntryPrice*float64(existing.Qty) + avgPrice*float64(filledQty)) / float64(totalQty)
+		existing.Qty = totalQty
+	} else {
+		st.Positions = append(st.positions(), &Position{
+			Symbol:     symbol,
+			Qty:        filledQty,
+			EntryPrice: avgPrice,
+			EntryTime:  time.Now().Unix(),
+			Date:       time.Now().In(kst).Format("2006-01-02"),
+			Mode:       mode,
+			BuyOrderID: orderID,
+		})
 	}
 	st.TradesToday++
-	e.log(fmt.Sprintf("매수 체결: %s %d주 @ %s원 (오늘 %d번째 진입)",
-		e.label(symbol), filledQty, fmtNum(avgPrice), st.TradesToday))
+	e.log(fmt.Sprintf("매수 체결: %s %d주 @ %s원 (오늘 %d번째 진입, 보유 %d종목, 투입 합계 %s원)",
+		e.label(symbol), filledQty, fmtNum(avgPrice), st.TradesToday,
+		len(st.positions()), fmtNum(st.investedAmount())))
 }
 
-func (e *engine) finalizeSell(st *State, reason string, filledQty int64, avgPrice, commission, tax float64) {
-	pos := st.Position
+func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64, avgPrice, commission, tax float64) {
+	pos := st.findPosition(symbol)
 	if pos == nil {
-		e.log("매도 체결됐으나 포지션 기록이 없습니다. 수동 확인 필요.")
+		e.log("매도 체결됐으나 포지션 기록이 없습니다. 수동 확인 필요: " + e.label(symbol))
 		return
 	}
 	if filledQty <= 0 {
@@ -120,10 +133,13 @@ func (e *engine) finalizeSell(st *State, reason string, filledQty int64, avgPric
 	e.log(fmt.Sprintf("매도 체결(%s): %s %d주 @ %s원, 실현손익 %s원, 오늘 누적 %s원",
 		reason, e.label(pos.Symbol), filledQty, fmtNum(avgPrice), fmtNum(pnl), fmtNum(st.RealizedToday)))
 	if filledQty >= pos.Qty {
-		st.Position = nil
+		st.removePosition(pos.Symbol)
 		st.Cooldown[pos.Symbol] = time.Now().Unix() + 600
 	} else {
 		pos.Qty -= filledQty
+	}
+	if len(st.positions()) == 0 {
+		st.ForceClose = false
 	}
 }
 
@@ -165,7 +181,7 @@ func (e *engine) reconcilePending(cfg *Config, st *State, accountSeq string) boo
 		if pending.Side == "BUY" {
 			e.finalizeBuy(st, pending.Symbol, pending.Mode, pending.OrderID, filledQty, avgPrice)
 		} else {
-			e.finalizeSell(st, pending.Reason, filledQty, avgPrice, commission, tax)
+			e.finalizeSell(st, pending.Symbol, pending.Reason, filledQty, avgPrice, commission, tax)
 		}
 		st.Pending = nil
 		return false
@@ -206,15 +222,19 @@ func (e *engine) resolveUnknown(cfg *Config, st *State, accountSeq string) bool 
 		return true
 	}
 	heldQty := holdings[u.Symbol].Qty
-	if u.Side == "BUY" && st.Position == nil && heldQty >= float64(u.Qty) {
+	engineQty := int64(0)
+	if p := st.findPosition(u.Symbol); p != nil {
+		engineQty = p.Qty
+	}
+	if u.Side == "BUY" && heldQty >= float64(engineQty+u.Qty) {
 		e.log("상태 불명 매수가 체결된 것으로 추정합니다(보유 확인): " + e.label(u.Symbol))
 		e.finalizeBuy(st, u.Symbol, "live", "", u.Qty, u.RefPrice)
 		st.Unknown = nil
 		return false
 	}
-	if u.Side == "SELL" && st.Position != nil && heldQty <= 0 {
-		e.log("상태 불명 매도가 체결된 것으로 추정합니다(보유 없음): " + e.label(u.Symbol))
-		e.finalizeSell(st, u.Reason, u.Qty, u.RefPrice, 0, u.RefPrice*float64(u.Qty)*0.0015)
+	if u.Side == "SELL" && engineQty > 0 && heldQty <= float64(engineQty-u.Qty) {
+		e.log("상태 불명 매도가 체결된 것으로 추정합니다(보유 감소 확인): " + e.label(u.Symbol))
+		e.finalizeSell(st, u.Symbol, u.Reason, u.Qty, u.RefPrice, 0, u.RefPrice*float64(u.Qty)*0.0015)
 		st.Unknown = nil
 		return false
 	}
@@ -265,8 +285,8 @@ func (e *engine) tickLocked(source string) string {
 		st.TradesToday = 0
 		st.RealizedToday = 0
 		st.LastBlock = ""
-		if st.Position != nil {
-			e.log("경고: 전일 포지션이 남아 있습니다: " + e.label(st.Position.Symbol) +
+		for _, p := range st.positions() {
+			e.log("경고: 전일 포지션이 남아 있습니다: " + e.label(p.Symbol) +
 				" - 장 시작 후 즉시 청산을 시도합니다.")
 		}
 	}
@@ -280,7 +300,7 @@ func (e *engine) tickLocked(source string) string {
 		st.PendingDecision = nil
 		st.Approved = nil
 	}
-	hasPosition := st.Position != nil
+	hasPosition := len(st.positions()) > 0
 	if st.ForceClose && !hasPosition {
 		st.ForceClose = false
 	}
@@ -297,9 +317,12 @@ func (e *engine) tickLocked(source string) string {
 	}
 
 	accountSeq := ""
-	needAccount := mode == "live" ||
-		(hasPosition && st.Position.Mode == "live") ||
-		st.Pending != nil || st.Unknown != nil
+	needAccount := mode == "live" || st.Pending != nil || st.Unknown != nil
+	for _, p := range st.positions() {
+		if p.Mode == "live" {
+			needAccount = true
+		}
+	}
 	if needAccount {
 		accountSeq = e.accountSeq(cfg, st)
 		if accountSeq == "" {
@@ -328,8 +351,8 @@ func (e *engine) tickLocked(source string) string {
 		}
 		symbols = append(symbols, sym)
 	}
-	if st.Position != nil {
-		addSymbol(st.Position.Symbol)
+	for _, p := range st.positions() {
+		addSymbol(p.Symbol)
 	}
 	if st.PendingDecision != nil {
 		addSymbol(st.PendingDecision.Symbol)
@@ -353,104 +376,116 @@ func (e *engine) tickLocked(source string) string {
 		st.Snapshots[sym] = kept
 	}
 
-	// 3) 보유 포지션 청산 판단 (모드 꺼짐이어도 보유분은 관리)
-	if st.Position != nil {
-		pos := st.Position
-		price, ok := prices[pos.Symbol]
-		if !ok || price <= 0 {
-			e.log("보유 종목 현재가를 받지 못해 청산 판단을 보류합니다: " + e.label(pos.Symbol))
-			e.store.saveState(st)
-			return "보유 종목 시세 없음"
-		}
-		rate := (price - pos.EntryPrice) / pos.EntryPrice
-		reason := ""
-		switch {
-		case st.ForceClose:
-			reason = "수동 강제 청산"
-		case pos.Date != today && hm >= "09:00":
-			reason = "전일 포지션 청산"
-		case hm >= forceCloseTime && hm < marketCloseTime:
-			reason = "장 마감 전 강제 청산"
-		case rate >= takeProfitRate:
-			reason = "익절"
-		case rate <= stopLossRate:
-			reason = "손절"
-		}
+	// 3) 보유 포지션 청산 판단 (모드 꺼짐이어도 보유분은 관리).
+	// 익절/손절은 포지션별, 강제 청산·전일 청산은 전 포지션 대상입니다.
+	// 한 틱에 한 포지션만 청산하고, 청산할 게 없으면 잔여 한도로 추가 진입을 평가합니다.
+	if len(st.positions()) > 0 {
 		if hm >= marketCloseTime {
 			if st.AlertedDate != today {
-				e.log("경고: 장이 마감됐는데 포지션이 남아 있습니다: " + e.label(pos.Symbol) +
-					" 다음 거래일 장 시작 후 청산합니다.")
+				for _, pos := range st.positions() {
+					e.log("경고: 장이 마감됐는데 포지션이 남아 있습니다: " + e.label(pos.Symbol) +
+						" 다음 거래일 장 시작 후 청산합니다.")
+				}
 				st.AlertedDate = today
 			}
 			e.store.saveState(st)
 			return "장 마감 후 포지션 보유 중"
 		}
-		if reason == "" {
-			e.store.saveState(st)
-			return fmt.Sprintf("보유 중: %s 수익률 %+.2f%%", e.label(pos.Symbol), rate*100)
-		}
-		// 청산 실행
-		st.ForceClose = false
-		if pos.Mode == "paper" {
-			tax := price * float64(pos.Qty) * 0.0015
-			commission := price * float64(pos.Qty) * 0.00015
-			e.finalizeSell(st, reason+" (모의)", pos.Qty, price, commission, tax)
-			e.store.saveState(st)
-			return "모의 청산 완료"
-		}
-		open := e.fetchOpenOrders(cfg, accountSeq)
-		if open == nil {
-			e.store.saveState(st)
-			return "미체결 확인 실패로 청산 보류"
-		}
-		if len(open) > 0 {
-			e.blockLog(st, "미체결 주문이 있어 청산 주문을 보류합니다.")
-			e.store.saveState(st)
-			return "미체결 주문 존재"
-		}
-		holdings := e.fetchHoldings(cfg, accountSeq)
-		if holdings == nil {
-			e.store.saveState(st)
-			return "보유 확인 실패로 청산 보류"
-		}
-		heldQty := int64(holdings[pos.Symbol].Qty)
-		if heldQty <= 0 {
-			e.log("보유 내역에 종목이 없어 포지션 기록을 지웁니다(수동 매도 추정): " + e.label(pos.Symbol))
-			st.Position = nil
-			e.store.saveState(st)
-			return "포지션 기록 정리"
-		}
-		sellQty := pos.Qty
-		if heldQty < sellQty {
-			sellQty = heldQty
-		}
-		clientOrderID := newClientOrderID()
-		e.log(fmt.Sprintf("매도 주문(%s, 수익률 %+.2f%%): %s %d주 시장가",
-			reason, rate*100, e.label(pos.Symbol), sellQty))
-		orderID, result := e.placeMarketOrder(cfg, accountSeq, pos.Symbol, "SELL", sellQty, clientOrderID)
-		switch result {
-		case "ok":
-			st.Pending = &PendingOrder{
-				OrderID: orderID, Symbol: pos.Symbol, Side: "SELL", Qty: sellQty,
-				Mode: "live", PlacedAt: nowUnix, Reason: reason, RefPrice: price,
-				ClientOrderID: clientOrderID,
+		var closePos *Position
+		var closePrice, closeRate float64
+		closeReason := ""
+		for _, pos := range st.positions() {
+			price, ok := prices[pos.Symbol]
+			if !ok || price <= 0 {
+				e.blockLog(st, "보유 종목 현재가를 받지 못해 청산 판단을 보류합니다: "+e.label(pos.Symbol))
+				continue
 			}
-		case "unknown":
-			st.Unknown = &UnknownOrder{
-				Symbol: pos.Symbol, Side: "SELL", Qty: sellQty, PlacedAt: nowUnix,
-				Reason: reason, RefPrice: price, ClientOrderID: clientOrderID,
+			rate := (price - pos.EntryPrice) / pos.EntryPrice
+			reason := ""
+			switch {
+			case st.ForceClose:
+				reason = "수동 강제 청산"
+			case pos.Date != today && hm >= "09:00":
+				reason = "전일 포지션 청산"
+			case hm >= forceCloseTime && hm < marketCloseTime:
+				reason = "장 마감 전 강제 청산"
+			case rate >= takeProfitRate:
+				reason = "익절"
+			case rate <= stopLossRate:
+				reason = "손절"
 			}
-		default:
-			e.log("매도 주문이 거부됐습니다. 다음 실행에서 다시 시도합니다.")
+			if reason != "" {
+				closePos, closePrice, closeRate, closeReason = pos, price, rate, reason
+				break
+			}
 		}
-		e.store.saveState(st)
-		return "청산 주문 처리"
+		if closePos != nil {
+			pos, price, rate, reason := closePos, closePrice, closeRate, closeReason
+			if pos.Mode == "paper" {
+				tax := price * float64(pos.Qty) * 0.0015
+				commission := price * float64(pos.Qty) * 0.00015
+				e.finalizeSell(st, pos.Symbol, reason+" (모의)", pos.Qty, price, commission, tax)
+				e.store.saveState(st)
+				return "모의 청산 완료: " + e.label(pos.Symbol)
+			}
+			open := e.fetchOpenOrders(cfg, accountSeq)
+			if open == nil {
+				e.store.saveState(st)
+				return "미체결 확인 실패로 청산 보류"
+			}
+			if len(open) > 0 {
+				e.blockLog(st, "미체결 주문이 있어 청산 주문을 보류합니다.")
+				e.store.saveState(st)
+				return "미체결 주문 존재"
+			}
+			holdings := e.fetchHoldings(cfg, accountSeq)
+			if holdings == nil {
+				e.store.saveState(st)
+				return "보유 확인 실패로 청산 보류"
+			}
+			heldQty := int64(holdings[pos.Symbol].Qty)
+			if heldQty <= 0 {
+				e.log("보유 내역에 종목이 없어 포지션 기록을 지웁니다(수동 매도 추정): " + e.label(pos.Symbol))
+				st.removePosition(pos.Symbol)
+				if len(st.positions()) == 0 {
+					st.ForceClose = false
+				}
+				e.store.saveState(st)
+				return "포지션 기록 정리"
+			}
+			sellQty := pos.Qty
+			if heldQty < sellQty {
+				sellQty = heldQty
+			}
+			clientOrderID := newClientOrderID()
+			e.log(fmt.Sprintf("매도 주문(%s, 수익률 %+.2f%%): %s %d주 시장가",
+				reason, rate*100, e.label(pos.Symbol), sellQty))
+			orderID, result := e.placeMarketOrder(cfg, accountSeq, pos.Symbol, "SELL", sellQty, clientOrderID)
+			switch result {
+			case "ok":
+				st.Pending = &PendingOrder{
+					OrderID: orderID, Symbol: pos.Symbol, Side: "SELL", Qty: sellQty,
+					Mode: "live", PlacedAt: nowUnix, Reason: reason, RefPrice: price,
+					ClientOrderID: clientOrderID,
+				}
+			case "unknown":
+				st.Unknown = &UnknownOrder{
+					Symbol: pos.Symbol, Side: "SELL", Qty: sellQty, PlacedAt: nowUnix,
+					Reason: reason, RefPrice: price, ClientOrderID: clientOrderID,
+				}
+			default:
+				e.log("매도 주문이 거부됐습니다. 다음 실행에서 다시 시도합니다.")
+			}
+			e.store.saveState(st)
+			return "청산 주문 처리: " + e.label(pos.Symbol)
+		}
+		// 청산 조건 없음: 아래 진입 평가로 진행합니다(잔여 한도 추가 진입).
 	}
 
 	// 4) 신규 진입 판단
 	if mode == "off" {
 		e.store.saveState(st)
-		return "거래 꺼짐 (보유 없음)"
+		return "거래 꺼짐 (신규 진입 없음)"
 	}
 	if hm < entryStart || hm > entryEnd {
 		if st.PendingDecision != nil {
@@ -481,6 +516,18 @@ func (e *engine) tickLocked(source string) string {
 	if set.Budget <= 0 {
 		e.store.saveState(st)
 		return "투입 한도가 0원입니다."
+	}
+	if len(st.positions()) >= maxPositions {
+		e.blockLog(st, fmt.Sprintf("동시 보유 상한(%d종목)에 도달해 추가 진입하지 않습니다.", maxPositions))
+		e.store.saveState(st)
+		return "동시 보유 상한 도달"
+	}
+	// 잔여 한도 = 총 한도 - 현재 보유 투입액 합계. 이 금액 안에서만 추가 진입합니다.
+	remainingBudget := float64(set.Budget) - st.investedAmount()
+	if remainingBudget <= 0 {
+		e.blockLog(st, "잔여 투입 한도가 없어 추가 진입하지 않습니다. 투입 합계 "+fmtNum(st.investedAmount())+"원")
+		e.store.saveState(st)
+		return "잔여 한도 없음"
 	}
 
 	universe := e.store.effectiveUniverse(today)
@@ -586,6 +633,9 @@ func (e *engine) tickLocked(source string) string {
 		if !ok || price <= 0 {
 			continue
 		}
+		if st.findPosition(sym) != nil {
+			continue // 이미 보유 중인 종목은 중복 진입하지 않습니다
+		}
 		if until, exists := st.Cooldown[sym]; exists && until > nowUnix {
 			continue
 		}
@@ -623,14 +673,15 @@ func (e *engine) tickLocked(source string) string {
 		return "진입 신호 없음"
 	}
 
-	qtyEst := int64(math.Floor(float64(set.Budget) * 0.995 / best.price))
+	qtyEst := int64(math.Floor(remainingBudget * 0.995 / best.price))
 	if qtyEst < 1 {
-		e.blockLog(st, "신호 종목 가격이 투입 한도보다 비싸 진입하지 않습니다: "+e.label(best.symbol))
+		e.blockLog(st, "신호 종목 가격이 잔여 한도("+fmtNum(remainingBudget)+"원)보다 비싸 진입하지 않습니다: "+e.label(best.symbol))
 		e.store.saveState(st)
-		return "한도 초과 종목"
+		return "잔여 한도 초과 종목"
 	}
-	e.log(fmt.Sprintf("진입 신호: %s 현재가 %s원, 15분 모멘텀 %+.2f%%, 30분 평균 %s원",
-		e.label(best.symbol), fmtNum(best.price), best.momentum*100, fmtNum(best.avg30)))
+	e.log(fmt.Sprintf("진입 신호: %s 현재가 %s원, 15분 모멘텀 %+.2f%%, 30분 평균 %s원 (보유 %d종목, 잔여 한도 %s원)",
+		e.label(best.symbol), fmtNum(best.price), best.momentum*100, fmtNum(best.avg30),
+		len(st.positions()), fmtNum(remainingBudget)))
 
 	if set.RequireMuse {
 		names := e.store.candidateNames()
@@ -657,11 +708,19 @@ func (e *engine) tickLocked(source string) string {
 }
 
 // 진입 실행 (기계적 진입 또는 Muse 승인 후 재검증 통과 시). 호출자가 saveState 합니다.
+// 수량은 잔여 한도(총 한도 - 보유 투입액 합계) 안에서만 계산합니다.
 func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accountSeq string, universe []string, symbol string, price float64, mode string, nowUnix int64) string {
+	if st.findPosition(symbol) != nil {
+		return "이미 보유 중인 종목이라 중복 진입하지 않습니다: " + e.label(symbol)
+	}
+	if len(st.positions()) >= maxPositions {
+		return "동시 보유 상한 도달"
+	}
+	remainingBudget := float64(set.Budget) - st.investedAmount()
 	// 시장가 체결가가 신호 가격보다 높아져도 한도를 넘지 않도록 0.5% 버퍼를 둡니다.
-	qty := int64(math.Floor(float64(set.Budget) * 0.995 / price))
+	qty := int64(math.Floor(remainingBudget * 0.995 / price))
 	if qty < 1 {
-		return "한도 초과 종목"
+		return "잔여 한도 초과 종목"
 	}
 
 	if mode == "paper" {
@@ -683,9 +742,11 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	if holdings == nil {
 		return "보유 확인 실패로 진입 보류"
 	}
+	// 엔진이 관리하지 않는 후보 종목 보유(수동 매수 등)가 있으면 섞이지 않도록 진입을 막습니다.
+	// 엔진 보유 종목은 계좌에도 있는 것이 정상이라 제외합니다.
 	for _, sym := range universe {
-		if holdings[sym].Qty > 0 {
-			e.blockLog(st, "후보군 종목을 이미 보유 중이라 진입하지 않습니다: "+e.label(sym))
+		if holdings[sym].Qty > 0 && st.findPosition(sym) == nil {
+			e.blockLog(st, "엔진이 관리하지 않는 후보군 종목을 보유 중이라 진입하지 않습니다: "+e.label(sym))
 			return "기존 보유 종목 존재"
 		}
 	}
@@ -693,9 +754,9 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	if !ok {
 		return "매수가능금액 확인 실패로 진입 보류"
 	}
-	spendCap := math.Min(math.Floor(float64(set.Budget)*0.995), math.Floor(buyingPower*0.99))
+	spendCap := math.Min(math.Floor(remainingBudget*0.995), math.Floor(buyingPower*0.99))
 	qty = int64(math.Floor(spendCap / price))
-	if qty < 1 || float64(qty)*price > hardBudgetCap {
+	if qty < 1 || st.investedAmount()+float64(qty)*price > hardBudgetCap {
 		e.blockLog(st, "매수가능금액이 부족해 진입하지 않습니다. 매수가능 "+fmtNum(buyingPower)+"원")
 		return "매수가능금액 부족"
 	}
