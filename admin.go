@@ -261,43 +261,142 @@ func (s *server) renderAdmin(cfg *Config, loggedIn bool, sessionToken, message, 
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>토스 API 프록시 관리</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>토스 프록시 · 엔진 관리</title>
 <style>
-body{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;line-height:1.6}
-label{display:block;margin-top:16px;font-weight:600}
-input[type=text],input[type=password]{width:100%;padding:10px;box-sizing:border-box;margin-top:4px}
-button{margin-top:20px;padding:10px 18px;cursor:pointer}
-.msg{background:#eef6ee;border:1px solid #b7d8b7;padding:10px 14px;border-radius:8px}
-.warn{background:#fdf3e7;border:1px solid #ecd3ae;padding:10px 14px;border-radius:8px}
-code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
+:root{
+  --bg:#f3f5f9;
+  --card:#ffffff;
+  --line:#e5e7eb;
+  --line-soft:#f1f5f9;
+  --text:#0f172a;
+  --muted:#64748b;
+  --primary:#2563eb;
+  --primary-soft:#eff6ff;
+  --pos:#059669;
+  --pos-soft:#ecfdf5;
+  --neg:#e11d48;
+  --neg-soft:#fff1f2;
+  --warn:#d97706;
+  --warn-soft:#fffbeb;
+  --slate-soft:#f1f5f9;
+  --shadow:0 1px 3px rgba(15,23,42,.05),0 6px 18px rgba(15,23,42,.04);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Pretendard","Apple SD Gothic Neo","Malgun Gothic",sans-serif;-webkit-font-smoothing:antialiased;line-height:1.5}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1120px;margin:0 auto;padding:16px 14px 48px}
+@media(min-width:768px){.wrap{padding:24px 24px 64px}}
+
+/* Auth card */
+.auth-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.auth-card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:28px 24px;box-shadow:0 12px 32px rgba(15,23,42,.06)}
+.eyebrow{font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--primary);text-transform:uppercase;margin-bottom:6px}
+.auth-card h1{margin:0 0 8px;font-size:22px;font-weight:800;letter-spacing:-.02em}
+.auth-card p{margin:0 0 18px;color:var(--muted);font-size:14px}
+
+/* Topbar */
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:10px}
+.brand-dot{width:10px;height:10px;border-radius:999px;background:#94a3b8;flex-shrink:0}
+.brand-dot.live{background:var(--pos);box-shadow:0 0 0 4px rgba(5,150,105,.15)}
+.brand-dot.paper{background:var(--primary);box-shadow:0 0 0 4px rgba(37,99,235,.15)}
+.brand h1{margin:0;font-size:20px;font-weight:800;letter-spacing:-.02em}
+.brand-sub{font-size:12px;color:var(--muted);margin-top:2px}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid var(--line);background:var(--card);color:var(--text);text-decoration:none;cursor:pointer}
+.pill.mode-live{background:var(--pos-soft);color:var(--pos);border-color:#a7f3d0}
+.pill.mode-paper{background:var(--primary-soft);color:var(--primary);border-color:#bfdbfe}
+.pill.mode-off{background:var(--slate-soft);color:var(--muted)}
+.pill:hover{filter:brightness(.98)}
+
+/* Layout & Cards */
+.grid-2{display:grid;grid-template-columns:1fr;gap:16px;margin-bottom:16px}
+@media(min-width:920px){.grid-2{grid-template-columns:1fr 1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px}
+.grid-2 .card{margin-bottom:0}
+.card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
+.card-title{font-size:16px;font-weight:800;letter-spacing:-.01em;margin:0}
+.card-sub{font-size:12px;color:var(--muted)}
+
+/* Alerts */
+.msg{background:var(--pos-soft);color:#065f46;border:1px solid #a7f3d0;padding:12px 14px;border-radius:12px;font-size:13px;font-weight:600;margin-bottom:14px}
+.warn{background:var(--warn-soft);color:#92400e;border:1px solid #fde68a;padding:12px 14px;border-radius:12px;font-size:13px;margin-bottom:14px;line-height:1.5}
+code{word-break:break-all;background:var(--slate-soft);padding:3px 7px;border-radius:6px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+
+/* Forms */
+label.field{display:block;margin-top:14px;font-size:13px;font-weight:700;color:#334155}
+label.check{display:flex;align-items:flex-start;gap:8px;margin-top:10px;font-size:13px;color:var(--text);cursor:pointer}
+label.check input{margin-top:3px;flex-shrink:0}
+input[type=text],input[type=password],textarea{width:100%;padding:11px 13px;margin-top:6px;border:1px solid #d1d5db;border-radius:12px;font-size:14px;background:#fff;color:var(--text);font-family:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
+input[type=text]:focus,input[type=password]:focus,textarea:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+.form-grid{display:grid;grid-template-columns:1fr;gap:0 14px}
+@media(min-width:640px){.form-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.radio-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.radio-pill{display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border:1px solid var(--line);border-radius:12px;font-size:13px;font-weight:600;background:#fafbfd;cursor:pointer}
+
+.btn-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+button{padding:10px 16px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--text);font-size:13px;font-weight:700;cursor:pointer;font-family:inherit;transition:filter .15s}
+button:hover{filter:brightness(.97)}
+button.primary{background:var(--text);color:#fff;border-color:var(--text)}
+button.danger{background:var(--neg-soft);color:var(--neg);border-color:#fecdd3}
+button.warn-btn{background:var(--warn-soft);color:var(--warn);border-color:#fde68a}
+.btn-full{width:100%;padding:12px 16px;font-size:15px}
+
+/* Status items */
+.stat-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.stat-box{background:#fafbfd;border:1px solid var(--line-soft);border-radius:12px;padding:10px 12px}
+.stat-box span{display:block;font-size:11px;color:var(--muted);font-weight:600}
+.stat-box strong{display:block;font-size:14px;margin-top:2px}
+.list-clean{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--text)}
+.list-clean li{margin-bottom:4px}
+.sub-title{font-size:13px;font-weight:800;margin:14px 0 6px;color:#334155}
+pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:11.5px;line-height:1.5;overflow:auto;max-height:320px}
 </style>
 </head>
 <body>
-<h1>토스 API 프록시 관리</h1>
 `)
-	if message != "" {
-		b.WriteString(`<p class="msg">` + h(message) + `</p>`)
-	}
 
 	if cfg.AdminPasswordHash == "" {
+		b.WriteString(`<div class="auth-wrap"><div class="auth-card">
+  <div class="eyebrow">Initial Setup</div>
+  <h1>관리자 비밀번호 설정</h1>
+  <p>처음 실행입니다. 10자 이상의 관리자 비밀번호를 정해주세요.</p>`)
+		if message != "" {
+			b.WriteString(`<div class="msg">` + h(message) + `</div>`)
+		}
 		b.WriteString(`
-  <p>처음 실행입니다. 관리 화면 비밀번호를 정해주세요.</p>
   <form method="post">
-    <label>관리자 비밀번호 (10자 이상)</label>
-    <input type="password" name="password" required>
-    <button type="submit" name="set_password">설정하기</button>
+    <label class="field">관리자 비밀번호 (10자 이상)</label>
+    <input type="password" name="password" placeholder="10자 이상 입력" required autofocus>
+    <div class="btn-row"><button class="primary btn-full" type="submit" name="set_password" value="1">설정하기</button></div>
   </form>
-`)
+</div></div>`)
 	} else if !loggedIn {
+		b.WriteString(`<div class="auth-wrap"><div class="auth-card">
+  <div class="eyebrow">Quant Admin</div>
+  <h1>토스 프록시 · 엔진 관리</h1>
+  <p>API 키, 자동매매 설정 및 긴급 제어를 위해 로그인하세요.</p>`)
+		if message != "" {
+			b.WriteString(`<div class="warn">` + h(message) + `</div>`)
+		}
 		b.WriteString(`
   <form method="post">
-    <label>관리자 비밀번호</label>
-    <input type="password" name="password" required>
-    <button type="submit" name="login">로그인</button>
+    <label class="field">관리자 비밀번호</label>
+    <input type="password" name="password" placeholder="비밀번호 입력" required autofocus>
+    <div class="btn-row"><button class="primary btn-full" type="submit" name="login" value="1">로그인</button></div>
   </form>
-`)
+  <p style="margin:14px 0 0;text-align:center;font-size:13px"><a href="today" style="color:var(--muted);text-decoration:none">퀀트 대시보드 (today)</a></p>
+</div></div>`)
 	} else {
+		set := cfg.settings()
+		st := s.store.loadState()
+		modeText := "꺼짐"
+		if set.Mode == "paper" {
+			modeText = "모의투자"
+		} else if set.Mode == "live" {
+			modeText = "실거래"
+		}
 		csrf := `<input type="hidden" name="csrf" value="` + h(csrfToken(sessionToken)) + `">`
 		ip := publicIP()
 		if ip == "" {
@@ -311,101 +410,107 @@ code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
 		if cfg.ClientSecret != "" {
 			clientSecretPlaceholder = "저장됨 (바꿀 때만 입력)"
 		}
-		b.WriteString(`<p class="warn">토스증권 허용 IP에 등록할 이 서버 공인 IP: <code>` + h(ip) + `</code></p>
-  <form method="post">` + csrf + `
-    <label>client_id</label>
-    <input type="text" name="client_id" placeholder="` + h(clientIDPlaceholder) + `">
-    <label>client_secret</label>
-    <input type="password" name="client_secret" placeholder="` + h(clientSecretPlaceholder) + `">
-    <label><input type="checkbox" name="regen_token"> 프록시 토큰 새로 만들기 (기존 토큰 무효화)</label>
-    <button type="submit" name="save">저장</button>
-    <button type="submit" name="test">연결 테스트</button>
-  </form>
-`)
-		if testResult != "" {
-			b.WriteString(`<p class="msg">` + h(testResult) + `</p>`)
-		}
-		b.WriteString(`<label>프록시 토큰 (공간 연결 화면에 입력)</label>
-  <p><code>` + h(cfg.ProxyToken) + `</code></p>
-`)
-
-		set := cfg.settings()
-		st := s.store.loadState()
 		checked := func(cond bool) string {
 			if cond {
 				return " checked"
 			}
 			return ""
 		}
-		b.WriteString(`<hr>
-  <h2>자동매매 엔진</h2>
-  <p class="warn">기본값은 꺼짐입니다. 실거래는 실제 돈으로 주문이 나갑니다.
-  총 투입 한도 100만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 20회, 하루 손실 한도 -3만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
-  고가 종목 1주를 사고 남은 한도로 다른 종목에 추가 진입할 수 있습니다.
-  익절 +2%, 손절 -1.2%(포지션별), 15:15 전 포지션 강제 청산, 신규 진입 09:10~14:30, 평일만 동작합니다.</p>
-  <form method="post">` + csrf + `
-    <label>모드</label>
-    <label style="font-weight:normal"><input type="radio" name="mode" value="off"` + checked(set.Mode == "off") + `> 꺼짐</label>
-    <label style="font-weight:normal"><input type="radio" name="mode" value="paper"` + checked(set.Mode == "paper") + `> 모의 (실제 주문 없이 가상 체결)</label>
-    <label style="font-weight:normal"><input type="radio" name="mode" value="live"` + checked(set.Mode == "live") + `> 실거래</label>
-    <label style="font-weight:normal"><input type="checkbox" name="confirm_live" value="1">
-      실거래 위험을 확인했습니다. 원금 손실이 발생할 수 있음을 이해합니다.</label>
-    <label>총 투입 한도 (원, 최대 1,000,000)</label>
-    <input type="text" name="budget" value="` + strconv.FormatInt(set.Budget, 10) + `">
-    <label>하루 최대 진입 횟수 (최대 20)</label>
-    <input type="text" name="max_trades" value="` + strconv.Itoa(set.MaxTrades) + `">
-    <label>하루 누적 실현손실 한도 (원, 최대 30,000)</label>
-    <input type="text" name="daily_loss_limit" value="` + strconv.FormatInt(set.DailyLossLimit, 10) + `">
-    <label style="font-weight:normal"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
-      Muse 판단 없이 기계적 진입 (체크하지 않으면 진입 신호 시 Muse 승인을 최대 20분 기다리고, 승인 없으면 진입하지 않습니다)</label>
-    <label>참고용 종목 코드 (진입 후보는 Muse 후보 목록만 사용합니다. 후보가 없거나 만료되면 진입하지 않습니다)</label>
-    <textarea name="universe" rows="3" style="width:100%;box-sizing:border-box">` + h(strings.Join(set.Universe, ", ")) + `</textarea>
-    <button type="submit" name="save_trading">거래 설정 저장</button>
-  </form>
-  <form method="post">` + csrf + `
-    <button type="submit" name="kill">킬스위치: 지금 끄기</button>
-    <button type="submit" name="force_close">보유분 강제 청산 요청</button>
-    <button type="submit" name="run_engine">엔진 1회 실행</button>
-  </form>
+
+		b.WriteString(`<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot ` + h(set.Mode) + `"></span>
+      <div>
+        <h1>토스 프록시 · 엔진 관리</h1>
+        <div class="brand-sub">API 키 · 자동매매 설정 · 긴급 제어</div>
+      </div>
+    </div>
+    <div class="actions">
+      <span class="pill mode-` + h(set.Mode) + `">` + h(modeText) + `</span>
+      <a class="pill" href="today">퀀트 대시보드</a>
+      <a class="pill" href="?logout=1">로그아웃</a>
+    </div>
+  </header>
 `)
+		if message != "" {
+			b.WriteString(`<div class="msg">` + h(message) + `</div>`)
+		}
+		if testResult != "" {
+			b.WriteString(`<div class="msg">` + h(testResult) + `</div>`)
+		}
 		if engineResult != "" {
-			b.WriteString(`<p class="msg">엔진 실행 결과: ` + h(engineResult) + `</p>`)
+			b.WriteString(`<div class="msg">엔진 실행 결과: ` + h(engineResult) + `</div>`)
 		}
 
 		lastRun := "없음"
 		if st.LastRun > 0 {
 			lastRun = time.Unix(st.LastRun, 0).In(kst).Format("2006-01-02 15:04:05")
 		}
-		b.WriteString(`<h3>현재 상태</h3>
-  <p>모드: <strong>` + h(set.Mode) + `</strong>
-  / 오늘 진입: ` + strconv.Itoa(st.TradesToday) + `회
-  / 오늘 실현손익: ` + fmtNum(st.RealizedToday) + `원
-  / 마지막 엔진 실행: ` + h(lastRun) + `</p>
+
+		b.WriteString(`  <div class="grid-2">
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">API 키 · 프록시 토큰</h2>
+        <span class="card-sub">서버 공인 IP: <code>` + h(ip) + `</code></span>
+      </div>
+      <p class="warn" style="margin-top:0">토스증권 WTS → Open API 허용 IP에 위 공인 IP를 등록하세요.</p>
+      <form method="post">` + csrf + `
+        <label class="field">client_id</label>
+        <input type="text" name="client_id" placeholder="` + h(clientIDPlaceholder) + `">
+        <label class="field">client_secret</label>
+        <input type="password" name="client_secret" placeholder="` + h(clientSecretPlaceholder) + `">
+        <label class="check"><input type="checkbox" name="regen_token"> 프록시 토큰 새로 만들기 (기존 토큰 무효화)</label>
+        <div class="btn-row">
+          <button class="primary" type="submit" name="save" value="1">저장</button>
+          <button type="submit" name="test" value="1">연결 테스트</button>
+        </div>
+      </form>
+      <div class="sub-title">프록시 토큰 (공간 연결 화면에 입력)</div>
+      <div><code>` + h(cfg.ProxyToken) + `</code></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">현재 상태 · 긴급 제어</h2>
+        <span class="card-sub num">마지막 실행: ` + h(lastRun) + `</span>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-box"><span>현재 모드</span><strong>` + h(modeText) + `</strong></div>
+        <div class="stat-box"><span>오늘 진입</span><strong class="num">` + strconv.Itoa(st.TradesToday) + ` / ` + strconv.Itoa(set.MaxTrades) + `회</strong></div>
+        <div class="stat-box"><span>오늘 실현손익</span><strong class="num">` + fmtNum(st.RealizedToday) + `원</strong></div>
+        <div class="stat-box"><span>보유 / 잔여 한도</span><strong class="num">` + strconv.Itoa(len(st.positions())) + `종목 · ` + fmtNum(float64(set.Budget)-st.investedAmount()) + `원</strong></div>
+      </div>
+      <form method="post">` + csrf + `
+        <div class="btn-row" style="margin-top:0">
+          <button class="danger" type="submit" name="kill" value="1">킬스위치: 지금 끄기</button>
+          <button class="warn-btn" type="submit" name="force_close" value="1">보유분 강제 청산</button>
+          <button type="submit" name="run_engine" value="1">엔진 1회 실행</button>
+        </div>
+      </form>
 `)
 		if pos := st.positions(); len(pos) > 0 {
-			b.WriteString(`<p>보유 ` + strconv.Itoa(len(pos)) + `종목 / 투입 합계 ` +
-				fmtNum(st.investedAmount()) + `원 / 잔여 한도 ` +
-				fmtNum(float64(set.Budget)-st.investedAmount()) + `원</p><ul>`)
+			b.WriteString(`<div class="sub-title">보유 포지션 (투입 합계 ` + fmtNum(st.investedAmount()) + `원)</div><ul class="list-clean">`)
 			for _, p := range pos {
-				b.WriteString(`<li>` + h(s.store.symbolLabel(p.Symbol)) + ` ` + strconv.FormatInt(p.Qty, 10) + `주
-    @ ` + fmtNum(p.EntryPrice) + `원 (` + h(p.Mode) + `, ` +
+				b.WriteString(`<li class="num">` + h(s.store.symbolLabel(p.Symbol)) + ` ` + strconv.FormatInt(p.Qty, 10) + `주 @ ` +
+					fmtNum(p.EntryPrice) + `원 (` + h(p.Mode) + `, ` +
 					time.Unix(p.EntryTime, 0).In(kst).Format("15:04:05") + ` 진입)</li>`)
 			}
 			b.WriteString(`</ul>`)
 		} else {
-			b.WriteString(`<p>보유 포지션 없음</p>`)
+			b.WriteString(`<div class="sub-title">보유 포지션</div><p class="card-sub" style="margin:0">보유 포지션 없음</p>`)
 		}
 
-		b.WriteString(`<h3>Muse 후보 목록</h3>`)
+		b.WriteString(`<div class="sub-title">Muse 후보 목록</div>`)
 		if cand := s.store.loadCandidates(); cand != nil {
 			today := time.Now().In(kst).Format("2006-01-02")
-			status := "만료됨 (후보 없음, 진입하지 않음)"
+			status := "만료됨 (진입 안 함)"
 			if candidatesActive(cand, today) {
 				status = "사용 중"
 			}
-			b.WriteString(`<p>기준일 ` + h(cand.Date) + `, 수신 ` +
+			b.WriteString(`<p class="card-sub" style="margin:0">기준일 ` + h(cand.Date) + ` · 수신 ` +
 				time.Unix(cand.ReceivedAt, 0).In(kst).Format("2006-01-02 15:04:05") +
-				`, 상태: ` + status + `</p><ul>`)
+				` · ` + status + `</p><ul class="list-clean">`)
 			for _, c := range cand.Candidates {
 				line := h(c.Symbol)
 				if c.Name != "" {
@@ -418,28 +523,80 @@ code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
 			}
 			b.WriteString(`</ul>`)
 		} else {
-			b.WriteString(`<p>수신된 후보 목록 없음 (후보가 올 때까지 진입하지 않음)</p>`)
+			b.WriteString(`<p class="card-sub" style="margin:0">수신된 후보 목록 없음 (후보가 올 때까지 진입하지 않음)</p>`)
 		}
 
 		if st.PendingDecision != nil {
 			pd := st.PendingDecision
-			b.WriteString(`<p class="warn">Muse 판단 대기 중: ` + h(s.store.symbolLabel(pd.Symbol)) + `
+			b.WriteString(`<div class="warn" style="margin-top:12px;margin-bottom:0">Muse 판단 대기 중: ` + h(s.store.symbolLabel(pd.Symbol)) + `
     신호가 ` + fmtNum(pd.Price) + `원,
-    ` + time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05") + `까지 승인 없으면 진입하지 않습니다.</p>`)
+    ` + time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05") + `까지 승인 없으면 진입하지 않습니다.</div>`)
 		}
 		if st.Pending != nil {
-			b.WriteString(`<p>진행 중 주문: ` + h(st.Pending.Side) + ` ` +
+			b.WriteString(`<div class="msg" style="margin-top:12px;margin-bottom:0">진행 중 주문: ` + h(st.Pending.Side) + ` ` +
 				h(s.store.symbolLabel(st.Pending.Symbol)) + ` ` +
-				strconv.FormatInt(st.Pending.Qty, 10) + `주</p>`)
+				strconv.FormatInt(st.Pending.Qty, 10) + `주</div>`)
 		}
+		b.WriteString(`    </section>
+  </div>
 
-		b.WriteString(`<h3>최근 로그</h3>
-  <pre style="background:#f7f7f7;padding:12px;overflow:auto;font-size:12px;max-height:320px">`)
+  <section class="card">
+    <div class="card-head">
+      <h2 class="card-title">자동매매 엔진 설정</h2>
+      <span class="card-sub">하드캡 초과 설정은 자동 제한됩니다</span>
+    </div>
+    <p class="warn">기본값은 꺼짐입니다. 실거래는 실제 돈으로 주문이 나갑니다.
+    총 투입 한도 2,000만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 20회, 하루 손실 한도 -3만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
+    익절 +2%, 손절 -1.2%(포지션별), 15:15 전 포지션 강제 청산, 신규 진입 09:10~14:30, 평일만 동작합니다.</p>
+    <form method="post">` + csrf + `
+      <label class="field">모드</label>
+      <div class="radio-row">
+        <label class="radio-pill"><input type="radio" name="mode" value="off"` + checked(set.Mode == "off") + `> 꺼짐</label>
+        <label class="radio-pill"><input type="radio" name="mode" value="paper"` + checked(set.Mode == "paper") + `> 모의 (가상 체결)</label>
+        <label class="radio-pill"><input type="radio" name="mode" value="live"` + checked(set.Mode == "live") + `> 실거래</label>
+      </div>
+      <label class="check"><input type="checkbox" name="confirm_live" value="1">
+        실거래 위험을 확인했습니다. 원금 손실이 발생할 수 있음을 이해합니다.</label>
+
+      <div class="form-grid">
+        <div>
+          <label class="field">총 투입 한도 (원, 최대 20,000,000)</label>
+          <input type="text" class="num" name="budget" value="` + strconv.FormatInt(set.Budget, 10) + `">
+        </div>
+        <div>
+          <label class="field">하루 최대 진입 횟수 (최대 20)</label>
+          <input type="text" class="num" name="max_trades" value="` + strconv.Itoa(set.MaxTrades) + `">
+        </div>
+        <div>
+          <label class="field">하루 누적 실현손실 한도 (원, 최대 30,000)</label>
+          <input type="text" class="num" name="daily_loss_limit" value="` + strconv.FormatInt(set.DailyLossLimit, 10) + `">
+        </div>
+      </div>
+
+      <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
+        Muse 판단 없이 기계적 진입 (체크하지 않으면 진입 신호 시 Muse 승인을 최대 20분 기다리고, 승인 없으면 진입하지 않습니다)</label>
+
+      <label class="field">참고용 종목 코드 (진입 후보는 Muse 후보 목록만 사용)</label>
+      <textarea name="universe" rows="2">` + h(strings.Join(set.Universe, ", ")) + `</textarea>
+
+      <div class="btn-row">
+        <button class="primary" type="submit" name="save_trading" value="1">거래 설정 저장</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 class="card-title">최근 로그</h2>
+      <span class="card-sub">최근 50줄</span>
+    </div>
+    <pre class="logbox">`)
 		for _, line := range s.store.recentLogLines(50) {
 			b.WriteString(h(line) + "\n")
 		}
 		b.WriteString(`</pre>
-  <p><a href="today">퀀트 대시보드 (today)</a> · <a href="?logout=1">로그아웃</a></p>`)
+  </section>
+</div>`)
 	}
 	b.WriteString(`
 </body>

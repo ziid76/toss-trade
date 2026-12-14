@@ -55,6 +55,10 @@ func main() {
 		mux.HandleFunc(p.path+".php", p.fn)
 	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/toss-proxy/today", http.StatusFound)
+			return
+		}
 		http.NotFound(w, r)
 	})
 
