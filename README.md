@@ -167,3 +167,13 @@ sudo journalctl -u toss-aws-server -n 20 --no-pager
 sudo install -m 755 /opt/toss-aws-server/toss-server.bak /opt/toss-aws-server/toss-server
 sudo systemctl restart toss-aws-server
 ```
+
+### 과거 거래 로그(`engine.log`) → `trades.json` 1회성 복구
+
+업데이트 이전의 매수·매도 내역이 `engine.log`에 남아 있다면, 아래 두 가지 방법 중 하나로 `trades.json`에 복구할 수 있습니다(중복 방지 처리가 되어 있어 여러 번 실행해도 안전합니다).
+
+1. **관리 화면 버튼**: `/toss-proxy/admin` → **현재 상태 · 긴급 제어** 카드의 **`로그에서 거래이력 복구`** 버튼 클릭
+2. **서버 CLI 명령**:
+```bash
+sudo -u toss DATA_DIR=/var/lib/toss-aws-server /opt/toss-aws-server/toss-server -import-logs
+```

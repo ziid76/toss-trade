@@ -5,6 +5,8 @@ package main
 // 이 서버(localhost:8080)로 넘깁니다. 경로는 PHP 버전과 동일합니다.
 
 import (
+	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -24,6 +26,8 @@ func init() {
 }
 
 func main() {
+	importLogs := flag.Bool("import-logs", false, "기존 engine.log에서 매수/매도 거래 이력을 trades.json으로 복구하고 종료합니다.")
+	flag.Parse()
 
 	dataDir := os.Getenv("DATA_DIR")
 	if dataDir == "" {
@@ -32,6 +36,15 @@ func main() {
 	st, err := newStore(dataDir)
 	if err != nil {
 		log.Fatalf("데이터 폴더를 만들지 못했습니다: %v", err)
+	}
+	if *importLogs {
+		added, updated, skipped, impErr := importTradesFromLog(st)
+		if impErr != nil {
+			log.Fatalf("로그 복구 실패: %v", impErr)
+		}
+		fmt.Printf("로그 거래 이력 복구 완료: 신규 %d건 추가, %d건 갱신, %d건 중복 건너뜀 (데이터 폴더: %s)\n",
+			added, updated, skipped, dataDir)
+		return
 	}
 	toss := &tossClient{store: st}
 	eng := &engine{store: st, toss: toss}

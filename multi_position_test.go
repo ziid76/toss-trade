@@ -157,3 +157,46 @@ func TestTodayDashboardAndTradeRecords(t *testing.T) {
 		t.Fatalf("expected MaxTrades 8, got %d", normLow.MaxTrades)
 	}
 }
+
+// engine.log의 과거 매수/매도 로그를 trades.json으로 복구하고 중복 실행 시 건너뛰는지 검증합니다.
+func TestImportTradesFromLog(t *testing.T) {
+	dir := t.TempDir()
+	logContent := `[2026-12-10 09:20:03] 매수 체결: 005930(삼성전자) 2주 @ 180,000원 (오늘 1번째 진입, 보유 1종목, 투입 합계 360,000원)
+[2026-12-10 09:20:03] 모의 매수: 005930(삼성전자) 2주 (실제 주문 없음)
+[2026-12-10 10:15:10] 매도 체결(익절 (모의)): 005930(삼성전자) 2주 @ 183,600원, 실현손익 6,593원, 오늘 누적 6,593원
+[2026-12-11 09:30:00] 매수 체결: 000660(SK하이닉스) 1주 @ 200,000원 (오늘 1번째 진입, 보유 1종목, 투입 합계 200,000원)
+`
+	if err := os.WriteFile(filepath.Join(dir, "engine.log"), []byte(logContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, updated, skipped, err := importTradesFromLog(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added != 2 || updated != 0 || skipped != 0 {
+		t.Fatalf("unexpected import counts: added=%d updated=%d skipped=%d", added, updated, skipped)
+	}
+	trades := s.loadTrades()
+	if len(trades) != 2 {
+		t.Fatalf("expected 2 trades, got %d", len(trades))
+	}
+	if trades[0].Status != "CLOSED" || trades[0].Mode != "paper" || trades[0].PnL != 6593 {
+		t.Fatalf("unexpected first trade: %+v", trades[0])
+	}
+	if trades[1].Status != "OPEN" || trades[1].Mode != "live" || trades[1].Symbol != "000660" {
+		t.Fatalf("unexpected second trade: %+v", trades[1])
+	}
+
+	// 재실행 시 중복 추가되지 않아야 합니다.
+	added2, _, skipped2, err := importTradesFromLog(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added2 != 0 || skipped2 != 2 {
+		t.Fatalf("expected idempotent skip, got added=%d skipped=%d", added2, skipped2)
+	}
+}

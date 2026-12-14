@@ -226,6 +226,17 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		// 엔진 1회 수동 실행
 		case loggedIn && form.Has("run_engine"):
 			engineResult = s.engine.tick("admin")
+
+		// 기존 engine.log에서 과거 거래 이력 복구 (중복 방지)
+		case loggedIn && form.Has("import_logs"):
+			added, updated, skipped, impErr := importTradesFromLog(s.store)
+			if impErr != nil {
+				message = "로그 복구 실패: " + impErr.Error()
+			} else {
+				message = "로그 거래 이력 복구 완료: 신규 " + strconv.Itoa(added) +
+					"건 추가, " + strconv.Itoa(updated) + "건 갱신, " +
+					strconv.Itoa(skipped) + "건 중복 건너뜀"
+			}
 		}
 		// POST 후 최신 설정 다시 읽기
 		if fresh := s.store.loadConfig(); fresh != nil {
@@ -486,6 +497,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
           <button class="danger" type="submit" name="kill" value="1">킬스위치: 지금 끄기</button>
           <button class="warn-btn" type="submit" name="force_close" value="1">보유분 강제 청산</button>
           <button type="submit" name="run_engine" value="1">엔진 1회 실행</button>
+          <button type="submit" name="import_logs" value="1">로그에서 거래이력 복구</button>
         </div>
       </form>
 `)
