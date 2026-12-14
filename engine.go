@@ -605,8 +605,12 @@ func (e *engine) tickLocked(source string) string {
 		e.store.saveState(st)
 		return "오늘 진입 중단 상태"
 	}
-	if st.TradesToday >= set.MaxTrades {
-		e.blockLog(st, fmt.Sprintf("하루 최대 거래 횟수(%d회)에 도달해 진입하지 않습니다.", set.MaxTrades))
+	effectiveMaxTrades := set.MaxTrades
+	if effectiveMaxTrades > hardMaxTrades {
+		effectiveMaxTrades = hardMaxTrades
+	}
+	if st.TradesToday >= effectiveMaxTrades {
+		e.blockLog(st, fmt.Sprintf("하루 최대 거래 횟수(%d회)에 도달해 진입하지 않습니다.", effectiveMaxTrades))
 		e.store.saveState(st)
 		return "하루 거래 횟수 한도 도달"
 	}

@@ -74,7 +74,7 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			adminSessions.destroy(cookie.Value)
 		}
 		http.SetCookie(w, &http.Cookie{Name: "admin_session", Value: "", Path: "/toss-proxy/", MaxAge: -1})
-		http.Redirect(w, r, "admin.php", http.StatusFound)
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
 		return
 	}
 
@@ -340,7 +340,7 @@ code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
 		b.WriteString(`<hr>
   <h2>자동매매 엔진</h2>
   <p class="warn">기본값은 꺼짐입니다. 실거래는 실제 돈으로 주문이 나갑니다.
-  총 투입 한도 100만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 6회, 하루 손실 한도 -3만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
+  총 투입 한도 100만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 20회, 하루 손실 한도 -3만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
   고가 종목 1주를 사고 남은 한도로 다른 종목에 추가 진입할 수 있습니다.
   익절 +2%, 손절 -1.2%(포지션별), 15:15 전 포지션 강제 청산, 신규 진입 09:10~14:30, 평일만 동작합니다.</p>
   <form method="post">` + csrf + `
@@ -352,7 +352,7 @@ code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
       실거래 위험을 확인했습니다. 원금 손실이 발생할 수 있음을 이해합니다.</label>
     <label>총 투입 한도 (원, 최대 1,000,000)</label>
     <input type="text" name="budget" value="` + strconv.FormatInt(set.Budget, 10) + `">
-    <label>하루 최대 진입 횟수 (최대 6)</label>
+    <label>하루 최대 진입 횟수 (최대 20)</label>
     <input type="text" name="max_trades" value="` + strconv.Itoa(set.MaxTrades) + `">
     <label>하루 누적 실현손실 한도 (원, 최대 30,000)</label>
     <input type="text" name="daily_loss_limit" value="` + strconv.FormatInt(set.DailyLossLimit, 10) + `">
@@ -439,7 +439,7 @@ code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
 			b.WriteString(h(line) + "\n")
 		}
 		b.WriteString(`</pre>
-  <p><a href="today.php">퀀트 대시보드 (today.php)</a> · <a href="?logout=1">로그아웃</a></p>`)
+  <p><a href="today">퀀트 대시보드 (today)</a> · <a href="?logout=1">로그아웃</a></p>`)
 	}
 	b.WriteString(`
 </body>

@@ -138,4 +138,22 @@ func TestTodayDashboardAndTradeRecords(t *testing.T) {
 	if len(dash.Trades) != 2 {
 		t.Fatalf("unexpected trades: %+v", dash.Trades)
 	}
+
+	// 확장자 없는 /toss-proxy/today 경로 및 MaxTrades 상한(20) 검증
+	reqNoExt := httptest.NewRequest(http.MethodGet, "/toss-proxy/today?format=json", nil)
+	reqNoExt.Header.Set("X-Proxy-Token", "tok-123")
+	recNoExt := httptest.NewRecorder()
+	srv.handleToday(recNoExt, reqNoExt)
+	if recNoExt.Code != 200 {
+		t.Fatalf("expected 200 on extensionless route, got %d", recNoExt.Code)
+	}
+
+	normHigh := normalizeTrading(TradingSettings{Mode: "paper", Budget: hardBudgetCap, MaxTrades: 50})
+	if normHigh.MaxTrades != hardMaxTrades {
+		t.Fatalf("expected MaxTrades clamped to %d, got %d", hardMaxTrades, normHigh.MaxTrades)
+	}
+	normLow := normalizeTrading(TradingSettings{Mode: "paper", Budget: hardBudgetCap, MaxTrades: 8})
+	if normLow.MaxTrades != 8 {
+		t.Fatalf("expected MaxTrades 8, got %d", normLow.MaxTrades)
+	}
 }

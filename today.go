@@ -462,7 +462,7 @@ func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
 			adminSessions.destroy(cookie.Value)
 		}
 		http.SetCookie(w, &http.Cookie{Name: "admin_session", Value: "", Path: "/toss-proxy/", MaxAge: -1})
-		http.Redirect(w, r, "today.php", http.StatusFound)
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
 		return
 	}
 
@@ -494,7 +494,7 @@ func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
 					Secure:   secure,
 					MaxAge:   12 * 3600,
 				})
-				http.Redirect(w, r, "today.php", http.StatusFound)
+				http.Redirect(w, r, r.URL.Path, http.StatusFound)
 				return
 			}
 			loginErr = "비밀번호가 올바르지 않습니다."
@@ -551,7 +551,7 @@ button,.btn{display:block;width:100%;margin-top:16px;padding:12px 16px;border:no
 `)
 	if needsSetup {
 		b.WriteString(`  <p>아직 관리자 비밀번호가 설정되지 않았습니다. 먼저 관리 화면에서 비밀번호와 API 키를 설정해 주세요.</p>
-  <a class="btn" href="admin.php">관리 화면으로 이동</a>`)
+  <a class="btn" href="admin">관리 화면으로 이동</a>`)
 	} else {
 		b.WriteString(`  <p>보유 현황, 누적 수익률, 신호 및 매매 이력을 확인하려면 관리자 비밀번호로 로그인하세요.</p>`)
 		if errMsg != "" {
@@ -562,7 +562,7 @@ button,.btn{display:block;width:100%;margin-top:16px;padding:12px 16px;border:no
     <input id="pw" type="password" name="password" placeholder="비밀번호 입력" required autofocus>
     <button type="submit" name="login" value="1">대시보드 열기</button>
   </form>
-  <div class="sub"><a href="admin.php">설정 관리 (admin.php)</a></div>`)
+  <div class="sub"><a href="admin">설정 관리 (admin)</a></div>`)
 	}
 	b.WriteString(`
 </div>
@@ -718,7 +718,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     <div class="actions">
       <span id="modeBadge" class="pill mode-off">-</span>
       <button id="refreshBtn" class="pill" type="button">새로고침</button>
-      <a class="pill" href="admin.php">관리 설정</a>
+      <a class="pill" href="admin">관리 설정</a>
       <a class="pill" href="?logout=1">로그아웃</a>
     </div>
   </header>
@@ -1016,7 +1016,7 @@ async function refreshData() {
   const btn = document.getElementById('refreshBtn');
   btn.textContent = '갱신 중...';
   try {
-    const res = await fetch('today.php?format=json', {cache: 'no-store'});
+    const res = await fetch('today?format=json', {cache: 'no-store'});
     if (res.status === 401) {
       location.reload();
       return;

@@ -38,13 +38,22 @@ func main() {
 	srv := &server{store: st, toss: toss, engine: eng}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/toss-proxy/proxy.php", srv.handleProxy)
-	mux.HandleFunc("/toss-proxy/candidates.php", srv.handleCandidates)
-	mux.HandleFunc("/toss-proxy/decision.php", srv.handleDecision)
-	mux.HandleFunc("/toss-proxy/state.php", srv.handleState)
-	mux.HandleFunc("/toss-proxy/engine.php", srv.handleEngineRun)
-	mux.HandleFunc("/toss-proxy/admin.php", srv.handleAdmin)
-	mux.HandleFunc("/toss-proxy/today.php", srv.handleToday)
+	// 확장자 없는 경로와 기존 .php 호환 경로를 모두 지원합니다.
+	for _, p := range []struct {
+		path string
+		fn   http.HandlerFunc
+	}{
+		{"/toss-proxy/proxy", srv.handleProxy},
+		{"/toss-proxy/candidates", srv.handleCandidates},
+		{"/toss-proxy/decision", srv.handleDecision},
+		{"/toss-proxy/state", srv.handleState},
+		{"/toss-proxy/engine", srv.handleEngineRun},
+		{"/toss-proxy/admin", srv.handleAdmin},
+		{"/toss-proxy/today", srv.handleToday},
+	} {
+		mux.HandleFunc(p.path, p.fn)
+		mux.HandleFunc(p.path+".php", p.fn)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})

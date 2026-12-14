@@ -25,7 +25,7 @@ const tossAPIBase = "https://openapi.tossinvest.com"
 // 코드에 박힌 하드캡. 관리 화면 설정으로는 줄일 수만 있고 늘릴 수 없습니다.
 const (
 	hardBudgetCap      = 1000000 // 총 투입 한도 (원, 전 포지션 합산)
-	hardMaxTrades      = 6       // 하루 최대 진입 횟수
+	hardMaxTrades      = 20      // 하루 최대 진입 횟수
 	maxPositions       = 3       // 동시 보유 종목 수 상한
 	hardDailyLossLimit = 30000   // 하루 누적 실현손실 한도 (원)
 	takeProfitRate     = 0.02    // 익절 +2%
