@@ -3,13 +3,24 @@ package main
 import (
 	"fmt"
 	"net/url"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-var modelName = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,100}$`)
+var modelPresets = []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"}
+
+// Keep previously configured IDs selectable without accepting arbitrary new IDs.
+func (c gptSettings) choices() []string {
+	ids := slices.Clone(modelPresets)
+	for _, id := range append([]string{c.Model, c.BackupModel}, c.CompareModels...) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
 
 func (s *store) gptAdmin(f url.Values) string {
 	action := f.Get("gpt_action")
@@ -18,11 +29,17 @@ func (s *store) gptAdmin(f url.Values) string {
 		if c.Key == "" {
 			return "먼저 GPT 키를 저장하세요."
 		}
-		result := askGPT(gptHTTP, c, PendingDecision{Symbol: "000000", Price: 101, Avg30: 100, Momentum: 0.01, CreatedAt: time.Now().Unix()})
-		if result.Verdict == "error" {
-			return "GPT 연결 실패 · " + result.Reason
+		if id := f.Get("test_model"); id != "" {
+			if !slices.Contains(c.choices(), id) {
+				return "테스트 모델을 확인하세요."
+			}
+			c.Model = id
 		}
-		return "GPT 연결 및 응답 형식 확인 완료"
+		result, usage := askGPT(gptHTTP, c, PendingDecision{Price: 101, Avg30: 100, Momentum: 0.01})
+		if result.Verdict == "error" {
+			return c.Model + " 연결 실패 · " + result.Reason + " · " + usage.label()
+		}
+		return c.Model + " 연결 및 응답 형식 확인 완료 · " + usage.label()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -35,10 +52,27 @@ func (s *store) gptAdmin(f url.Values) string {
 			}
 			c.Key = key
 		}
-		c.Model = strings.TrimSpace(f.Get("gpt_model"))
+		options := c.choices()
+		c.Model = f.Get("gpt_model")
+		c.BackupModel = f.Get("backup_model")
+		if !slices.Contains(options, c.Model) || !slices.Contains(options, c.backupModel()) {
+			return "목록에서 모델을 선택하세요."
+		}
+		c.CompareModels = nil
+		for _, id := range f["compare_model"] {
+			if !slices.Contains(options, id) {
+				return "비교 모델을 확인하세요."
+			}
+			if id != c.Model && !slices.Contains(c.CompareModels, id) {
+				c.CompareModels = append(c.CompareModels, id)
+			}
+		}
+		if len(c.CompareModels) > 2 {
+			return "추가 비교 모델은 최대 2개입니다."
+		}
 		c.Mode = f.Get("gpt_mode")
 		wait, err := strconv.Atoi(f.Get("gpt_wait"))
-		if err != nil || wait < 60 || wait > 900 || !modelName.MatchString(c.Model) || (!c.backup() && c.Mode != "compare" && c.Mode != "off") {
+		if err != nil || wait < 60 || wait > 900 || (!c.backup() && c.Mode != "compare" && c.Mode != "off") {
 			return "모델, 작동 방식과 대기 시간(60~900초)을 확인하세요."
 		}
 		if c.Mode != "off" && c.Key == "" {
@@ -88,65 +122,171 @@ func (s *store) gptAdmin(f url.Values) string {
 	return "GPT 설정 저장 완료 · 새 신호부터 적용됩니다."
 }
 
+func modelOptions(ids []string, chosen string) string {
+	var b strings.Builder
+	for _, id := range ids {
+		selected := ""
+		if id == chosen {
+			selected = " selected"
+		}
+		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, h(id), selected, h(id))
+	}
+	return b.String()
+}
+
 func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 	c := s.gptSettings()
-	status := "미등록"
+	status := "키 미등록"
 	if c.Key != "" {
-		status = "등록됨"
+		status = "키 등록됨"
 	}
+	ids := c.choices()
 	var b strings.Builder
-	fmt.Fprintf(&b, `<section class="card"><h2 class="card-title">GPT 비교 및 백업</h2>
- <p>OpenAI API 키 · %s</p>
- <form method="post">%s
- <label class="field">API 키 (비우면 기존 키 유지)</label>
- <input type="password" name="gpt_key" autocomplete="new-password" placeholder="sk-…">
- <label class="field">모델</label><input type="text" name="gpt_model" value="%s">
- <label class="field">작동 방식</label><select name="gpt_mode">`, status, csrf, h(c.Model))
-	for _, opt := range [][2]string{{"off", "꺼짐 · Muse만"}, {"compare", "A/B 비교 · Muse만 반영"}, {"backup", "Muse 무응답 시 GPT 호출"}, {"both", "A/B 비교 + 무응답 시 백업"}} {
+	fmt.Fprintf(&b, `<section class="card ai">
+ <div class="card-head"><h2 class="card-title">GPT 비교 및 백업</h2><span class="ai-badge">%s</span></div>
+ <form method="post" id="ai-settings">%s
+ <div class="ai-grid">
+ <label class="field">OpenAI API 키<input type="password" name="gpt_key" autocomplete="new-password" placeholder="변경할 때만 입력"></label>
+ <label class="field">작동 방식<select name="gpt_mode">`, status, csrf)
+	for _, opt := range [][2]string{{"off", "꺼짐 · Muse만"}, {"compare", "장중 비교만"}, {"backup", "Muse 무응답 시 백업만"}, {"both", "장중 비교 + 백업"}} {
 		selected := ""
 		if opt[0] == c.Mode {
 			selected = " selected"
 		}
 		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, opt[0], selected, opt[1])
 	}
-	fmt.Fprintf(&b, `</select><label class="field">Muse 응답 대기 (초)</label><input type="number" min="60" max="900" name="gpt_wait" value="%d">
- <p class="card-sub">기계적 진입이 꺼져 있어야 합니다. 비교 시 즉시, 백업만 선택하면 대기 후 신호 수치를 OpenAI에 전송합니다. API 비용이 발생합니다. 설정 변경 시 이전 GPT 의견은 사용할 수 없습니다.</p>
- <div class="btn-row"><button class="primary" name="gpt_action" value="save">GPT 설정 저장</button></div></form>
- <form method="post">%s<div class="btn-row"><button name="gpt_action" value="test">저장된 키 연결 테스트 (유료 호출)</button>
- <button name="gpt_action" value="delete" onclick="return confirm('GPT 키를 삭제하고 기능을 끌까요?')">키 삭제</button></div></form>
- <p class="warn">백업은 모의투자에서 자동 반영합니다. 실거래는 GPT 찬성 시 새로고침 후 직접 승인하세요. 다음 틱 전에 도착한 Muse 판단이 우선합니다.</p>`, c.Wait, csrf)
+	fmt.Fprintf(&b, `</select></label>
+ <label class="field">Muse 대기 시간 (초)<input type="number" required min="60" max="900" name="gpt_wait" value="%d"></label>
+ </div>
+ <div class="ai-block">
+ <div class="ai-grid">
+ <label class="field">장중 시그널 평가<select name="gpt_model">%s</select></label>
+ <label class="field">Muse 무응답 백업<select name="backup_model"><option value="">장중 평가 모델과 동일</option>%s</select></label>
+ <div class="ai-tip">백업 판단은 지정한 모델 하나만 사용합니다. 다른 모델의 결과는 비교용입니다.</div>
+ </div>
+ <fieldset><legend>장중 추가 비교 모델 · 최대 2개</legend><div class="ai-picks">`, c.Wait, modelOptions(ids, c.Model), modelOptions(ids, c.BackupModel))
+	for _, id := range ids {
+		checked := ""
+		if slices.Contains(c.CompareModels, id) {
+			checked = " checked"
+		}
+		fmt.Fprintf(&b, `<label><input type="checkbox" name="compare_model" value="%s"%s>%s</label>`, h(id), checked, h(id))
+	}
+	b.WriteString(`</div></fieldset>
+ <p id="ai-count" class="card-sub" aria-live="polite">모델별로 API 요금이 발생하며 같은 모델은 한 번만 호출합니다.</p>
+ </div><div class="ai-actions"><button class="primary" name="gpt_action" value="save">GPT 설정 저장</button><span class="card-sub">저장하면 이전 신호의 GPT 의견은 백업에 사용할 수 없습니다.</span></div></form>`)
+	fmt.Fprintf(&b, `<form method="post" class="ai-block ai-tools">%s
+ <label class="field">연결 테스트 모델<select name="test_model">%s</select></label>
+ <button name="gpt_action" value="test">저장된 키 테스트 · 유료</button>
+ <button class="danger" name="gpt_action" value="delete" onclick="return confirm('GPT 키를 삭제하고 기능을 끌까요?')">키 삭제</button></form>
+ <p class="ai-note">기계적 진입을 끈 상태에서 동작합니다. 모의투자는 백업을 자동 반영하며 실거래 백업에는 관리자 승인이 필요합니다. Muse 응답이 우선합니다.</p>
+ <script>
+ (()=>{
+ const f=document.getElementById('ai-settings'), field=n=>f.elements.namedItem(n).value;
+ function update(){
+ const mode=field('gpt_mode'),main=field('gpt_model'),backup=field('backup_model')||main;
+ const comparison=mode==='both'||mode==='compare';
+ const models=new Set(comparison?[main]:[]);
+ const boxes=Array.from(f.querySelectorAll('[name=compare_model]'));
+ for(const box of boxes){
+ if(box.value===main)box.checked=false;
+ box.disabled=box.value===main;
+ if(comparison&&box.checked)models.add(box.value);
+ }
+ if(mode==='both'||mode==='backup')models.add(backup);
+ const count=boxes.filter(x=>x.checked).length;
+ const msg=count>2?'추가 모델을 2개까지만 선택하세요.':mode==='off'?'GPT 호출이 꺼져 있습니다.':(mode==='backup'?'Muse 무응답 시 ':'신호 발생 즉시 ')+models.size+'개 모델 호출 · 같은 모델은 한 번만 호출합니다.';
+ document.getElementById('ai-count').textContent=msg;
+ f.querySelector('button').disabled=count>2;
+ }
+ f.addEventListener('change',update);update();
+ })();
+ </script>`, csrf, modelOptions(ids, c.Model))
 	rows := s.comparisons()
 	if p != nil {
 		r := rows.find(p.ID)
 		if p.Mode == "live" && c.ready(p, r, time.Now().Unix()) && r.Human == "" {
-			fmt.Fprintf(&b, `<form method="post">%s<input type="hidden" name="signal" value="%s"><p>실거래 검토 · %s · 신호가 %s원 · 예상 %d주 · GPT %s</p><p>%s</p><div class="btn-row">`, csrf, h(p.ID), h(p.Symbol), fmtNum(p.Price), p.QtyEst, h(r.Verdict), h(r.Reason))
+			fmt.Fprintf(&b, `<form method="post">%s<input type="hidden" name="signal" value="%s"><p>실거래 검토 · %s · 신호가 %s원 · 예상 %d주 · %s %s</p><p>%s</p><div class="btn-row">`, csrf, h(p.ID), h(p.Symbol), fmtNum(p.Price), p.QtyEst, h(r.Model), h(verdictLabel(r.Verdict)), h(r.Reason))
 			if r.Verdict == "approve" {
 				b.WriteString(`<button name="gpt_action" value="approve" onclick="return confirm('실제 매수 진입을 승인할까요?')">실거래 매수 승인</button>`)
 			}
 			b.WriteString(`<button name="gpt_action" value="reject">백업 거절</button></div></form>`)
 		}
 	}
-	total, agree := 0, 0
+	b.WriteString(`</section><section class="card ai"><div class="card-head"><h2 class="card-title">장중 시그널 비교</h2><span class="card-sub">최근 10개 신호</span></div>`)
+	if len(rows) == 0 {
+		return b.String() + `<div class="ai-tip">아직 평가한 신호가 없습니다. 장중 비교를 켜면 모델별 판단과 근거가 표시됩니다.</div></section>`
+	}
+	type metric struct{ calls, paired, agree, errors int }
+	stats := map[string]*metric{}
+	var names []string
+	var sum tokenUsage
+	measured := 0
 	for _, r := range rows {
-		if r.Muse != "" && (r.Verdict == "approve" || r.Verdict == "reject") {
-			total++
-			if r.Muse == r.Verdict {
-				agree++
+		for _, v := range r.reviews() {
+			if stats[v.Model] == nil {
+				names = append(names, v.Model)
+				stats[v.Model] = &metric{}
+			}
+			m := stats[v.Model]
+			m.calls++
+			if v.Verdict == "error" {
+				m.errors++
+			}
+			if r.Muse != "" && (v.Verdict == "approve" || v.Verdict == "reject") {
+				m.paired++
+				if v.Verdict == r.Muse {
+					m.agree++
+				}
+			}
+			if u := v.Usage; u != nil {
+				measured++
+				sum.Input += u.Input
+				sum.Output += u.Output
+				sum.Details.Reasoning += u.Details.Reasoning
 			}
 		}
 	}
-	fmt.Fprintf(&b, `<div class="sub-title">Muse와 GPT 일치 %d / 공동 판단 %d건 · 최근 10건</div><ul class="list-clean">`, agree, total)
+	b.WriteString(`<div class="ai-stats">`)
+	for _, id := range names {
+		m := stats[id]
+		fmt.Fprintf(&b, `<div><strong>%s</strong><br>Muse 일치 %d / 공동 판단 %d건<br>요청 %d건 · 오류 %d건</div>`, h(id), m.agree, m.paired, m.calls, m.errors)
+	}
+	b.WriteString("</div>")
+	if measured > 0 {
+		fmt.Fprintf(&b, `<p class="card-sub">보관 신호 중 사용량 확인 %d건 합계 · %s · 연결 테스트 제외</p>`, measured, sum.label())
+	}
 	for i := len(rows) - 1; i >= 0 && i >= len(rows)-10; i-- {
 		r := rows[i]
-		muse := r.Muse
-		if muse == "" {
-			muse = "응답 없음"
+		muse := "응답 없음"
+		if r.Muse != "" {
+			muse = verdictLabel(r.Muse)
 		}
 		outcome := "관측 전 또는 시세 없음"
 		if r.ObservedAt > 0 && r.SignalPrice > 0 {
-			outcome = fmt.Sprintf("신호 %d초 후 %+.2f%%", (r.ObservedAt - r.Created), (r.LaterPrice/r.SignalPrice-1)*100)
+			outcome = fmt.Sprintf("신호 %d초 후 %+.2f%%", r.ObservedAt-r.Created, (r.LaterPrice/r.SignalPrice-1)*100)
 		}
-		fmt.Fprintf(&b, "<li>%s · %s (%s) · Muse %s · GPT %s (%s) %s · %s<br>%s</li>", time.Unix(r.Created, 0).In(kst).Format("01/02 15:04"), h(r.Symbol), h(r.Mode), h(muse), h(r.Verdict), h(r.Model), h(r.Used), outcome, h(r.Reason))
+		open := ""
+		if i == len(rows)-1 {
+			open = " open"
+		}
+		fmt.Fprintf(&b, `<details class="ai-result"%s><summary>%s · %s (%s) · Muse %s <span class="card-sub">%s %s</span></summary>`, open, time.Unix(r.Created, 0).In(kst).Format("01/02 15:04"), h(r.Symbol), h(r.Mode), h(muse), outcome, h(r.Used))
+		for _, v := range r.reviews() {
+			role := ""
+			if v.Model != "" && v.Model == r.BackupModel {
+				role = " · 백업"
+			}
+			fmt.Fprintf(&b, `<div class="ai-row"><strong>%s%s</strong><span class="ai-badge" data-v="%s">%s</span><div>%s<div class="card-sub">%s</div></div></div>`, h(v.Model), role, h(v.Verdict), h(verdictLabel(v.Verdict)), h(v.Reason), v.Usage.label())
+		}
+		b.WriteString("</details>")
 	}
-	return b.String() + "</ul></section>"
+	return b.String() + "</section>"
+}
+
+func (r comparison) reviews() []modelReview {
+	return append([]modelReview{{Model: r.Model, opinion: r.opinion, Usage: r.Usage}}, r.Observers...)
+}
+
+func verdictLabel(v string) string {
+	return map[string]string{"approve": "찬성", "reject": "거절", "abstain": "유보", "pending": "분석 중", "error": "오류"}[v]
 }

@@ -5,22 +5,49 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
 
 type gptSettings struct {
 	Key, Model, Mode, Revision string
+	BackupModel                string
+	CompareModels              []string
 	Wait                       int
 }
 
 func (s *store) gptSettings() gptSettings {
 	var c gptSettings
 	if !readJSON(s.path("gpt.json"), &c) {
-		return gptSettings{Mode: "off", Model: "gpt-4.1-mini", Wait: 180}
+		return gptSettings{Mode: "off", Model: "gpt-6-luna", Wait: 180}
 	}
 	return c
+}
+func (c gptSettings) backupModel() string {
+	if c.BackupModel != "" {
+		return c.BackupModel
+	}
+	return c.Model
+}
+
+// The first result is the only one eligible for backup. No voting or failover
+// between models, even if an observer finishes earlier.
+func (c gptSettings) reviewModels() []string {
+	var ids []string
+	if c.backup() {
+		ids = append(ids, c.backupModel())
+	}
+	if c.Mode == "compare" || c.Mode == "both" {
+		for _, id := range append([]string{c.Model}, c.CompareModels...) {
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
 }
 func (c gptSettings) backup() bool { return c.Mode == "backup" || c.Mode == "both" }
 func (c gptSettings) due(p *PendingDecision, now int64) bool {
@@ -31,7 +58,15 @@ type opinion struct {
 	Verdict string
 	Reason  string
 }
+type modelReview struct {
+	Model string
+	Usage *tokenUsage `json:",omitempty"`
+	opinion
+}
 type comparison struct {
+	Observers                                     []modelReview `json:",omitempty"`
+	BackupModel                                   string        `json:",omitempty"`
+	Usage                                         *tokenUsage   `json:",omitempty"`
 	SignalPrice, LaterPrice                       float64
 	ObservedAt                                    int64
 	Human                                         string
@@ -67,36 +102,67 @@ func (s *store) saveComparisons(rows comparisons) bool {
 
 var gptHTTP = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func askGPT(client *http.Client, c gptSettings, p PendingDecision) opinion {
+type tokenUsage struct {
+	Input   int `json:"input_tokens"`
+	Output  int `json:"output_tokens"`
+	Details struct {
+		Reasoning int `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+func (u *tokenUsage) label() string {
+	if u == nil {
+		return "토큰 정보 없음"
+	}
+	label := fmt.Sprintf("입력 %d · 출력 %d 토큰", u.Input, u.Output)
+	if u.Details.Reasoning > 0 {
+		label += fmt.Sprintf(" (추론 %d 포함)", u.Details.Reasoning)
+	}
+	return label
+}
+
+func askGPT(client *http.Client, c gptSettings, p PendingDecision) (opinion, *tokenUsage) {
 	fail := opinion{"error", "응답 검증 실패"}
-	input, err := json.Marshal(map[string]any{"symbol": p.Symbol, "price": p.Price, "momentum_ratio": p.Momentum, "avg30": p.Avg30, "signal_unix": p.CreatedAt})
+	if p.Price <= 0 || p.Avg30 <= 0 || math.IsInf(p.Avg30, 0) {
+		return opinion{"error", "시세 데이터 오류"}, nil
+	}
+	// Round only the model input. Order checks continue using the original quotes.
+	pct := func(ratio float64) float64 { return math.Round(ratio*100000) / 1000 }
+	input, err := json.Marshal(map[string]float64{"momentum_pct": pct(p.Momentum), "vs_avg30_pct": pct(p.Price/p.Avg30 - 1)})
 	if err != nil {
-		return fail
+		return fail, nil
 	}
 	schema := json.RawMessage(`{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","reject","abstain"]},"reason":{"type":"string"}},"required":["verdict","reason"],"additionalProperties":false}`)
-	body, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"model": c.Model, "store": false, "max_output_tokens": 400,
-		"instructions": "단기 모멘텀 신호의 추세 지속 근거와 과열 위험을 비교 평가한다. 제공된 수치만 사용하고 뉴스나 거래량을 추측하지 않는다. 근거가 충분하면 approve, 위험이 우세하면 reject, 판단 불충분이면 abstain. 이유를 한국어 한 문장으로 작성한다.",
+		"instructions": "모멘텀과 30분 평균가 대비 등락률(%)만 평가. 추세 지속 우세 approve, 과열 우세 reject, 근거 부족 abstain. 이유는 한국어 한 문장.",
 		"input":        string(input), "text": map[string]any{"format": map[string]any{"name": "review", "type": "json_schema", "strict": true, "schema": schema}},
-	})
+	}
+	switch c.Model {
+	case "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol":
+		payload["reasoning"] = map[string]string{"effort": "low"}
+		payload["max_output_tokens"] = 1024
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
-		return fail
+		return fail, nil
 	}
 	req, err := http.NewRequest("POST", "https://api.openai.com/v1/responses", bytes.NewReader(body))
 	if err != nil {
-		return fail
+		return fail, nil
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Key)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return opinion{"error", "연결 실패 또는 시간 초과"}
+		return opinion{"error", "연결 실패 또는 시간 초과"}, nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return opinion{"error", fmt.Sprintf("HTTP %d", resp.StatusCode)}
+		return opinion{"error", fmt.Sprintf("HTTP %d", resp.StatusCode)}, nil
 	}
 	var out struct {
+		Usage  *tokenUsage
 		Status string
 		Output []struct {
 			Type    string
@@ -104,8 +170,11 @@ func askGPT(client *http.Client, c gptSettings, p PendingDecision) opinion {
 		}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil || json.Unmarshal(data, &out) != nil || out.Status != "completed" {
-		return fail
+	if err != nil || json.Unmarshal(data, &out) != nil {
+		return fail, nil
+	}
+	if out.Status != "completed" {
+		return fail, out.Usage
 	}
 	var result opinion
 	for _, item := range out.Output {
@@ -113,17 +182,17 @@ func askGPT(client *http.Client, c gptSettings, p PendingDecision) opinion {
 			continue
 		}
 		if item.Type != "message" || len(item.Content) != 1 || item.Content[0].Type != "output_text" || result.Verdict != "" {
-			return fail
+			return fail, out.Usage
 		}
 		if json.Unmarshal([]byte(item.Content[0].Text), &result) != nil {
-			return fail
+			return fail, out.Usage
 		}
 	}
 	if strings.TrimSpace(result.Reason) == "" || (result.Verdict != "approve" && result.Verdict != "reject" && result.Verdict != "abstain") {
-		return fail
+		return fail, out.Usage
 	}
 	result.Reason = truncateRunes(result.Reason, 250)
-	return result
+	return result, out.Usage
 }
 
 // Called under store.mu. Persist the reservation before starting network I/O.
@@ -136,24 +205,50 @@ func (s *store) startReview(p PendingDecision, now int64) {
 	if rows.find(p.ID) != nil {
 		return
 	}
-	rows = append(rows, comparison{ID: p.ID, Symbol: p.Symbol, SignalPrice: p.Price, Created: p.CreatedAt, Mode: p.Mode, Model: c.Model, Revision: c.Revision, opinion: opinion{"pending", "분석 중"}})
+	models := c.reviewModels()
+	pending := opinion{"pending", "분석 중"}
+	entry := comparison{ID: p.ID, Symbol: p.Symbol, SignalPrice: p.Price, Created: p.CreatedAt, Mode: p.Mode, Model: models[0], Revision: c.Revision, opinion: pending}
+	if c.backup() {
+		entry.BackupModel = entry.Model
+	}
+	for _, id := range models[1:] {
+		entry.Observers = append(entry.Observers, modelReview{Model: id, opinion: pending})
+	}
+	rows = append(rows, entry)
 	if !s.saveComparisons(rows) {
 		return
 	}
 	client := gptHTTP
-	go func() {
-		result := askGPT(client, c, p)
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		rows := s.comparisons()
-		if row := rows.find(p.ID); row != nil {
-			if s.gptSettings().Revision != c.Revision {
-				result = opinion{"error", "설정 변경으로 취소"}
-			}
-			row.opinion = result
-			s.saveComparisons(rows)
+	for _, id := range models {
+		request := c
+		request.Model = id
+		go s.runReview(client, request, p)
+	}
+}
+
+func (s *store) runReview(client *http.Client, c gptSettings, p PendingDecision) {
+	result, usage := askGPT(client, c, p)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows := s.comparisons()
+	if row := rows.find(p.ID); row != nil && row.Revision == c.Revision {
+		if s.gptSettings().Revision != c.Revision {
+			result = opinion{"error", "설정 변경으로 취소"}
 		}
-	}()
+		if row.Model == c.Model {
+			row.opinion = result
+			row.Usage = usage
+		} else {
+			for i := range row.Observers {
+				if row.Observers[i].Model == c.Model {
+					row.Observers[i].opinion = result
+					row.Observers[i].Usage = usage
+					break
+				}
+			}
+		}
+		s.saveComparisons(rows)
+	}
 }
 
 // Record one forward observation from already fetched quotes, including rejected signals.
