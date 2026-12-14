@@ -1,6 +1,9 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -62,5 +65,77 @@ func TestMultiPositionBuySell(t *testing.T) {
 	reloaded := s.loadState()
 	if len(reloaded.positions()) != 1 || reloaded.Position == nil || reloaded.Position.Symbol != "005930" {
 		t.Fatalf("reload: %+v / %+v", reloaded.positions(), reloaded.Position)
+	}
+}
+
+// 매수·매도 시 trades.json 기록과 today.php 대시보드 집계(보유 중/매도 완료/누적수익률)를 검증합니다.
+func TestTodayDashboardAndTradeRecords(t *testing.T) {
+	s, err := newStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		AdminPasswordHash: hashPassword("testpassword123"),
+		ProxyToken:        "tok-123",
+		Trading: TradingSettings{
+			Mode:      "paper",
+			Budget:    1000000,
+			MaxTrades: 6,
+		},
+		TradingSet: true,
+	}
+	if err := s.saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	e := &engine{store: s}
+	st := newState()
+	e.finalizeBuy(st, "005930", "paper", "", 2, 100000)
+	e.finalizeBuy(st, "000660", "paper", "", 1, 200000)
+	e.finalizeSell(st, "005930", "익절 (모의)", 2, 102000, 0, 0)
+	if err := s.saveState(st); err != nil {
+		t.Fatal(err)
+	}
+
+	trades := s.loadTrades()
+	if len(trades) != 2 {
+		t.Fatalf("expected 2 trade records, got %d", len(trades))
+	}
+	if trades[0].Status != "CLOSED" || trades[0].PnL != 4000 {
+		t.Fatalf("unexpected closed trade: %+v", trades[0])
+	}
+	if trades[1].Status != "OPEN" || trades[1].Symbol != "000660" {
+		t.Fatalf("unexpected open trade: %+v", trades[1])
+	}
+
+	srv := &server{store: s, engine: e}
+	// 미인증 HTML 요청 시 로그인 페이지 반환
+	req := httptest.NewRequest(http.MethodGet, "/toss-proxy/today.php", nil)
+	rec := httptest.NewRecorder()
+	srv.handleToday(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 login page, got %d", rec.Code)
+	}
+
+	// X-Proxy-Token으로 JSON 조회 시 누적 손익 및 보유/청산 내역 반환
+	reqJSON := httptest.NewRequest(http.MethodGet, "/toss-proxy/today.php?format=json", nil)
+	reqJSON.Header.Set("X-Proxy-Token", "tok-123")
+	recJSON := httptest.NewRecorder()
+	srv.handleToday(recJSON, reqJSON)
+	if recJSON.Code != 200 {
+		t.Fatalf("expected 200 json, got %d", recJSON.Code)
+	}
+	var dash todayDashboardData
+	if err := json.Unmarshal(recJSON.Body.Bytes(), &dash); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if dash.CumRealizedPnL != 4000 || dash.ClosedCount != 1 || dash.WinCount != 1 {
+		t.Fatalf("unexpected dashboard metrics: %+v", dash)
+	}
+	if len(dash.Positions) != 1 || dash.Positions[0].Symbol != "000660" {
+		t.Fatalf("unexpected positions: %+v", dash.Positions)
+	}
+	if len(dash.Trades) != 2 {
+		t.Fatalf("unexpected trades: %+v", dash.Trades)
 	}
 }

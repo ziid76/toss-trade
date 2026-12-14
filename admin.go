@@ -439,7 +439,7 @@ code{word-break:break-all;background:#f2f2f2;padding:2px 6px;border-radius:4px}
 			b.WriteString(h(line) + "\n")
 		}
 		b.WriteString(`</pre>
-  <p><a href="?logout=1">로그아웃</a></p>`)
+  <p><a href="today.php">퀀트 대시보드 (today.php)</a> · <a href="?logout=1">로그아웃</a></p>`)
 	}
 	b.WriteString(`
 </body>

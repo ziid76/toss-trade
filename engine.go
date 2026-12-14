@@ -96,6 +96,9 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 		e.log("매수 미체결 종료: " + e.label(symbol))
 		return
 	}
+	now := time.Now()
+	nowUnix := now.Unix()
+	today := now.In(kst).Format("2006-01-02")
 	if existing := st.findPosition(symbol); existing != nil {
 		// 같은 종목 중복 진입은 진입 단계에서 막지만, 체결이 겹친 경우 평균단가로 합칩니다.
 		totalQty := existing.Qty + filledQty
@@ -106,16 +109,106 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 			Symbol:     symbol,
 			Qty:        filledQty,
 			EntryPrice: avgPrice,
-			EntryTime:  time.Now().Unix(),
-			Date:       time.Now().In(kst).Format("2006-01-02"),
+			EntryTime:  nowUnix,
+			Date:       today,
 			Mode:       mode,
 			BuyOrderID: orderID,
 		})
 	}
 	st.TradesToday++
+
+	// 거래 이력(trades.json)에 매수 기록 추가
+	trades := e.store.loadTrades()
+	names := e.store.candidateNames()
+	trades = append(trades, &TradeRecord{
+		ID:         "tr" + now.In(kst).Format("060102150405") + randomHex(3),
+		Date:       today,
+		Symbol:     symbol,
+		Name:       names[symbol],
+		Mode:       mode,
+		Qty:        filledQty,
+		BuyPrice:   avgPrice,
+		BuyTime:    nowUnix,
+		BuyOrderID: orderID,
+		Status:     "OPEN",
+	})
+	e.store.saveTrades(trades)
+
 	e.log(fmt.Sprintf("매수 체결: %s %d주 @ %s원 (오늘 %d번째 진입, 보유 %d종목, 투입 합계 %s원)",
 		e.label(symbol), filledQty, fmtNum(avgPrice), st.TradesToday,
 		len(st.positions()), fmtNum(st.investedAmount())))
+}
+
+func (e *engine) closeOpenTrades(symbol, reason string, filledQty int64, avgPrice, commission, tax float64) {
+	trades := e.store.loadTrades()
+	nowUnix := time.Now().Unix()
+	remain := filledQty
+	changed := false
+	for i := len(trades) - 1; i >= 0 && remain > 0; i-- {
+		tr := trades[i]
+		if tr.Symbol != symbol || tr.Status != "OPEN" {
+			continue
+		}
+		changed = true
+		if remain >= tr.Qty {
+			sellQty := tr.Qty
+			ratio := float64(sellQty) / float64(filledQty)
+			commPart := commission * ratio
+			taxPart := tax * ratio
+			pnl := (avgPrice-tr.BuyPrice)*float64(sellQty) - commPart - taxPart
+			cost := tr.BuyPrice * float64(sellQty)
+			retRate := 0.0
+			if cost > 0 {
+				retRate = pnl / cost
+			}
+			tr.Status = "CLOSED"
+			tr.SellPrice = avgPrice
+			tr.SellTime = nowUnix
+			tr.SellReason = reason
+			tr.Commission = commPart
+			tr.Tax = taxPart
+			tr.PnL = pnl
+			tr.ReturnRate = retRate
+			remain -= sellQty
+		} else {
+			// 부분 매도: 매도된 수량만큼 새 CLOSED 레코드로 분리하고 기존 OPEN 수량 차감
+			sellQty := remain
+			ratio := float64(sellQty) / float64(filledQty)
+			commPart := commission * ratio
+			taxPart := tax * ratio
+			pnl := (avgPrice-tr.BuyPrice)*float64(sellQty) - commPart - taxPart
+			cost := tr.BuyPrice * float64(sellQty)
+			retRate := 0.0
+			if cost > 0 {
+				retRate = pnl / cost
+			}
+			closed := &TradeRecord{
+				ID:         tr.ID + "-p" + randomHex(2),
+				Date:       tr.Date,
+				Symbol:     tr.Symbol,
+				Name:       tr.Name,
+				Mode:       tr.Mode,
+				Qty:        sellQty,
+				BuyPrice:   tr.BuyPrice,
+				BuyTime:    tr.BuyTime,
+				BuyOrderID: tr.BuyOrderID,
+				Status:     "CLOSED",
+				SellPrice:  avgPrice,
+				SellTime:   nowUnix,
+				SellReason: reason,
+				Commission: commPart,
+				Tax:        taxPart,
+				PnL:        pnl,
+				ReturnRate: retRate,
+			}
+			tr.Qty -= sellQty
+			trades = append(trades, closed)
+			remain = 0
+		}
+	}
+	if changed {
+		e.store.saveTrades(trades)
+	}
 }
 
 func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64, avgPrice, commission, tax float64) {
@@ -130,6 +223,7 @@ func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64,
 	}
 	pnl := (avgPrice-pos.EntryPrice)*float64(filledQty) - commission - tax
 	st.RealizedToday += pnl
+	e.closeOpenTrades(pos.Symbol, reason, filledQty, avgPrice, commission, tax)
 	e.log(fmt.Sprintf("매도 체결(%s): %s %d주 @ %s원, 실현손익 %s원, 오늘 누적 %s원",
 		reason, e.label(pos.Symbol), filledQty, fmtNum(avgPrice), fmtNum(pnl), fmtNum(st.RealizedToday)))
 	if filledQty >= pos.Qty {
@@ -263,7 +357,15 @@ func (e *engine) tick(source string) string {
 	defer e.tickMu.Unlock()
 	e.store.mu.Lock()
 	defer e.store.mu.Unlock()
-	return e.tickLocked(source)
+	res := e.tickLocked(source)
+	if cfg := e.store.loadConfig(); cfg != nil && cfg.ClientID != "" && cfg.ClientSecret != "" {
+		st := e.store.loadState()
+		if st.LastTickResult != res {
+			st.LastTickResult = res
+			e.store.saveState(st)
+		}
+	}
+	return res
 }
 
 func (e *engine) tickLocked(source string) string {
@@ -446,6 +548,7 @@ func (e *engine) tickLocked(source string) string {
 			heldQty := int64(holdings[pos.Symbol].Qty)
 			if heldQty <= 0 {
 				e.log("보유 내역에 종목이 없어 포지션 기록을 지웁니다(수동 매도 추정): " + e.label(pos.Symbol))
+				e.closeOpenTrades(pos.Symbol, "수동 매도 추정", pos.Qty, price, 0, 0)
 				st.removePosition(pos.Symbol)
 				if len(st.positions()) == 0 {
 					st.ForceClose = false
@@ -679,9 +782,13 @@ func (e *engine) tickLocked(source string) string {
 		e.store.saveState(st)
 		return "잔여 한도 초과 종목"
 	}
-	e.log(fmt.Sprintf("진입 신호: %s 현재가 %s원, 15분 모멘텀 %+.2f%%, 30분 평균 %s원 (보유 %d종목, 잔여 한도 %s원)",
+	sigMsg := fmt.Sprintf("진입 신호: %s 현재가 %s원, 15분 모멘텀 %+.2f%%, 30분 평균 %s원 (보유 %d종목, 잔여 한도 %s원)",
 		e.label(best.symbol), fmtNum(best.price), best.momentum*100, fmtNum(best.avg30),
-		len(st.positions()), fmtNum(remainingBudget)))
+		len(st.positions()), fmtNum(remainingBudget))
+	st.LastSignalAt = nowUnix
+	st.LastSignalSym = best.symbol
+	st.LastSignalMsg = sigMsg
+	e.log(sigMsg)
 
 	if set.RequireMuse {
 		names := e.store.candidateNames()

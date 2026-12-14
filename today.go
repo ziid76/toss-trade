@@ -1,0 +1,1041 @@
+package main
+
+// 퀀트 자동매매 대시보드 (/toss-proxy/today.php).
+// 보유 상황, 누적 수익률, 후보 목록, 매수/매도 신호 생성 여부, 매수·매도 체결 및 보유 이력을
+// 모바일과 데스크톱 모두에서 직관적으로 확인할 수 있습니다.
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+)
+
+type todayPositionView struct {
+	Symbol         string  `json:"symbol"`
+	Name           string  `json:"name"`
+	Qty            int64   `json:"qty"`
+	EntryPrice     float64 `json:"entryPrice"`
+	EntryTime      string  `json:"entryTime"`
+	EntryDate      string  `json:"entryDate"`
+	Mode           string  `json:"mode"`
+	Invested       float64 `json:"invested"`
+	CurrentPrice   float64 `json:"currentPrice"`
+	HasLivePrice   bool    `json:"hasLivePrice"`
+	UnrealizedPnL  float64 `json:"unrealizedPnL"`
+	UnrealizedRate float64 `json:"unrealizedRate"`
+}
+
+type todayCandidateView struct {
+	Symbol      string  `json:"symbol"`
+	Name        string  `json:"name"`
+	Reason      string  `json:"reason"`
+	Price       float64 `json:"price"`
+	Avg30       float64 `json:"avg30"`
+	MomentumPct float64 `json:"momentumPct"`
+	HasMetrics  bool    `json:"hasMetrics"`
+	SignalState string  `json:"signalState"` // "HOLDING" | "PENDING" | "COOLDOWN" | "BUY_SIGNAL" | "WATCHING" | "COLLECTING"
+	SignalLabel string  `json:"signalLabel"`
+}
+
+type todayTradeView struct {
+	ID           string  `json:"id"`
+	Date         string  `json:"date"`
+	Symbol       string  `json:"symbol"`
+	Name         string  `json:"name"`
+	Mode         string  `json:"mode"`
+	Qty          int64   `json:"qty"`
+	BuyPrice     float64 `json:"buyPrice"`
+	BuyTime      string  `json:"buyTime"`
+	BuyTimeUnix  int64   `json:"buyTimeUnix"`
+	Status       string  `json:"status"` // "OPEN" | "CLOSED"
+	SellPrice    float64 `json:"sellPrice"`
+	SellTime     string  `json:"sellTime"`
+	SellReason   string  `json:"sellReason"`
+	CurrentPrice float64 `json:"currentPrice"`
+	HasLivePrice bool    `json:"hasLivePrice"`
+	PnL          float64 `json:"pnl"`
+	ReturnRate   float64 `json:"returnRate"`
+	IsToday      bool    `json:"isToday"`
+}
+
+type todayDashboardData struct {
+	GeneratedAt       string               `json:"generatedAt"`
+	Today             string               `json:"today"`
+	Mode              string               `json:"mode"`
+	RequireMuse       bool                 `json:"requireMuse"`
+	Budget            int64                `json:"budget"`
+	MaxTrades         int                  `json:"maxTrades"`
+	MaxPositions      int                  `json:"maxPositions"`
+	DailyLossLimit    int64                `json:"dailyLossLimit"`
+	TradesToday       int                  `json:"tradesToday"`
+	InvestedAmount    float64              `json:"investedAmount"`
+	RemainingBudget   float64              `json:"remainingBudget"`
+	TodayRealizedPnL  float64              `json:"todayRealizedPnL"`
+	TodayReturnRate   float64              `json:"todayReturnRate"`
+	CumRealizedPnL    float64              `json:"cumRealizedPnL"`
+	UnrealizedPnL     float64              `json:"unrealizedPnL"`
+	TotalPnL          float64              `json:"totalPnL"`
+	CumReturnRate     float64              `json:"cumReturnRate"`
+	RealizedRate      float64              `json:"realizedRate"`
+	ClosedCount       int                  `json:"closedCount"`
+	WinCount          int                  `json:"winCount"`
+	WinRate           float64              `json:"winRate"`
+	LastRunAt         string               `json:"lastRunAt"`
+	LastTickResult    string               `json:"lastTickResult"`
+	SignalActive      bool                 `json:"signalActive"`
+	SignalBadge       string               `json:"signalBadge"`
+	SignalTone        string               `json:"signalTone"` // "buy" | "sell" | "warn" | "idle" | "off"
+	SignalTitle       string               `json:"signalTitle"`
+	SignalDetail      string               `json:"signalDetail"`
+	LastSignalAt      string               `json:"lastSignalAt"`
+	LastSignalMsg     string               `json:"lastSignalMsg"`
+	CandidatesDate    string               `json:"candidatesDate"`
+	CandidatesRecAt   string               `json:"candidatesReceivedAt"`
+	CandidatesActive  bool                 `json:"candidatesActive"`
+	Positions         []todayPositionView  `json:"positions"`
+	Candidates        []todayCandidateView `json:"candidates"`
+	Trades            []todayTradeView     `json:"trades"`
+	RecentLog         []string             `json:"recentLog"`
+}
+
+func (s *server) buildTodayData() todayDashboardData {
+	cfg := s.store.loadConfig()
+	if cfg == nil {
+		cfg = &Config{Trading: defaultTrading()}
+	}
+	set := cfg.settings()
+	st := s.store.loadState()
+	now := time.Now().In(kst)
+	nowUnix := now.Unix()
+	today := now.Format("2006-01-02")
+	names := s.store.candidateNames()
+
+	latestSnap := func(sym string) (float64, bool) {
+		if st.Date != today {
+			return 0, false
+		}
+		snaps := st.Snapshots[sym]
+		if len(snaps) == 0 {
+			return 0, false
+		}
+		p := snaps[len(snaps)-1][1]
+		return p, p > 0
+	}
+
+	// 1) 현재 보유 포지션
+	positions := make([]todayPositionView, 0, len(st.positions()))
+	totalUnrealized := 0.0
+	for _, p := range st.positions() {
+		name := names[p.Symbol]
+		if name == "" {
+			name = p.Symbol
+		}
+		cur, hasLive := latestSnap(p.Symbol)
+		invested := p.EntryPrice * float64(p.Qty)
+		unrealized := 0.0
+		unrealizedRate := 0.0
+		if hasLive && p.EntryPrice > 0 {
+			unrealized = (cur - p.EntryPrice) * float64(p.Qty)
+			unrealizedRate = (cur - p.EntryPrice) / p.EntryPrice * 100
+			totalUnrealized += unrealized
+		}
+		positions = append(positions, todayPositionView{
+			Symbol:         p.Symbol,
+			Name:           name,
+			Qty:            p.Qty,
+			EntryPrice:     p.EntryPrice,
+			EntryTime:      time.Unix(p.EntryTime, 0).In(kst).Format("2006-01-02 15:04"),
+			EntryDate:      p.Date,
+			Mode:           p.Mode,
+			Invested:       invested,
+			CurrentPrice:   cur,
+			HasLivePrice:   hasLive,
+			UnrealizedPnL:  unrealized,
+			UnrealizedRate: unrealizedRate,
+		})
+	}
+
+	investedAmt := st.investedAmount()
+	remainingBudget := float64(set.Budget) - investedAmt
+	if remainingBudget < 0 {
+		remainingBudget = 0
+	}
+
+	todayRealized := 0.0
+	tradesToday := 0
+	if st.Date == today {
+		todayRealized = st.RealizedToday
+		tradesToday = st.TradesToday
+	}
+
+	// 2) 매수/매도 거래 이력 및 누적 수익률
+	rawTrades := s.store.loadTrades()
+	tradeViews := make([]todayTradeView, 0, len(rawTrades)+len(positions))
+	openSymbolsInTrades := map[string]bool{}
+	cumRealized := 0.0
+	closedCount := 0
+	winCount := 0
+
+	for _, tr := range rawTrades {
+		name := tr.Name
+		if name == "" {
+			name = names[tr.Symbol]
+		}
+		if name == "" {
+			name = tr.Symbol
+		}
+		tv := todayTradeView{
+			ID:          tr.ID,
+			Date:        tr.Date,
+			Symbol:      tr.Symbol,
+			Name:        name,
+			Mode:        tr.Mode,
+			Qty:         tr.Qty,
+			BuyPrice:    tr.BuyPrice,
+			BuyTime:     time.Unix(tr.BuyTime, 0).In(kst).Format("2006-01-02 15:04"),
+			BuyTimeUnix: tr.BuyTime,
+			Status:      tr.Status,
+			IsToday:     tr.Date == today,
+		}
+		if tr.Status == "CLOSED" {
+			closedCount++
+			cumRealized += tr.PnL
+			if tr.PnL > 0 {
+				winCount++
+			}
+			tv.SellPrice = tr.SellPrice
+			if tr.SellTime > 0 {
+				tv.SellTime = time.Unix(tr.SellTime, 0).In(kst).Format("2006-01-02 15:04")
+			}
+			tv.SellReason = tr.SellReason
+			tv.PnL = tr.PnL
+			tv.ReturnRate = tr.ReturnRate * 100
+		} else {
+			openSymbolsInTrades[tr.Symbol] = true
+			if cur, ok := latestSnap(tr.Symbol); ok && tr.BuyPrice > 0 {
+				tv.CurrentPrice = cur
+				tv.HasLivePrice = true
+				tv.PnL = (cur - tr.BuyPrice) * float64(tr.Qty)
+				tv.ReturnRate = (cur - tr.BuyPrice) / tr.BuyPrice * 100
+			}
+		}
+		tradeViews = append(tradeViews, tv)
+	}
+
+	// trades.json 도입 이전부터 보유 중인 포지션이 있으면 내역에 함께 표시
+	for _, p := range positions {
+		if !openSymbolsInTrades[p.Symbol] {
+			tradeViews = append(tradeViews, todayTradeView{
+				ID:           "pos-" + p.Symbol,
+				Date:         p.EntryDate,
+				Symbol:       p.Symbol,
+				Name:         p.Name,
+				Mode:         p.Mode,
+				Qty:          p.Qty,
+				BuyPrice:     p.EntryPrice,
+				BuyTime:      p.EntryTime,
+				BuyTimeUnix:  0,
+				Status:       "OPEN",
+				CurrentPrice: p.CurrentPrice,
+				HasLivePrice: p.HasLivePrice,
+				PnL:          p.UnrealizedPnL,
+				ReturnRate:   p.UnrealizedRate,
+				IsToday:      p.EntryDate == today,
+			})
+		}
+	}
+
+	sort.SliceStable(tradeViews, func(i, j int) bool {
+		if tradeViews[i].Status != tradeViews[j].Status {
+			return tradeViews[i].Status == "OPEN"
+		}
+		return tradeViews[i].BuyTimeUnix > tradeViews[j].BuyTimeUnix
+	})
+
+	totalPnL := cumRealized + totalUnrealized
+	cumReturnRate := 0.0
+	realizedRate := 0.0
+	todayReturnRate := 0.0
+	if set.Budget > 0 {
+		cumReturnRate = totalPnL / float64(set.Budget) * 100
+		realizedRate = cumRealized / float64(set.Budget) * 100
+		todayReturnRate = (todayRealized + totalUnrealized) / float64(set.Budget) * 100
+	}
+	winRate := 0.0
+	if closedCount > 0 {
+		winRate = float64(winCount) / float64(closedCount) * 100
+	}
+
+	// 3) 매수·매도 신호 생성 여부
+	signalActive := false
+	signalBadge := "대기 중"
+	signalTone := "idle"
+	signalTitle := "신규 진입 신호 없음"
+	signalDetail := st.LastTickResult
+	if signalDetail == "" {
+		signalDetail = "엔진 실행 대기 중입니다."
+	}
+
+	switch {
+	case st.ForceClose && len(positions) > 0:
+		signalActive = true
+		signalBadge = "매도 신호"
+		signalTone = "sell"
+		signalTitle = "보유 포지션 강제 청산 진행"
+		signalDetail = "강제 청산 요청에 따라 다음 틱에서 시장가 매도를 실행합니다."
+	case st.Pending != nil:
+		signalActive = true
+		if st.Pending.Side == "BUY" {
+			signalBadge = "매수 주문 중"
+			signalTone = "buy"
+		} else {
+			signalBadge = "매도 주문 중"
+			signalTone = "sell"
+		}
+		signalTitle = fmt.Sprintf("%s %s %d주 주문 진행 중", st.Pending.Side, s.store.symbolLabel(st.Pending.Symbol), st.Pending.Qty)
+		signalDetail = fmt.Sprintf("사유: %s · 기준가 %s원", st.Pending.Reason, fmtNum(st.Pending.RefPrice))
+	case st.Unknown != nil:
+		signalActive = true
+		signalBadge = "체결 확인 중"
+		signalTone = "warn"
+		signalTitle = fmt.Sprintf("%s %s 상태 확인 중", st.Unknown.Side, s.store.symbolLabel(st.Unknown.Symbol))
+		signalDetail = "주문 응답 불명 상태로 미체결/보유 내역을 재확인하고 있습니다."
+	case st.PendingDecision != nil:
+		pd := st.PendingDecision
+		signalActive = true
+		if st.Approved != nil && st.Approved.ID == pd.ID {
+			signalBadge = "매수 승인됨"
+			signalTone = "buy"
+			signalTitle = fmt.Sprintf("%s 매수 승인 완료 (체결 대기)", s.store.symbolLabel(pd.Symbol))
+			signalDetail = fmt.Sprintf("신호가 %s원 · 15분 모멘텀 %+.2f%% · 예상 %d주", fmtNum(pd.Price), pd.Momentum*100, pd.QtyEst)
+		} else {
+			signalBadge = "매수 신호 생성"
+			signalTone = "buy"
+			signalTitle = fmt.Sprintf("%s 매수 신호 (Muse 판단 대기)", s.store.symbolLabel(pd.Symbol))
+			signalDetail = fmt.Sprintf("신호가 %s원 · 15분 모멘텀 %+.2f%% · 30분 평균 %s원 · 만료 %s",
+				fmtNum(pd.Price), pd.Momentum*100, fmtNum(pd.Avg30),
+				time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05"))
+		}
+	case set.Mode == "off":
+		signalBadge = "거래 꺼짐"
+		signalTone = "off"
+		signalTitle = "자동매매가 꺼져 있습니다"
+		if len(positions) > 0 {
+			signalDetail = "신규 매수는 중단되며, 보유 종목의 익절/손절/강제청산은 계속 감시합니다."
+		}
+	}
+
+	// 4) 후보 목록 및 종목별 신호 상태
+	cand := s.store.loadCandidates()
+	candDate := ""
+	candRecAt := ""
+	candActive := false
+	candViews := []todayCandidateView{}
+	if cand != nil {
+		candDate = cand.Date
+		candActive = candidatesActive(cand, today)
+		if cand.ReceivedAt > 0 {
+			candRecAt = time.Unix(cand.ReceivedAt, 0).In(kst).Format("2006-01-02 15:04")
+		}
+		for _, c := range cand.Candidates {
+			name := c.Name
+			if name == "" {
+				name = names[c.Symbol]
+			}
+			cv := todayCandidateView{
+				Symbol: c.Symbol,
+				Name:   name,
+				Reason: c.Reason,
+			}
+			cur, hasLive := latestSnap(c.Symbol)
+			if hasLive {
+				cv.Price = cur
+			}
+			var past float64
+			hasPast := false
+			sum30, cnt30 := 0.0, 0
+			if st.Date == today {
+				for _, pt := range st.Snapshots[c.Symbol] {
+					ts := int64(pt[0])
+					if ts <= nowUnix-720 && ts >= nowUnix-1500 {
+						past = pt[1]
+						hasPast = true
+					}
+					if ts >= nowUnix-1800 {
+						sum30 += pt[1]
+						cnt30++
+					}
+				}
+			}
+			if hasLive && hasPast && cnt30 >= 8 && past > 0 {
+				cv.Avg30 = sum30 / float64(cnt30)
+				cv.MomentumPct = (cur - past) / past * 100
+				cv.HasMetrics = true
+			}
+
+			switch {
+			case st.findPosition(c.Symbol) != nil:
+				cv.SignalState = "HOLDING"
+				cv.SignalLabel = "보유 중"
+			case st.PendingDecision != nil && st.PendingDecision.Symbol == c.Symbol:
+				cv.SignalState = "PENDING"
+				cv.SignalLabel = "매수 신호"
+			case st.Cooldown[c.Symbol] > nowUnix:
+				cv.SignalState = "COOLDOWN"
+				cv.SignalLabel = "쿨다운"
+			case cv.HasMetrics && cv.MomentumPct >= 0.3 && cv.MomentumPct <= 3.0 && cv.Price > cv.Avg30:
+				cv.SignalState = "BUY_SIGNAL"
+				cv.SignalLabel = "조건 충족"
+			case cv.HasMetrics:
+				cv.SignalState = "WATCHING"
+				cv.SignalLabel = "감시 중"
+			default:
+				cv.SignalState = "COLLECTING"
+				cv.SignalLabel = "시세 대기"
+			}
+			candViews = append(candViews, cv)
+		}
+	}
+
+	lastRunAt := "없음"
+	if st.LastRun > 0 {
+		lastRunAt = time.Unix(st.LastRun, 0).In(kst).Format("2006-01-02 15:04:05")
+	}
+	lastSignalAt := ""
+	if st.LastSignalAt > 0 {
+		lastSignalAt = time.Unix(st.LastSignalAt, 0).In(kst).Format("01-02 15:04")
+	}
+
+	return todayDashboardData{
+		GeneratedAt:      now.Format("2006-01-02 15:04:05"),
+		Today:            today,
+		Mode:             set.Mode,
+		RequireMuse:      set.RequireMuse,
+		Budget:           set.Budget,
+		MaxTrades:        set.MaxTrades,
+		MaxPositions:     maxPositions,
+		DailyLossLimit:   set.DailyLossLimit,
+		TradesToday:      tradesToday,
+		InvestedAmount:   investedAmt,
+		RemainingBudget:  remainingBudget,
+		TodayRealizedPnL: todayRealized,
+		TodayReturnRate:  todayReturnRate,
+		CumRealizedPnL:   cumRealized,
+		UnrealizedPnL:    totalUnrealized,
+		TotalPnL:         totalPnL,
+		CumReturnRate:    cumReturnRate,
+		RealizedRate:     realizedRate,
+		ClosedCount:      closedCount,
+		WinCount:         winCount,
+		WinRate:          winRate,
+		LastRunAt:        lastRunAt,
+		LastTickResult:   st.LastTickResult,
+		SignalActive:     signalActive,
+		SignalBadge:      signalBadge,
+		SignalTone:       signalTone,
+		SignalTitle:      signalTitle,
+		SignalDetail:     signalDetail,
+		LastSignalAt:     lastSignalAt,
+		LastSignalMsg:    st.LastSignalMsg,
+		CandidatesDate:   candDate,
+		CandidatesRecAt:  candRecAt,
+		CandidatesActive: candActive,
+		Positions:        positions,
+		Candidates:       candViews,
+		Trades:           tradeViews,
+		RecentLog:        s.store.recentLogLines(20),
+	}
+}
+
+func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.loadConfig()
+	if cfg == nil {
+		cfg = &Config{Trading: defaultTrading()}
+	}
+
+	if r.URL.Query().Get("logout") != "" {
+		if cookie, err := r.Cookie("admin_session"); err == nil {
+			adminSessions.destroy(cookie.Value)
+		}
+		http.SetCookie(w, &http.Cookie{Name: "admin_session", Value: "", Path: "/toss-proxy/", MaxAge: -1})
+		http.Redirect(w, r, "today.php", http.StatusFound)
+		return
+	}
+
+	sessionToken := ""
+	if cookie, err := r.Cookie("admin_session"); err == nil {
+		sessionToken = cookie.Value
+	}
+	loggedIn := adminSessions.valid(sessionToken)
+
+	// X-Proxy-Token 헤더로도 JSON 조회 허용
+	proxyAuth := false
+	if given := r.Header.Get("X-Proxy-Token"); given != "" && cfg.ProxyToken != "" {
+		proxyAuth = subtle.ConstantTimeCompare([]byte(cfg.ProxyToken), []byte(given)) == 1
+	}
+
+	loginErr := ""
+	if r.Method == http.MethodPost && cfg.AdminPasswordHash != "" {
+		r.ParseForm()
+		if r.PostForm.Has("login") {
+			if verifyPassword(r.PostForm.Get("password"), cfg.AdminPasswordHash) {
+				token := adminSessions.create()
+				secure := r.Header.Get("X-Forwarded-Proto") == "https" || r.TLS != nil
+				http.SetCookie(w, &http.Cookie{
+					Name:     "admin_session",
+					Value:    token,
+					Path:     "/toss-proxy/",
+					HttpOnly: true,
+					SameSite: http.SameSiteLaxMode,
+					Secure:   secure,
+					MaxAge:   12 * 3600,
+				})
+				http.Redirect(w, r, "today.php", http.StatusFound)
+				return
+			}
+			loginErr = "비밀번호가 올바르지 않습니다."
+		}
+	}
+
+	if r.URL.Query().Get("format") == "json" {
+		if !loggedIn && !proxyAuth {
+			writeError(w, 401, "인증이 필요합니다.")
+			return
+		}
+		writeJSON(w, 200, s.buildTodayData())
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if !loggedIn {
+		w.Write([]byte(renderTodayLogin(cfg.AdminPasswordHash == "", loginErr)))
+		return
+	}
+	data := s.buildTodayData()
+	dataJSON, _ := json.Marshal(data)
+	w.Write([]byte(renderTodayHTML(string(dataJSON))))
+}
+
+func renderTodayLogin(needsSetup bool, errMsg string) string {
+	var b strings.Builder
+	b.WriteString(`<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>퀀트 거래 대시보드 · 로그인</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#f3f5f9;font-family:-apple-system,BlinkMacSystemFont,"Pretendard","Apple SD Gothic Neo","Malgun Gothic",sans-serif;color:#111827}
+.card{width:100%;max-width:400px;background:#fff;border:1px solid #e5e7eb;border-radius:20px;padding:28px 24px;box-shadow:0 12px 32px rgba(15,23,42,.06)}
+.eyebrow{font-size:12px;font-weight:700;letter-spacing:.04em;color:#2563eb;text-transform:uppercase;margin-bottom:6px}
+h1{margin:0 0 8px;font-size:22px;font-weight:800;letter-spacing:-.02em}
+p{margin:0 0 20px;color:#6b7280;font-size:14px;line-height:1.5}
+label{display:block;font-size:13px;font-weight:600;color:#374151;margin-bottom:6px}
+input[type=password]{width:100%;padding:12px 14px;border:1px solid #d1d5db;border-radius:12px;font-size:15px;outline:none;transition:border-color .15s}
+input[type=password]:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+button,.btn{display:block;width:100%;margin-top:16px;padding:12px 16px;border:none;border-radius:12px;background:#111827;color:#fff;font-size:15px;font-weight:700;cursor:pointer;text-align:center;text-decoration:none}
+.err{background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:14px}
+.sub{margin-top:16px;text-align:center;font-size:13px}
+.sub a{color:#6b7280;text-decoration:none}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="eyebrow">Quant Dashboard</div>
+  <h1>오늘의 퀀트 거래</h1>
+`)
+	if needsSetup {
+		b.WriteString(`  <p>아직 관리자 비밀번호가 설정되지 않았습니다. 먼저 관리 화면에서 비밀번호와 API 키를 설정해 주세요.</p>
+  <a class="btn" href="admin.php">관리 화면으로 이동</a>`)
+	} else {
+		b.WriteString(`  <p>보유 현황, 누적 수익률, 신호 및 매매 이력을 확인하려면 관리자 비밀번호로 로그인하세요.</p>`)
+		if errMsg != "" {
+			b.WriteString(`<div class="err">` + h(errMsg) + `</div>`)
+		}
+		b.WriteString(`  <form method="post">
+    <label for="pw">관리자 비밀번호</label>
+    <input id="pw" type="password" name="password" placeholder="비밀번호 입력" required autofocus>
+    <button type="submit" name="login" value="1">대시보드 열기</button>
+  </form>
+  <div class="sub"><a href="admin.php">설정 관리 (admin.php)</a></div>`)
+	}
+	b.WriteString(`
+</div>
+</body>
+</html>`)
+	return b.String()
+}
+
+func renderTodayHTML(initialJSON string) string {
+	// </script> 이스케이프 처리
+	safeJSON := strings.ReplaceAll(initialJSON, "</", `<\/`)
+	return `<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>오늘의 퀀트 거래 대시보드</title>
+<style>
+:root{
+  --bg:#f3f5f9;
+  --card:#ffffff;
+  --line:#e5e7eb;
+  --line-soft:#f1f5f9;
+  --text:#0f172a;
+  --muted:#64748b;
+  --primary:#2563eb;
+  --primary-soft:#eff6ff;
+  --pos:#059669;
+  --pos-soft:#ecfdf5;
+  --neg:#e11d48;
+  --neg-soft:#fff1f2;
+  --warn:#d97706;
+  --warn-soft:#fffbeb;
+  --slate-soft:#f1f5f9;
+  --shadow:0 1px 3px rgba(15,23,42,.05),0 6px 18px rgba(15,23,42,.04);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Pretendard","Apple SD Gothic Neo","Malgun Gothic",sans-serif;-webkit-font-smoothing:antialiased}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1120px;margin:0 auto;padding:16px 14px 48px}
+@media(min-width:768px){.wrap{padding:24px 24px 64px}}
+
+/* Top bar */
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:10px}
+.brand-dot{width:10px;height:10px;border-radius:999px;background:#94a3b8;flex-shrink:0}
+.brand-dot.live{background:var(--pos);box-shadow:0 0 0 4px rgba(5,150,105,.15)}
+.brand-dot.paper{background:var(--primary);box-shadow:0 0 0 4px rgba(37,99,235,.15)}
+.brand h1{margin:0;font-size:20px;font-weight:800;letter-spacing:-.02em}
+.brand-sub{font-size:12px;color:var(--muted);margin-top:2px}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid var(--line);background:var(--card);color:var(--text);text-decoration:none;cursor:pointer}
+.pill.mode-live{background:var(--pos-soft);color:var(--pos);border-color:#a7f3d0}
+.pill.mode-paper{background:var(--primary-soft);color:var(--primary);border-color:#bfdbfe}
+.pill.mode-off{background:var(--slate-soft);color:var(--muted)}
+.pill:hover{filter:brightness(.98)}
+
+/* KPI Grid */
+.kpi-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px}
+@media(min-width:860px){.kpi-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:15px 16px;box-shadow:var(--shadow)}
+.kpi-label{font-size:12px;font-weight:600;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:6px}
+.kpi-val{font-size:22px;font-weight:800;letter-spacing:-.02em;margin:8px 0 4px;line-height:1.15}
+@media(min-width:768px){.kpi-val{font-size:24px}}
+.kpi-sub{font-size:12px;color:var(--muted);line-height:1.4}
+.pos{color:var(--pos)}
+.neg{color:var(--neg)}
+
+/* Signal Banner */
+.signal-card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:15px 18px;margin-bottom:16px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:8px}
+@media(min-width:768px){.signal-card{flex-direction:row;align-items:center;justify-content:space-between}}
+.signal-left{display:flex;align-items:flex-start;gap:12px}
+.badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;white-space:nowrap}
+.badge.buy{background:var(--primary-soft);color:var(--primary)}
+.badge.sell{background:var(--neg-soft);color:var(--neg)}
+.badge.warn{background:var(--warn-soft);color:var(--warn)}
+.badge.pos{background:var(--pos-soft);color:var(--pos)}
+.badge.idle,.badge.off{background:var(--slate-soft);color:var(--muted)}
+.signal-title{font-size:15px;font-weight:700;margin-bottom:2px}
+.signal-desc{font-size:13px;color:var(--muted);line-height:1.45}
+.signal-meta{font-size:12px;color:var(--muted);white-space:nowrap}
+
+/* Sections */
+.grid-2{display:grid;grid-template-columns:1fr;gap:16px;margin-bottom:16px}
+@media(min-width:920px){.grid-2{grid-template-columns:1.15fr .85fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px}
+.grid-2 .card{margin-bottom:0}
+.card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
+.card-title{font-size:16px;font-weight:800;letter-spacing:-.01em;margin:0}
+.card-sub{font-size:12px;color:var(--muted)}
+
+/* Positions */
+.pos-list{display:flex;flex-direction:column;gap:10px}
+.pos-item{border:1px solid var(--line);border-radius:14px;padding:14px;background:#fafbfd}
+.pos-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px}
+.sym-name{font-size:15px;font-weight:800}
+.sym-code{font-size:12px;color:var(--muted);margin-left:4px;font-weight:600}
+.pos-pnl{text-align:right}
+.pos-pnl-main{font-size:16px;font-weight:800}
+.pos-pnl-sub{font-size:12px;font-weight:700}
+.pos-meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;font-size:12px;color:var(--muted)}
+@media(min-width:520px){.pos-meta{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.meta-box strong{display:block;color:var(--text);font-size:13px;margin-top:2px}
+.bar-wrap{margin-top:10px;height:6px;background:#e2e8f0;border-radius:999px;overflow:hidden;position:relative}
+.bar-fill{height:100%;border-radius:999px;transition:width .25s ease}
+.bar-labels{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:4px}
+
+/* Candidates */
+.cand-list{display:flex;flex-direction:column;gap:10px}
+.cand-item{border:1px solid var(--line-soft);border-radius:13px;padding:12px 14px;background:#fcfdff}
+.cand-top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px}
+.cand-reason{font-size:12px;color:var(--muted);line-height:1.45;margin-top:4px}
+.cand-metrics{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted);margin-top:6px}
+
+/* Filter tabs */
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tab{padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid var(--line);background:#fff;color:var(--muted);cursor:pointer}
+.tab.active{background:var(--text);color:#fff;border-color:var(--text)}
+
+/* Trades: cards on mobile, table on desktop */
+.trade-cards{display:flex;flex-direction:column;gap:10px}
+.trade-card{border:1px solid var(--line);border-radius:14px;padding:14px;background:#fff}
+.trade-card-top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:10px}
+.trade-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;font-size:12px;color:var(--muted);padding-top:10px;border-top:1px dashed var(--line)}
+.trade-grid strong{display:block;color:var(--text);font-size:13px;margin-top:2px}
+.trade-table-wrap{display:none;overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;font-size:12px;font-weight:700;color:var(--muted);padding:10px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:12px 10px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+.td-right{text-align:right}
+@media(min-width:768px){
+  .trade-cards{display:none}
+  .trade-table-wrap{display:block}
+}
+
+.empty{padding:24px 12px;text-align:center;color:var(--muted);font-size:13px;background:#fafbfd;border:1px dashed var(--line);border-radius:14px}
+details summary{cursor:pointer;font-size:14px;font-weight:700;color:var(--text);list-style:none;display:flex;align-items:center;justify-content:space-between}
+details summary::-webkit-details-marker{display:none}
+pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-radius:12px;font-size:11.5px;line-height:1.5;overflow:auto;max-height:260px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <span id="modeDot" class="brand-dot"></span>
+      <div>
+        <h1>퀀트 거래 대시보드</h1>
+        <div class="brand-sub" id="subtitle">불러오는 중...</div>
+      </div>
+    </div>
+    <div class="actions">
+      <span id="modeBadge" class="pill mode-off">-</span>
+      <button id="refreshBtn" class="pill" type="button">새로고침</button>
+      <a class="pill" href="admin.php">관리 설정</a>
+      <a class="pill" href="?logout=1">로그아웃</a>
+    </div>
+  </header>
+
+  <section class="kpi-grid" id="kpiGrid"></section>
+
+  <section class="signal-card" id="signalCard"></section>
+
+  <div class="grid-2">
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">현재 보유 현황</h2>
+        <span class="card-sub num" id="posSummary"></span>
+      </div>
+      <div id="posContainer"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">Muse 후보 목록</h2>
+        <span class="card-sub" id="candMeta"></span>
+      </div>
+      <div id="candContainer"></div>
+    </section>
+  </div>
+
+  <section class="card" style="margin-top:16px">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">매수 · 매도 내역</h2>
+        <div class="card-sub" id="tradeMeta"></div>
+      </div>
+      <div class="tabs" id="tradeTabs">
+        <button class="tab active" data-filter="all" type="button">전체</button>
+        <button class="tab" data-filter="open" type="button">보유 중</button>
+        <button class="tab" data-filter="closed" type="button">매도 완료</button>
+        <button class="tab" data-filter="today" type="button">오늘</button>
+      </div>
+    </div>
+    <div id="tradeContainer"></div>
+  </section>
+
+  <section class="card">
+    <details>
+      <summary>
+        <span>최근 엔진 로그</span>
+        <span class="card-sub" id="lastRunMeta"></span>
+      </summary>
+      <pre class="logbox" id="logBox"></pre>
+    </details>
+  </section>
+</div>
+
+<script>
+const INITIAL_DATA = ` + safeJSON + `;
+let currentData = INITIAL_DATA;
+let currentFilter = 'all';
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const fmtNum = (n) => Math.round(Number(n || 0)).toLocaleString('ko-KR');
+const fmtSignedNum = (n) => {
+  const v = Math.round(Number(n || 0));
+  return (v > 0 ? '+' : '') + v.toLocaleString('ko-KR');
+};
+const fmtPct = (n) => {
+  const v = Number(n || 0);
+  return (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+};
+const pnlClass = (n) => Number(n || 0) > 0 ? 'pos' : (Number(n || 0) < 0 ? 'neg' : '');
+const modeLabel = (m) => m === 'live' ? '실거래' : (m === 'paper' ? '모의투자' : '꺼짐');
+
+function render(d) {
+  currentData = d;
+  document.getElementById('subtitle').textContent = '기준일 ' + d.today + ' · 업데이트 ' + d.generatedAt;
+  const dot = document.getElementById('modeDot');
+  dot.className = 'brand-dot ' + (d.mode === 'live' ? 'live' : (d.mode === 'paper' ? 'paper' : ''));
+  const badge = document.getElementById('modeBadge');
+  badge.className = 'pill mode-' + d.mode;
+  badge.textContent = modeLabel(d.mode) + (d.requireMuse ? ' · Muse승인' : ' · 기계적진입');
+
+  // KPIs
+  const kpiHTML = ` + "`" + `
+    <div class="kpi">
+      <div class="kpi-label"><span>누적 수익률</span><span class="num">${d.closedCount}건 청산</span></div>
+      <div class="kpi-val num ${pnlClass(d.cumReturnRate)}">${fmtPct(d.cumReturnRate)}</div>
+      <div class="kpi-sub num">총 손익 ${fmtSignedNum(d.totalPnL)}원 (한도 ${fmtNum(d.budget)}원 기준)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span>누적 실현손익</span><span class="num">승률 ${d.winRate.toFixed(0)}%</span></div>
+      <div class="kpi-val num ${pnlClass(d.cumRealizedPnL)}">${fmtSignedNum(d.cumRealizedPnL)}원</div>
+      <div class="kpi-sub num">오늘 실현 ${fmtSignedNum(d.todayRealizedPnL)}원 · 평가 ${fmtSignedNum(d.unrealizedPnL)}원</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span>현재 보유 / 투입</span><span class="num">${d.positions.length}/${d.maxPositions}종목</span></div>
+      <div class="kpi-val num">${fmtNum(d.investedAmount)}원</div>
+      <div class="kpi-sub num">잔여 한도 ${fmtNum(d.remainingBudget)}원</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label"><span>오늘 진입 횟수</span><span class="num">최대 ${d.maxTrades}회</span></div>
+      <div class="kpi-val num">${d.tradesToday}회</div>
+      <div class="kpi-sub num">오늘 수익률 ${fmtPct(d.todayReturnRate)}</div>
+    </div>
+  ` + "`" + `;
+  document.getElementById('kpiGrid').innerHTML = kpiHTML;
+
+  // Signal Banner
+  const lastSig = d.lastSignalAt ? ` + "`" + `<div class="signal-meta">최근 신호: ${esc(d.lastSignalAt)}</div>` + "`" + ` : '';
+  document.getElementById('signalCard').innerHTML = ` + "`" + `
+    <div class="signal-left">
+      <span class="badge ${esc(d.signalTone)}">${esc(d.signalBadge)}</span>
+      <div>
+        <div class="signal-title">${esc(d.signalTitle)}</div>
+        <div class="signal-desc">${esc(d.signalDetail)}</div>
+      </div>
+    </div>
+    ${lastSig}
+  ` + "`" + `;
+
+  // Positions
+  document.getElementById('posSummary').textContent = d.positions.length + '종목 보유 · 평가 ' + fmtSignedNum(d.unrealizedPnL) + '원';
+  if (!d.positions.length) {
+    document.getElementById('posContainer').innerHTML = '<div class="empty">현재 보유 중인 종목이 없습니다.</div>';
+  } else {
+    document.getElementById('posContainer').innerHTML = '<div class="pos-list">' + d.positions.map(p => {
+      const rate = p.hasLivePrice ? p.unrealizedRate : 0;
+      // -1.2% ~ +2.0% 구간에서의 진행률
+      const pctBar = Math.max(0, Math.min(100, ((rate - (-1.2)) / (2.0 - (-1.2))) * 100));
+      const barColor = rate >= 0 ? 'var(--pos)' : 'var(--neg)';
+      const priceText = p.hasLivePrice ? fmtNum(p.currentPrice) + '원' : '시세 대기';
+      const pnlMain = p.hasLivePrice ? fmtSignedNum(p.unrealizedPnL) + '원' : '-';
+      const pnlSub = p.hasLivePrice ? fmtPct(p.unrealizedRate) : '장중 시세 없음';
+      return ` + "`" + `
+        <div class="pos-item">
+          <div class="pos-top">
+            <div>
+              <span class="sym-name">${esc(p.name)}</span>
+              <span class="sym-code">${esc(p.symbol)}</span>
+              <span class="badge ${p.mode === 'live' ? 'pos' : 'buy'}" style="margin-left:6px">${esc(modeLabel(p.mode))}</span>
+            </div>
+            <div class="pos-pnl ${pnlClass(p.unrealizedPnL)}">
+              <div class="pos-pnl-main num">${pnlMain}</div>
+              <div class="pos-pnl-sub num">${pnlSub}</div>
+            </div>
+          </div>
+          <div class="pos-meta">
+            <div class="meta-box">매수가<strong class="num">${fmtNum(p.entryPrice)}원</strong></div>
+            <div class="meta-box">현재가<strong class="num">${priceText}</strong></div>
+            <div class="meta-box">수량 / 투입<strong class="num">${p.qty}주 · ${fmtNum(p.invested)}원</strong></div>
+            <div class="meta-box">매수 시각<strong class="num">${esc(p.entryTime)}</strong></div>
+          </div>
+          <div class="bar-wrap"><div class="bar-fill" style="width:${pctBar}%;background:${barColor}"></div></div>
+          <div class="bar-labels num"><span>손절 -1.2%</span><span>진입 0%</span><span>익절 +2.0%</span></div>
+        </div>
+      ` + "`" + `;
+    }).join('') + '</div>';
+  }
+
+  // Candidates
+  if (!d.candidates || !d.candidates.length) {
+    document.getElementById('candMeta').textContent = '후보 없음';
+    document.getElementById('candContainer').innerHTML = '<div class="empty">수신된 Muse 후보 목록이 없습니다.</div>';
+  } else {
+    document.getElementById('candMeta').textContent = (d.candidatesDate || '') + (d.candidatesActive ? ' · 활성' : ' · 만료됨');
+    document.getElementById('candContainer').innerHTML = '<div class="cand-list">' + d.candidates.map(c => {
+      let badgeCls = 'idle';
+      if (c.signalState === 'HOLDING') badgeCls = 'pos';
+      else if (c.signalState === 'PENDING' || c.signalState === 'BUY_SIGNAL') badgeCls = 'buy';
+      else if (c.signalState === 'COOLDOWN') badgeCls = 'warn';
+      const pricePart = c.price > 0 ? ` + "`" + `현재가 <strong class="num">${fmtNum(c.price)}원</strong>` + "`" + ` : '시세 대기';
+      const metricPart = c.hasMetrics ? ` + "`" + ` · 15분 모멘텀 <strong class="num ${pnlClass(c.momentumPct)}">${fmtPct(c.momentumPct)}</strong> · 30분 평균 <span class="num">${fmtNum(c.avg30)}원</span>` + "`" + ` : '';
+      return ` + "`" + `
+        <div class="cand-item">
+          <div class="cand-top">
+            <div><span class="sym-name">${esc(c.name || c.symbol)}</span><span class="sym-code">${esc(c.symbol)}</span></div>
+            <span class="badge ${badgeCls}">${esc(c.signalLabel)}</span>
+          </div>
+          <div class="cand-metrics">${pricePart}${metricPart}</div>
+          ${c.reason ? ` + "`" + `<div class="cand-reason">${esc(c.reason)}</div>` + "`" + ` : ''}
+        </div>
+      ` + "`" + `;
+    }).join('') + '</div>';
+  }
+
+  renderTrades();
+
+  document.getElementById('lastRunMeta').textContent = '마지막 실행: ' + d.lastRunAt;
+  document.getElementById('logBox').textContent = (d.recentLog && d.recentLog.length) ? d.recentLog.join('\n') : '로그 없음';
+}
+
+function renderTrades() {
+  const all = currentData.trades || [];
+  const list = all.filter(t => {
+    if (currentFilter === 'open') return t.status === 'OPEN';
+    if (currentFilter === 'closed') return t.status === 'CLOSED';
+    if (currentFilter === 'today') return t.isToday;
+    return true;
+  });
+  const openCnt = all.filter(t => t.status === 'OPEN').length;
+  const closedCnt = all.filter(t => t.status === 'CLOSED').length;
+  document.getElementById('tradeMeta').textContent = ` + "`" + `총 ${all.length}건 (보유 중 ${openCnt}건 · 매도 완료 ${closedCnt}건)` + "`" + `;
+
+  if (!list.length) {
+    document.getElementById('tradeContainer').innerHTML = '<div class="empty">표시할 매수 · 매도 내역이 없습니다.</div>';
+    return;
+  }
+
+  const cardsHTML = '<div class="trade-cards">' + list.map(t => {
+    const isOpen = t.status === 'OPEN';
+    const statusBadge = isOpen
+      ? '<span class="badge buy">매수 후 보유 중</span>'
+      : ` + "`" + `<span class="badge ${t.pnl >= 0 ? 'pos' : 'sell'}">매도 완료 · ${esc(t.sellReason || '청산')}</span>` + "`" + `;
+    const sellLabel = isOpen ? '현재 평가' : '매도';
+    const sellVal = isOpen
+      ? (t.hasLivePrice ? fmtNum(t.currentPrice) + '원 (보유 중)' : '장중 시세 대기')
+      : `${fmtNum(t.sellPrice)}원`;
+    const sellTime = isOpen ? '아직 매도하지 않음' : (t.sellTime || '-');
+    const pnlText = (isOpen && !t.hasLivePrice) ? '-' : `${fmtSignedNum(t.pnl)}원 (${fmtPct(t.returnRate)})`;
+    return ` + "`" + `
+      <div class="trade-card">
+        <div class="trade-card-top">
+          <div>
+            <span class="sym-name">${esc(t.name)}</span>
+            <span class="sym-code">${esc(t.symbol)}</span>
+          </div>
+          ${statusBadge}
+        </div>
+        <div class="trade-grid">
+          <div>매수 일시<strong class="num">${esc(t.buyTime)}</strong></div>
+          <div>매수가 · 수량<strong class="num">${fmtNum(t.buyPrice)}원 · ${t.qty}주</strong></div>
+          <div>${sellLabel}<strong class="num">${esc(sellVal)}</strong></div>
+          <div>매도 일시<strong class="num">${esc(sellTime)}</strong></div>
+          <div>실현/평가 손익<strong class="num ${pnlClass(t.pnl)}">${pnlText}</strong></div>
+          <div>구분<strong>${esc(modeLabel(t.mode))}</strong></div>
+        </div>
+      </div>
+    ` + "`" + `;
+  }).join('') + '</div>';
+
+  const rowsHTML = list.map(t => {
+    const isOpen = t.status === 'OPEN';
+    const statusBadge = isOpen
+      ? '<span class="badge buy">보유 중</span>'
+      : ` + "`" + `<span class="badge ${t.pnl >= 0 ? 'pos' : 'sell'}">${esc(t.sellReason || '매도 완료')}</span>` + "`" + `;
+    const sellPriceCell = isOpen
+      ? (t.hasLivePrice ? ` + "`" + `<span class="num">${fmtNum(t.currentPrice)}원</span> <span class="card-sub">(현재가)</span>` + "`" + ` : '<span class="card-sub">보유 중</span>')
+      : ` + "`" + `<span class="num">${fmtNum(t.sellPrice)}원</span>` + "`" + `;
+    const sellTimeCell = isOpen ? '<span class="card-sub">매수 후 보유 중</span>' : ` + "`" + `<span class="num">${esc(t.sellTime || '-')}</span>` + "`" + `;
+    const pnlCell = (isOpen && !t.hasLivePrice)
+      ? '-'
+      : ` + "`" + `<span class="num ${pnlClass(t.pnl)}" style="font-weight:700">${fmtSignedNum(t.pnl)}원 (${fmtPct(t.returnRate)})</span>` + "`" + `;
+    return ` + "`" + `
+      <tr>
+        <td><strong>${esc(t.name)}</strong> <span class="sym-code">${esc(t.symbol)}</span></td>
+        <td>${statusBadge}</td>
+        <td class="num">${esc(t.buyTime)}</td>
+        <td class="td-right num">${fmtNum(t.buyPrice)}원 · ${t.qty}주</td>
+        <td>${sellTimeCell}</td>
+        <td class="td-right">${sellPriceCell}</td>
+        <td class="td-right">${pnlCell}</td>
+      </tr>
+    ` + "`" + `;
+  }).join('');
+
+  const tableHTML = ` + "`" + `
+    <div class="trade-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>종목</th>
+            <th>상태</th>
+            <th>매수 일시</th>
+            <th class="td-right">매수가 · 수량</th>
+            <th>매도 일시</th>
+            <th class="td-right">매도가 / 현재가</th>
+            <th class="td-right">손익 (수익률)</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHTML}</tbody>
+      </table>
+    </div>
+  ` + "`" + `;
+
+  document.getElementById('tradeContainer').innerHTML = cardsHTML + tableHTML;
+}
+
+document.getElementById('tradeTabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('.tab');
+  if (!btn) return;
+  currentFilter = btn.dataset.filter;
+  document.querySelectorAll('#tradeTabs .tab').forEach(el => el.classList.toggle('active', el === btn));
+  renderTrades();
+});
+
+async function refreshData() {
+  const btn = document.getElementById('refreshBtn');
+  btn.textContent = '갱신 중...';
+  try {
+    const res = await fetch('today.php?format=json', {cache: 'no-store'});
+    if (res.status === 401) {
+      location.reload();
+      return;
+    }
+    if (res.ok) {
+      const data = await res.json();
+      render(data);
+    }
+  } catch (err) {
+    console.error(err);
+  } finally {
+    btn.textContent = '새로고침';
+  }
+}
+
+document.getElementById('refreshBtn').addEventListener('click', refreshData);
+render(INITIAL_DATA);
+setInterval(refreshData, 30000);
+</script>
+</body>
+</html>`
+}

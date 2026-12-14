@@ -203,6 +203,10 @@ type State struct {
 	PendingDecision *PendingDecision  `json:"pending_decision"`
 	Approved        *ApprovedDecision `json:"approved_decision"`
 	LastDecisionID  string            `json:"last_decision_id"`
+	LastTickResult  string            `json:"last_tick_result,omitempty"`
+	LastSignalAt    int64             `json:"last_signal_at,omitempty"`
+	LastSignalSym   string            `json:"last_signal_symbol,omitempty"`
+	LastSignalMsg   string            `json:"last_signal_msg,omitempty"`
 }
 
 func newState() *State {
@@ -265,6 +269,27 @@ type DecisionData struct {
 	Action     string `json:"action"`
 	Reason     string `json:"reason"`
 	ReceivedAt int64  `json:"received_at"`
+}
+
+// TradeRecord는 매수부터 매도(또는 보유 중)까지의 개별 거래 이력입니다.
+type TradeRecord struct {
+	ID         string  `json:"id"`
+	Date       string  `json:"date"`
+	Symbol     string  `json:"symbol"`
+	Name       string  `json:"name"`
+	Mode       string  `json:"mode"`
+	Qty        int64   `json:"qty"`
+	BuyPrice   float64 `json:"buy_price"`
+	BuyTime    int64   `json:"buy_time"`
+	BuyOrderID string  `json:"buy_order_id,omitempty"`
+	Status     string  `json:"status"` // "OPEN" | "CLOSED"
+	SellPrice  float64 `json:"sell_price,omitempty"`
+	SellTime   int64   `json:"sell_time,omitempty"`
+	SellReason string  `json:"sell_reason,omitempty"`
+	Commission float64 `json:"commission,omitempty"`
+	Tax        float64 `json:"tax,omitempty"`
+	PnL        float64 `json:"pnl,omitempty"`
+	ReturnRate float64 `json:"return_rate,omitempty"`
 }
 
 type tokenCache struct {
@@ -387,6 +412,21 @@ func (s *store) saveToken(t *tokenCache) {
 }
 
 func (s *store) clearToken() { os.Remove(s.path("token.json")) }
+
+func (s *store) loadTrades() []*TradeRecord {
+	var list []*TradeRecord
+	if !readJSON(s.path("trades.json"), &list) || list == nil {
+		return []*TradeRecord{}
+	}
+	return list
+}
+
+func (s *store) saveTrades(list []*TradeRecord) error {
+	if len(list) > 2000 {
+		list = list[len(list)-2000:]
+	}
+	return writeJSONAtomic(s.path("trades.json"), list)
+}
 
 // 후보 목록이 오늘 사용할 수 있는 상태인지. 날짜가 너무 오래됐으면 후보 없음으로 취급합니다.
 func candidatesActive(c *CandidatesData, today string) bool {

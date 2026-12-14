@@ -44,6 +44,7 @@ func main() {
 	mux.HandleFunc("/toss-proxy/state.php", srv.handleState)
 	mux.HandleFunc("/toss-proxy/engine.php", srv.handleEngineRun)
 	mux.HandleFunc("/toss-proxy/admin.php", srv.handleAdmin)
+	mux.HandleFunc("/toss-proxy/today.php", srv.handleToday)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
