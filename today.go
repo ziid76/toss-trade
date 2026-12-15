@@ -723,6 +723,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     <div class="actions">
       <span id="modeBadge" class="pill mode-off">-</span>
       <button id="refreshBtn" class="pill" type="button">새로고침</button>
+      <a class="pill" href="backtest">모델 백테스트</a>
       <a class="pill" href="admin">관리 설정</a>
       <a class="pill" href="?logout=1">로그아웃</a>
     </div>

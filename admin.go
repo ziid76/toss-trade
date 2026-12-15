@@ -195,7 +195,8 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				DailyLossLimit: lossLimit,
 				Universe:       universe,
 				// 기본은 Muse 판단 대기 ON. '기계적 진입' 체크 시에만 판단 없이 진입합니다.
-				RequireMuse: !form.Has("mechanical_entry"),
+				RequireMuse:  !form.Has("mechanical_entry"),
+				PrimaryModel: cfg.settings().PrimaryModel,
 			})
 			cfg.TradingSet = true
 			if s.store.saveConfig(cfg) == nil {
@@ -483,8 +484,9 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
       </div>
     </div>
     <div class="actions">
-      <span class="pill mode-` + h(set.Mode) + `">` + h(modeText) + `</span>
+      <span class="pill mode-` + h(set.Mode) + `">` + h(modeText) + ` · 주모델:` + h(set.PrimaryModel) + `</span>
       <a class="pill" href="today">퀀트 대시보드</a>
+      <a class="pill" href="backtest">모델 백테스트</a>
       <a class="pill" href="?logout=1">로그아웃</a>
     </div>
   </header>

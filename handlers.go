@@ -273,34 +273,78 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		decisionID = "cmd" + time.Now().In(kst).Format("060102150405") + randomHex(3)
 	}
 	reason := truncateRunes(strings.TrimSpace(toString(input["reason"])), 500)
+	model := normalizeModelName(toString(input["model"]))
+	nowUnix := time.Now().Unix()
 	data := &DecisionData{
 		DecisionID: decisionID,
 		Action:     action,
 		Reason:     reason,
-		ReceivedAt: time.Now().Unix(),
+		Model:      model,
+		ReceivedAt: nowUnix,
 	}
 
 	s.store.mu.Lock()
+	cfg := s.store.loadConfig()
+	primaryModel := "muse"
+	if cfg != nil {
+		primaryModel = cfg.settings().PrimaryModel
+	}
+	applied := model == primaryModel
+
+	st := s.store.loadState()
+	sym := strings.ToUpper(strings.TrimSpace(toString(input["symbol"])))
+	if sym == "" && st.PendingDecision != nil && st.PendingDecision.ID == decisionID {
+		sym = st.PendingDecision.Symbol
+	}
+	judgments := s.store.loadModelJudgments()
+	judgments = append(judgments, &ModelJudgment{
+		ID:         "mj" + time.Now().In(kst).Format("060102150405") + randomHex(3),
+		DecisionID: decisionID,
+		Model:      model,
+		Action:     action,
+		Reason:     reason,
+		Symbol:     sym,
+		Applied:    applied,
+		ReceivedAt: nowUnix,
+	})
+	s.store.saveModelJudgments(judgments)
+
+	if !applied {
+		s.store.engineLog("모델 판정 기록(백테스트용): " + model + " -> " + action +
+			" (id=" + decisionID + ", 주모델=" + primaryModel + ")")
+		s.store.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":           true,
+			"decisionId":   decisionID,
+			"action":       action,
+			"model":        model,
+			"primaryModel": primaryModel,
+			"applied":      false,
+		})
+		return
+	}
+
 	if action == "approve" || action == "reject" {
-		st := s.store.loadState()
 		if p := st.PendingDecision; p != nil && p.TwoStage {
-			cfg := s.store.loadConfig()
 			if cfg == nil || cfg.settings().Mode != p.Mode || !cfg.settings().RequireMuse || !validSignal(p, time.Now()) || !s.store.receiveReview(*p, *data) {
 				s.store.mu.Unlock()
 				writeError(w, 409, "만료, 설정 변경 또는 기존 판단과 충돌한 검토입니다.")
 				return
 			}
 			s.store.mu.Unlock()
-			writeJSON(w, 200, map[string]any{"ok": true, "decisionId": decisionID, "action": action, "stage": "review"})
+			writeJSON(w, 200, map[string]any{
+				"ok": true, "decisionId": decisionID, "action": action,
+				"model": model, "primaryModel": primaryModel, "applied": true, "stage": "review",
+			})
 			return
 		}
 	}
 	if prev := s.store.loadDecision(); prev != nil {
-		s.store.engineLog("Muse 판단 명령이 이전 미반영 명령을 덮어씁니다: " + prev.Action + " -> " + action)
+		s.store.engineLog("주모델(" + primaryModel + ") 판단 명령이 이전 미반영 명령을 덮어씁니다: " + prev.Action + " -> " + action)
 	}
 	err := s.store.saveDecision(data)
 	if err == nil {
-		msg := "Muse 판단 명령 수신: " + action + " (id=" + decisionID + ")"
+		msg := "주모델(" + primaryModel + ") 판단 명령 수신: " + action + " (id=" + decisionID + ")"
 		if reason != "" {
 			msg += " - " + reason
 		}
@@ -312,9 +356,12 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]interface{}{
-		"ok":         true,
-		"decisionId": decisionID,
-		"action":     action,
+		"ok":           true,
+		"decisionId":   decisionID,
+		"action":       action,
+		"model":        model,
+		"primaryModel": primaryModel,
+		"applied":      true,
 	})
 }
 

@@ -480,6 +480,7 @@ func (e *engine) tickLocked(source string) string {
 	}
 	prices, times := e.fetchPrices(cfg, symbols)
 	e.store.markReviews(prices, nowUnix)
+	e.updatePendingSignals(prices, today, hm, nowUnix)
 	if len(symbols) > 0 && len(prices) == 0 {
 		e.store.saveState(st)
 		return "시세 조회 실패"
@@ -853,14 +854,28 @@ func (e *engine) tickLocked(source string) string {
 	st.LastSignalMsg = sigMsg
 	e.log(sigMsg)
 
+	names := e.store.candidateNames()
+	sigID := "dec" + now.Format("060102150405") + randomHex(3)
+	e.recordSignal(&SignalRecord{
+		ID:          sigID,
+		Date:        today,
+		Symbol:      best.symbol,
+		Name:        names[best.symbol],
+		Side:        "BUY",
+		SignalPrice: best.price,
+		Momentum:    best.momentum,
+		Avg30:       best.avg30,
+		CreatedAt:   nowUnix,
+		Outcome:     "PENDING",
+	})
+
 	if set.RequireMuse {
-		names := e.store.candidateNames()
 		reviewCfg := e.store.gptSettings()
 		st.PendingDecision = &PendingDecision{
 			TwoStage: reviewCfg.twoStage(), ReviewRevision: reviewCfg.Revision,
 			Market: index.Symbol, IndexChangeRate: index.ChangeRate, IndexRecoveryPP: index.RecoveryPP,
 			IndexTrend15m: index.Trend15mRate, IndexFetchedAt: index.FetchedAt,
-			ID:        "dec" + now.Format("060102150405") + randomHex(3),
+			ID:        sigID,
 			Symbol:    best.symbol,
 			Name:      names[best.symbol],
 			Price:     best.price,
@@ -960,6 +975,70 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 }
 
 // 내장 스케줄러: 1분마다 틱 실행 (별도 cron 불필요)
+func (e *engine) recordSignal(sig *SignalRecord) {
+	if sig == nil || sig.Symbol == "" || sig.SignalPrice <= 0 {
+		return
+	}
+	signals := e.store.loadSignals()
+	signals = append(signals, sig)
+	e.store.saveSignals(signals)
+}
+
+// 대기 중인 시그널의 이후 가격 변동을 추적해 익절(+2%)/손절(-1.2%)/장마감(EOD) 결과를 기록합니다.
+func (e *engine) updatePendingSignals(prices map[string]float64, today, hm string, nowUnix int64) {
+	signals := e.store.loadSignals()
+	if len(signals) == 0 {
+		return
+	}
+	changed := false
+	for _, sig := range signals {
+		if sig.Outcome != "PENDING" || sig.SignalPrice <= 0 {
+			continue
+		}
+		price, ok := prices[sig.Symbol]
+		if !ok || price <= 0 {
+			if sig.Date != today {
+				sig.Outcome = "EOD"
+				sig.OutcomeTime = nowUnix
+				changed = true
+			}
+			continue
+		}
+		rate := (price - sig.SignalPrice) / sig.SignalPrice
+		if rate > sig.MaxFavRate {
+			sig.MaxFavRate = rate
+			changed = true
+		}
+		if rate < sig.MaxAdvRate {
+			sig.MaxAdvRate = rate
+			changed = true
+		}
+		switch {
+		case rate >= takeProfitRate:
+			sig.Outcome = "TP"
+			sig.OutcomePrice = price
+			sig.OutcomeTime = nowUnix
+			sig.OutcomeRate = rate
+			changed = true
+		case rate <= stopLossRate:
+			sig.Outcome = "SL"
+			sig.OutcomePrice = price
+			sig.OutcomeTime = nowUnix
+			sig.OutcomeRate = rate
+			changed = true
+		case sig.Date != today || hm >= forceCloseTime:
+			sig.Outcome = "EOD"
+			sig.OutcomePrice = price
+			sig.OutcomeTime = nowUnix
+			sig.OutcomeRate = rate
+			changed = true
+		}
+	}
+	if changed {
+		e.store.saveSignals(signals)
+	}
+}
+
 func (e *engine) runScheduler() {
 	// 시작 직후 한 번, 이후 매분 정각 근처에 실행
 	time.Sleep(5 * time.Second)

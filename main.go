@@ -63,6 +63,7 @@ func main() {
 		{"/toss-proxy/engine", srv.handleEngineRun},
 		{"/toss-proxy/admin", srv.handleAdmin},
 		{"/toss-proxy/today", srv.handleToday},
+		{"/toss-proxy/backtest", srv.handleBacktest},
 	} {
 		mux.HandleFunc(p.path, p.fn)
 		mux.HandleFunc(p.path+".php", p.fn)

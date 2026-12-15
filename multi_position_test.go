@@ -244,3 +244,71 @@ func TestImportTradesFromLog(t *testing.T) {
 		t.Fatalf("expected idempotent skip, got added=%d skipped=%d", added2, skipped2)
 	}
 }
+
+// 다중 모델(muse, gpt, luna, terra) 판정 백테스트 시뮬레이션과 주모델 지정 기능을 검증합니다.
+func TestBacktestAndPrimaryModel(t *testing.T) {
+	s, err := newStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		AdminPasswordHash: hashPassword("testpassword123"),
+		ProxyToken:        "tok-bt",
+		Trading: TradingSettings{
+			Mode:         "paper",
+			Budget:       1000000,
+			MaxTrades:    20,
+			PrimaryModel: "muse",
+		},
+		TradingSet: true,
+	}
+	if err := s.saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 시그널 2건: sig1=익절(+2%), sig2=손절(-1.2%)
+	s.saveSignals([]*SignalRecord{
+		{ID: "sig1", Date: "2026-12-15", Symbol: "005930", Name: "삼성전자", Side: "BUY", SignalPrice: 100000, CreatedAt: 1000, Outcome: "TP", OutcomeRate: 0.02, MaxFavRate: 0.021, MaxAdvRate: -0.002},
+		{ID: "sig2", Date: "2026-12-15", Symbol: "000660", Name: "SK하이닉스", Side: "BUY", SignalPrice: 200000, CreatedAt: 2000, Outcome: "SL", OutcomeRate: -0.012, MaxFavRate: 0.003, MaxAdvRate: -0.013},
+	})
+	// gpt: sig1 approve(승), sig2 reject(손실방어) -> 승률 100%, 정확도 100%
+	// muse: sig1 approve(승), sig2 approve(패) -> 승률 50%, 정확도 50%
+	// luna: sig1 reject(놓침), sig2 approve(패) -> 승률 0%, 정확도 0%
+	s.saveModelJudgments([]*ModelJudgment{
+		{ID: "j1", DecisionID: "sig1", Model: "gpt", Action: "approve", Symbol: "005930", ReceivedAt: 1001},
+		{ID: "j2", DecisionID: "sig2", Model: "gpt", Action: "reject", Symbol: "000660", ReceivedAt: 2001},
+		{ID: "j3", DecisionID: "sig1", Model: "muse", Action: "approve", Symbol: "005930", ReceivedAt: 1002},
+		{ID: "j4", DecisionID: "sig2", Model: "muse", Action: "approve", Symbol: "000660", ReceivedAt: 2002},
+		{ID: "j5", DecisionID: "sig1", Model: "luna", Action: "reject", Symbol: "005930", ReceivedAt: 1003},
+		{ID: "j6", DecisionID: "sig2", Model: "luna", Action: "approve", Symbol: "000660", ReceivedAt: 2003},
+	})
+
+	srv := &server{store: s, engine: &engine{store: s}}
+	report := srv.runBacktestSimulation(2.0, -1.2)
+	if report.RecommendedModel != "gpt" {
+		t.Fatalf("expected recommended model gpt, got %s", report.RecommendedModel)
+	}
+	if len(report.Models) != 3 || report.Models[0].Model != "gpt" || report.Models[0].WinRate != 100 {
+		t.Fatalf("unexpected model ranking: %+v", report.Models)
+	}
+	if report.Models[1].Model != "muse" || report.Models[1].WinRate != 50 {
+		t.Fatalf("unexpected second model: %+v", report.Models[1])
+	}
+
+	// 주모델을 gpt로 변경
+	req := httptest.NewRequest(http.MethodPost, "/toss-proxy/backtest", nil)
+	req.Header.Set("X-Proxy-Token", "tok-bt")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.PostForm = map[string][]string{
+		"set_primary":   {"1"},
+		"primary_model": {"gpt"},
+	}
+	rec := httptest.NewRecorder()
+	srv.handleBacktest(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 from handleBacktest, got %d", rec.Code)
+	}
+	if got := s.loadConfig().settings().PrimaryModel; got != "gpt" {
+		t.Fatalf("expected primary model gpt, got %s", got)
+	}
+}

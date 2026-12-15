@@ -62,6 +62,7 @@ type TradingSettings struct {
 	DailyLossLimit int64    `json:"daily_loss_limit"`
 	Universe       []string `json:"universe"`
 	RequireMuse    bool     `json:"require_muse"`
+	PrimaryModel   string   `json:"primary_model,omitempty"`
 }
 
 func defaultTrading() TradingSettings {
@@ -71,7 +72,8 @@ func defaultTrading() TradingSettings {
 		MaxTrades:      hardMaxTrades,
 		DailyLossLimit: hardDailyLossLimit,
 		Universe:       defaultUniverse(),
-		RequireMuse:    true, // 기본은 Muse 판단 대기 ON
+		RequireMuse:    true, // 기본은 주모델 판단 대기 ON
+		PrimaryModel:   "muse",
 	}
 }
 
@@ -111,7 +113,16 @@ func normalizeTrading(t TradingSettings) TradingSettings {
 		clean = defaultUniverse()
 	}
 	t.Universe = clean
+	t.PrimaryModel = normalizeModelName(t.PrimaryModel)
 	return t
+}
+
+func normalizeModelName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return "muse"
+	}
+	return truncateRunes(s, 32)
 }
 
 type Config struct {
@@ -283,6 +294,38 @@ type DecisionData struct {
 	DecisionID string `json:"decisionId"`
 	Action     string `json:"action"`
 	Reason     string `json:"reason"`
+	Model      string `json:"model,omitempty"`
+	ReceivedAt int64  `json:"received_at"`
+}
+
+// SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
+type SignalRecord struct {
+	ID           string  `json:"id"`
+	Date         string  `json:"date"`
+	Symbol       string  `json:"symbol"`
+	Name         string  `json:"name"`
+	Side         string  `json:"side"` // "BUY" | "SELL"
+	SignalPrice  float64 `json:"signal_price"`
+	Momentum     float64 `json:"momentum,omitempty"`
+	Avg30        float64 `json:"avg30,omitempty"`
+	CreatedAt    int64   `json:"created_at"`
+	Outcome      string  `json:"outcome"` // "PENDING" | "TP" | "SL" | "EOD"
+	OutcomePrice float64 `json:"outcome_price,omitempty"`
+	OutcomeTime  int64   `json:"outcome_time,omitempty"`
+	OutcomeRate  float64 `json:"outcome_rate,omitempty"`
+	MaxFavRate   float64 `json:"max_fav_rate,omitempty"`
+	MaxAdvRate   float64 `json:"max_adv_rate,omitempty"`
+}
+
+// ModelJudgment는 각 AI 모델(muse, gpt, luna, terra 등)이 특정 신호에 대해 내린 판정 기록입니다.
+type ModelJudgment struct {
+	ID         string `json:"id"`
+	DecisionID string `json:"decisionId"`
+	Model      string `json:"model"`
+	Action     string `json:"action"` // "approve" | "reject" | "hold" | "sell"
+	Reason     string `json:"reason,omitempty"`
+	Symbol     string `json:"symbol,omitempty"`
+	Applied    bool   `json:"applied"`
 	ReceivedAt int64  `json:"received_at"`
 }
 
@@ -440,6 +483,36 @@ func (s *store) saveTrades(list []*TradeRecord) error {
 		list = list[len(list)-2000:]
 	}
 	return writeJSONAtomic(s.path("trades.json"), list)
+}
+
+func (s *store) loadSignals() []*SignalRecord {
+	var list []*SignalRecord
+	if !readJSON(s.path("signals.json"), &list) || list == nil {
+		return []*SignalRecord{}
+	}
+	return list
+}
+
+func (s *store) saveSignals(list []*SignalRecord) error {
+	if len(list) > 2000 {
+		list = list[len(list)-2000:]
+	}
+	return writeJSONAtomic(s.path("signals.json"), list)
+}
+
+func (s *store) loadModelJudgments() []*ModelJudgment {
+	var list []*ModelJudgment
+	if !readJSON(s.path("model_judgments.json"), &list) || list == nil {
+		return []*ModelJudgment{}
+	}
+	return list
+}
+
+func (s *store) saveModelJudgments(list []*ModelJudgment) error {
+	if len(list) > 5000 {
+		list = list[len(list)-5000:]
+	}
+	return writeJSONAtomic(s.path("model_judgments.json"), list)
 }
 
 // 후보 목록이 오늘 사용할 수 있는 상태인지. 날짜가 너무 오래됐으면 후보 없음으로 취급합니다.
