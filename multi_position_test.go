@@ -66,6 +66,50 @@ func TestMultiPositionBuySell(t *testing.T) {
 	if len(reloaded.positions()) != 1 || reloaded.Position == nil || reloaded.Position.Symbol != "005930" {
 		t.Fatalf("reload: %+v / %+v", reloaded.positions(), reloaded.Position)
 	}
+	e.finalizeSell(reloaded, "005930", "부분 체결", 1, 180000, 0, 0)
+	if pos := reloaded.findPosition("005930"); pos == nil || pos.Qty != 1 {
+		t.Fatal("partial fill lost remaining position")
+	}
+	reloaded.ForceClose = true
+	e.finalizeSell(reloaded, "005930", "잔량 체결", 1, 180000, 0, 0)
+	if reloaded.ForceClose || len(reloaded.positions()) != 0 {
+		t.Fatal("last sold position restored")
+	}
+}
+
+func TestManualSaleAcrossTicks(t *testing.T) {
+	s, err := newStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := newState()
+	st.Positions = []*Position{{Symbol: "012330", Qty: 1, Mode: "live", Date: "2026-12-14", EntryPrice: 381000}}
+	if err := s.saveState(st); err != nil {
+		t.Fatal(err)
+	}
+	cleanups := 0
+	for i := 0; i < 3; i++ {
+		st = s.loadState()
+		if st.findPosition("012330") != nil {
+			cleanups++
+			st.removePosition("012330")
+			if len(st.positions()) != 0 {
+				t.Fatal("removed position restored")
+			}
+		}
+		if err := s.saveState(st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cleanups != 1 || st.Position != nil || st.investedAmount() != 0 {
+		t.Fatalf("cleanups=%d, legacy=%+v", cleanups, st.Position)
+	}
+	if err := os.WriteFile(s.path("state.json"), []byte(`{"positions":[],"position":{"symbol":"012330","qty":1}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if st = s.loadState(); st.Position != nil || len(st.positions()) != 0 {
+		t.Fatal("stale legacy copy overrode empty list")
+	}
 }
 
 // 매수·매도 시 trades.json 기록과 today.php 대시보드 집계(보유 중/매도 완료/누적수익률)를 검증합니다.

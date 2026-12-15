@@ -25,11 +25,11 @@ const tossAPIBase = "https://openapi.tossinvest.com"
 // 코드에 박힌 하드캡. 관리 화면 설정으로는 줄일 수만 있고 늘릴 수 없습니다.
 const (
 	hardBudgetCap      = 20000000 // 총 투입 한도 (원, 전 포지션 합산)
-	hardMaxTrades      = 20      // 하루 최대 진입 횟수
-	maxPositions       = 3       // 동시 보유 종목 수 상한
-	hardDailyLossLimit = 30000   // 하루 누적 실현손실 한도 (원)
-	takeProfitRate     = 0.02    // 익절 +2%
-	stopLossRate       = -0.012  // 손절 -1.2%
+	hardMaxTrades      = 20       // 하루 최대 진입 횟수
+	maxPositions       = 3        // 동시 보유 종목 수 상한
+	hardDailyLossLimit = 30000    // 하루 누적 실현손실 한도 (원)
+	takeProfitRate     = 0.02     // 익절 +2%
+	stopLossRate       = -0.012   // 손절 -1.2%
 	entryStart         = "09:10"
 	entryEnd           = "14:30"
 	forceCloseTime     = "15:15"
@@ -216,12 +216,16 @@ func newState() *State {
 	}
 }
 
-// 보유 포지션 목록. 구버전 상태 파일(position만 있는 경우)도 여기서 흡수합니다.
+// 실행 중에는 Positions만 사용합니다. 마지막 매도 후 호환용 복사본을 복원하지 않습니다.
 func (st *State) positions() []*Position {
-	if len(st.Positions) == 0 && st.Position != nil {
-		st.Positions = []*Position{st.Position}
-	}
 	return st.Positions
+}
+
+func (st *State) syncLegacyPosition() {
+	st.Position = nil
+	if len(st.Positions) > 0 {
+		st.Position = st.Positions[0]
+	}
 }
 
 func (st *State) findPosition(symbol string) *Position {
@@ -241,6 +245,7 @@ func (st *State) removePosition(symbol string) {
 		}
 	}
 	st.Positions = kept
+	st.syncLegacyPosition()
 }
 
 // 전 포지션 투입액 합계 (진입가 × 수량). 총 한도 판정의 기준입니다.
@@ -358,18 +363,17 @@ func (s *store) loadState() *State {
 	if st.Cooldown == nil {
 		st.Cooldown = map[string]int64{}
 	}
-	// 구버전 단일 포지션(position 필드만 있는 상태 파일)을 목록으로 마이그레이션
-	st.positions()
+	// 명시적인 빈 목록은 전량 청산 상태입니다. 구버전 데이터는 로드 시에만 변환합니다.
+	if st.Positions == nil && st.Position != nil {
+		st.Positions = []*Position{st.Position}
+	}
+	st.syncLegacyPosition()
 	return st
 }
 
 func (s *store) saveState(st *State) error {
 	// 구버전 바이너리로 롤백해도 첫 포지션은 보이도록 position에 복사해 둡니다.
-	if pos := st.positions(); len(pos) > 0 {
-		st.Position = pos[0]
-	} else {
-		st.Position = nil
-	}
+	st.syncLegacyPosition()
 	return writeJSONAtomic(s.path("state.json"), st)
 }
 

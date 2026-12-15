@@ -551,13 +551,16 @@ func (e *engine) tickLocked(source string) string {
 			}
 			heldQty := int64(holdings[pos.Symbol].Qty)
 			if heldQty <= 0 {
-				e.log("보유 내역에 종목이 없어 포지션 기록을 지웁니다(수동 매도 추정): " + e.label(pos.Symbol))
 				e.closeOpenTrades(pos.Symbol, "수동 매도 추정", pos.Qty, price, 0, 0)
 				st.removePosition(pos.Symbol)
 				if len(st.positions()) == 0 {
 					st.ForceClose = false
 				}
-				e.store.saveState(st)
+				if err := e.store.saveState(st); err != nil {
+					e.log("포지션 정리 저장 실패: " + e.label(pos.Symbol) + " - " + err.Error())
+					return "포지션 정리 저장 실패"
+				}
+				e.log("보유 내역에 종목이 없어 포지션 기록을 지웁니다(수동 매도 추정): " + e.label(pos.Symbol))
 				return "포지션 기록 정리"
 			}
 			sellQty := pos.Qty
