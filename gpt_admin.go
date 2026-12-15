@@ -14,7 +14,7 @@ var modelPresets = []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"}
 // Keep previously configured IDs selectable without accepting arbitrary new IDs.
 func (c gptSettings) choices() []string {
 	ids := slices.Clone(modelPresets)
-	for _, id := range append([]string{c.Model, c.BackupModel}, c.CompareModels...) {
+	for _, id := range append([]string{c.Model, c.BackupModel, c.FinalModel}, c.CompareModels...) {
 		if id != "" && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
@@ -55,6 +55,10 @@ func (s *store) gptAdmin(f url.Values) string {
 		options := c.choices()
 		c.Model = f.Get("gpt_model")
 		c.BackupModel = f.Get("backup_model")
+		c.FinalModel = f.Get("final_model")
+		if !slices.Contains(options, c.finalModel()) {
+			return "최종 검토 모델을 확인하세요."
+		}
 		if !slices.Contains(options, c.Model) || !slices.Contains(options, c.backupModel()) {
 			return "목록에서 모델을 선택하세요."
 		}
@@ -72,13 +76,16 @@ func (s *store) gptAdmin(f url.Values) string {
 		}
 		c.Mode = f.Get("gpt_mode")
 		wait, err := strconv.Atoi(f.Get("gpt_wait"))
-		if err != nil || wait < 60 || wait > 900 || (!c.backup() && c.Mode != "compare" && c.Mode != "off") {
+		if err != nil || wait < 60 || wait > 900 || (!c.backup() && !c.twoStage() && c.Mode != "compare" && c.Mode != "off") {
 			return "모델, 작동 방식과 대기 시간(60~900초)을 확인하세요."
 		}
 		if c.Mode != "off" && c.Key == "" {
 			return "GPT 키가 필요합니다."
 		}
 		c.Wait = wait
+		if c.Mode == "both" {
+			c.Wait = max(360, c.Wait)
+		}
 	case "delete":
 		c.Key = ""
 		c.Mode = "off"
@@ -91,7 +98,9 @@ func (s *store) gptAdmin(f url.Values) string {
 		}
 		rows := s.comparisons()
 		r := rows.find(p.ID)
-		if !c.ready(p, r, time.Now().Unix()) || r.Human != "" || action == "approve" && r.Verdict != "approve" {
+		now := time.Now().Unix()
+		final := c.manualFinal(p, r, now)
+		if final != (f.Get("review_stage") == "final") || !final && !c.ready(p, r, now) || r.Human != "" || !final && action == "approve" && r.Verdict != "approve" {
 			return "승인할 수 없는 신호입니다."
 		}
 		if action == "reject" {
@@ -108,7 +117,7 @@ func (s *store) gptAdmin(f url.Values) string {
 		if !s.saveComparisons(rows) {
 			return "검토 결과 저장 실패"
 		}
-		return "관리자 검토 저장 완료 · 다음 틱에 Muse 응답을 우선 확인합니다."
+		return "관리자 검토 저장 완료 · 다음 틱에 가격과 지수를 재검증합니다."
 	default:
 		return "지원하지 않는 요청입니다."
 	}
@@ -148,7 +157,7 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
  <div class="ai-grid">
  <label class="field">OpenAI API 키<input type="password" name="gpt_key" autocomplete="new-password" placeholder="변경할 때만 입력"></label>
  <label class="field">작동 방식<select name="gpt_mode">`, status, csrf)
-	for _, opt := range [][2]string{{"off", "꺼짐 · Muse만"}, {"compare", "장중 비교만"}, {"backup", "Muse 무응답 시 백업만"}, {"both", "장중 비교 + 백업"}} {
+	for _, opt := range [][2]string{{"off", "꺼짐 · Muse만"}, {"staged", "2단계 판단 · Muse 필수"}, {"both", "2단계 판단 + 무응답 백업"}, {"compare", "1차 비교만 · Muse 결정"}, {"backup", "Muse 무응답 시 백업만"}} {
 		selected := ""
 		if opt[0] == c.Mode {
 			selected = " selected"
@@ -162,9 +171,9 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
  <div class="ai-grid">
  <label class="field">장중 시그널 평가<select name="gpt_model">%s</select></label>
  <label class="field">Muse 무응답 백업<select name="backup_model"><option value="">장중 평가 모델과 동일</option>%s</select></label>
- <div class="ai-tip">백업 판단은 지정한 모델 하나만 사용합니다. 다른 모델의 결과는 비교용입니다.</div>
+ <label class="field">Muse 검토 후 최종 판단<select name="final_model"><option value="">장중 평가 모델과 동일</option>%s</select></label>
  </div>
- <fieldset><legend>장중 추가 비교 모델 · 최대 2개</legend><div class="ai-picks">`, c.Wait, modelOptions(ids, c.Model), modelOptions(ids, c.BackupModel))
+ <fieldset><legend>장중 추가 비교 모델 · 최대 2개</legend><div class="ai-picks">`, c.Wait, modelOptions(ids, c.Model), modelOptions(ids, c.BackupModel), modelOptions(ids, c.FinalModel))
 	for _, id := range ids {
 		checked := ""
 		if slices.Contains(c.CompareModels, id) {
@@ -179,13 +188,13 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
  <label class="field">연결 테스트 모델<select name="test_model">%s</select></label>
  <button name="gpt_action" value="test">저장된 키 테스트 · 유료</button>
  <button class="danger" name="gpt_action" value="delete" onclick="return confirm('GPT 키를 삭제하고 기능을 끌까요?')">키 삭제</button></form>
- <p class="ai-note">기계적 진입을 끈 상태에서 동작합니다. 모의투자는 백업을 자동 반영하며 실거래 백업에는 관리자 승인이 필요합니다. Muse 응답이 우선합니다.</p>
+ <p class="ai-note">기계적 진입을 끄세요. 2단계 판단은 신호 발생 시 1차 평가 후 Muse 검토가 오면 최종 모델을 호출합니다. Muse 거절은 진입을 차단합니다. 실거래는 관리자 승인도 필요합니다. 2단계 무응답 백업은 최소 360초 후 적용합니다.</p>
  <script>
  (()=>{
  const f=document.getElementById('ai-settings'), field=n=>f.elements.namedItem(n).value;
  function update(){
  const mode=field('gpt_mode'),main=field('gpt_model'),backup=field('backup_model')||main;
- const comparison=mode==='both'||mode==='compare';
+ const staged=mode==='both'||mode==='staged',comparison=staged||mode==='compare';
  const models=new Set(comparison?[main]:[]);
  const boxes=Array.from(f.querySelectorAll('[name=compare_model]'));
  for(const box of boxes){
@@ -196,7 +205,7 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
  if(mode==='both'||mode==='backup')models.add(backup);
  const count=boxes.filter(x=>x.checked).length;
  const msg=count>2?'추가 모델을 2개까지만 선택하세요.':mode==='off'?'GPT 호출이 꺼져 있습니다.':(mode==='backup'?'Muse 무응답 시 ':'신호 발생 즉시 ')+models.size+'개 모델 호출 · 같은 모델은 한 번만 호출합니다.';
- document.getElementById('ai-count').textContent=msg;
+ document.getElementById('ai-count').textContent=staged&&count<=2?'신호당 1차 '+models.size+'회 + Muse 응답 후 최종 1회 · 각 호출에 요금이 발생합니다.':msg;
  f.querySelector('button').disabled=count>2;
  }
  f.addEventListener('change',update);update();
@@ -205,7 +214,9 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 	rows := s.comparisons()
 	if p != nil {
 		r := rows.find(p.ID)
-		if p.Mode == "live" && c.ready(p, r, time.Now().Unix()) && r.Human == "" {
+		if c.manualFinal(p, r, time.Now().Unix()) && r.Human == "" {
+			fmt.Fprintf(&b, `<form class="warn" method="post">%s<input type="hidden" name="review_stage" value="final"><input type="hidden" name="signal" value="%s"><strong>최종 검토 · %s · 신호가 %s원 · 예상 %d주</strong><p>Muse 승인 · %s</p><p>%s 승인 · %s</p><div class="btn-row"><button name="gpt_action" value="approve" onclick="return confirm('실거래 진입을 승인할까요?')">실거래 매수 승인</button><button name="gpt_action" value="reject">진입 거절</button></div></form>`, csrf, h(p.ID), h(s.symbolLabel(p.Symbol)), fmtNum(p.Price), p.QtyEst, h(r.MuseReason), h(r.Final.Model), h(r.Final.Reason))
+		} else if p.Mode == "live" && c.ready(p, r, time.Now().Unix()) && r.Human == "" {
 			fmt.Fprintf(&b, `<form method="post">%s<input type="hidden" name="signal" value="%s"><p>실거래 검토 · %s · 신호가 %s원 · 예상 %d주 · %s %s</p><p>%s</p><div class="btn-row">`, csrf, h(p.ID), h(p.Symbol), fmtNum(p.Price), p.QtyEst, h(r.Model), h(verdictLabel(r.Verdict)), h(r.Reason))
 			if r.Verdict == "approve" {
 				b.WriteString(`<button name="gpt_action" value="approve" onclick="return confirm('실제 매수 진입을 승인할까요?')">실거래 매수 승인</button>`)
@@ -217,12 +228,28 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 	if len(rows) == 0 {
 		return b.String() + `<div class="ai-tip">아직 평가한 신호가 없습니다. 장중 비교를 켜면 모델별 판단과 근거가 표시됩니다.</div></section>`
 	}
+	labels := s.candidateNames()
+	if len(rows) > 0 {
+		for _, tr := range s.loadTrades() {
+			if tr != nil && tr.Name != "" && labels[tr.Symbol] == "" {
+				labels[tr.Symbol] = tr.Name
+			}
+		}
+	}
+	b.WriteString(reviewTable(rows, labels))
 	type metric struct{ calls, paired, agree, errors int }
 	stats := map[string]*metric{}
 	var names []string
 	var sum tokenUsage
 	measured := 0
 	for _, r := range rows {
+		if r.Final != nil && r.Final.Usage != nil {
+			u := r.Final.Usage
+			measured++
+			sum.Input += u.Input
+			sum.Output += u.Output
+			sum.Details.Reasoning += u.Details.Reasoning
+		}
 		for _, v := range r.reviews() {
 			if stats[v.Model] == nil {
 				names = append(names, v.Model)
@@ -270,7 +297,13 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 		if i == len(rows)-1 {
 			open = " open"
 		}
-		fmt.Fprintf(&b, `<details class="ai-result"%s><summary>%s · %s (%s) · Muse %s <span class="card-sub">%s %s</span></summary>`, open, time.Unix(r.Created, 0).In(kst).Format("01/02 15:04"), h(r.Symbol), h(r.Mode), h(muse), outcome, h(r.Used))
+		fmt.Fprintf(&b, `<details class="ai-result"%s><summary>%s · %s (%s) · Muse %s <span class="card-sub">%s %s</span></summary>`, open, time.Unix(r.Created, 0).In(kst).Format("01/02 15:04:05"), h(r.label(labels)), h(r.Mode), h(muse), outcome, h(r.Used))
+		if r.Muse != "" {
+			fmt.Fprintf(&b, `<p>Muse %s · %s</p>`, h(muse), h(r.MuseReason))
+		}
+		if r.Final != nil {
+			fmt.Fprintf(&b, `<p>최종 %s %s · %s<br><span class="card-sub">%s</span></p>`, h(r.Final.Model), reviewBadge(r.Final.Verdict), h(r.Final.Reason), r.Final.Usage.label())
+		}
 		for _, v := range r.reviews() {
 			role := ""
 			if v.Model != "" && v.Model == r.BackupModel {
@@ -288,5 +321,78 @@ func (r comparison) reviews() []modelReview {
 }
 
 func verdictLabel(v string) string {
-	return map[string]string{"approve": "찬성", "reject": "거절", "abstain": "유보", "pending": "분석 중", "error": "오류"}[v]
+	return map[string]string{"approve": "승인", "reject": "거절", "abstain": "유보", "pending": "분석 중", "error": "오류"}[v]
+}
+
+func (r comparison) label(names map[string]string) string {
+	name := r.Name
+	if name == "" || name == r.Symbol {
+		name = names[r.Symbol]
+	}
+	if name == "" || name == r.Symbol {
+		return r.Symbol
+	}
+	return name + " (" + r.Symbol + ")"
+}
+
+func reviewBadge(v string) string {
+	label := verdictLabel(v)
+	switch v {
+	case "approve":
+		label = "승인"
+	case "pending":
+		label = "대기"
+	case "":
+		return "—"
+	}
+	return `<span class="ai-badge" data-v="` + h(v) + `">` + h(label) + `</span>`
+}
+
+func reviewTable(rows comparisons, names map[string]string) string {
+	rows = rows[max(0, len(rows)-10):]
+	var models []string
+	for i := len(rows) - 1; i >= 0; i-- {
+		for _, v := range rows[i].reviews() {
+			if !slices.Contains(models, v.Model) {
+				models = append(models, v.Model)
+			}
+		}
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="review-scroll" tabindex="0"><table class="review-grid"><thead><tr><th>신호 시각 · KST</th><th>종목</th><th>신호가 / 예상 금액</th>`)
+	for _, id := range models {
+		fmt.Fprintf(&b, "<th>1차<br>%s</th>", h(id))
+	}
+	b.WriteString("<th>Muse</th><th>최종 판단</th><th>판단 반영</th></tr></thead><tbody>")
+	for i := len(rows) - 1; i >= 0; i-- {
+		r := rows[i]
+		amount := "—"
+		if r.QtyEst > 0 {
+			amount = fmtNum(r.SignalPrice*float64(r.QtyEst)) + "원"
+		}
+		fmt.Fprintf(&b, `<tr><td>%s<br><small>%s</small></td><td>%s</td><td>%s원<br><small>%s</small></td>`, time.Unix(r.Created, 0).In(kst).Format("01/02 15:04:05"), h(r.Mode), h(r.label(names)), fmtNum(r.SignalPrice), amount)
+		first := map[string]string{}
+		for _, v := range r.reviews() {
+			first[v.Model] = v.Verdict
+		}
+		for _, id := range models {
+			fmt.Fprintf(&b, "<td>%s</td>", reviewBadge(first[id]))
+		}
+		final, used := "", r.Used
+		if r.Final != nil {
+			final = r.Final.Verdict
+		}
+		if used == "" {
+			used = "—"
+		}
+		if r.Muse == "reject" {
+			used = "Muse 거절"
+		} else if r.Human == "approve" && r.Used == "" {
+			used = "관리자 승인"
+		} else if r.Mode == "live" && final == "approve" && r.Used == "" && time.Now().Unix() < r.Created+decisionWaitSeconds {
+			used = "관리자 대기"
+		}
+		fmt.Fprintf(&b, "<td>%s</td><td>%s<br><small>%s</small></td><td>%s</td></tr>", reviewBadge(r.Muse), reviewBadge(final), h(r.FinalModel), h(used))
+	}
+	return b.String() + "</tbody></table></div>"
 }

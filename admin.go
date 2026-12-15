@@ -361,6 +361,16 @@ button.warn-btn{background:var(--warn-soft);color:var(--warn);border-color:#fde6
 
 /* GPT settings and side-by-side evaluations */
 .ai{overflow-wrap:anywhere}
+.review-scroll{overflow-x:auto;margin-bottom:16px;border:1px solid var(--line);border-radius:12px}
+.review-grid{border-collapse:collapse;width:100%;text-align:center;font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.review-grid td,.review-grid th{padding:10px 12px;border-bottom:1px solid var(--line)}
+.review-grid th{background:var(--slate-soft);color:#475569;font-size:12px}
+.review-grid small{color:var(--muted)}
+.review-grid tr:last-child td{border-bottom:0}
+.review-grid tr:hover td{background:#f8fafc}
+.ai .ai-badge[data-v=abstain]{background:#fef3c7;color:#92400e}
+.review-grid .ai-badge[data-v=error]{background:#ede9fe;color:#6d28d9}
+.review-grid .ai-badge[data-v=pending]{background:#f1f5f9;color:#475569}
 .ai-grid,.ai-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:end}
 .ai label.field{margin:0;min-width:0}
 .ai select,.ai input[type=number],.ai input[type=password]{display:block;width:100%;min-width:0;height:44px;padding:0 12px;margin-top:6px;border:1px solid #d1d5db;border-radius:12px;background:white;color:var(--text);font-family:inherit;font-size:14px;font-weight:400}
@@ -595,9 +605,9 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 		}
 		if st.PendingDecision != nil {
 			pd := st.PendingDecision
-			b.WriteString(`<div class="warn" style="margin-top:12px;margin-bottom:0">Muse 판단 대기 중: ` + h(s.store.symbolLabel(pd.Symbol)) + `
+			b.WriteString(`<div class="warn" style="margin-top:12px;margin-bottom:0">` + h(s.store.signalProgress(pd)) + " · " + h(s.store.symbolLabel(pd.Symbol)) + `
     신호가 ` + fmtNum(pd.Price) + `원,
-    ` + time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05") + `까지 승인 없으면 진입하지 않습니다.</div>`)
+    ` + time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05") + ` 만료</div>`)
 		}
 		if st.Pending != nil {
 			b.WriteString(`<div class="msg" style="margin-top:12px;margin-bottom:0">진행 중 주문: ` + h(st.Pending.Side) + ` ` +
@@ -615,7 +625,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
     </div>
     <p class="warn">기본값은 꺼짐입니다. 실거래는 실제 돈으로 주문이 나갑니다.
     총 투입 한도 2,000만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 20회, 하루 손실 한도 -3만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
-    익절 +2%, 손절 -1.2%(포지션별), 15:15 전 포지션 강제 청산, 신규 진입 09:10~14:30, 평일만 동작합니다.</p>
+    익절 +2%, 손절 -1.2%(포지션별), 15:15 전 포지션 강제 청산, 신규 신호 09:10~14:30, 기존 신호는 발생 후 20분까지 검토 및 진입 가능, 평일만 동작합니다.</p>
     <form method="post">` + csrf + `
       <label class="field">모드</label>
       <div class="radio-row">

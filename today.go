@@ -63,43 +63,43 @@ type todayTradeView struct {
 }
 
 type todayDashboardData struct {
-	GeneratedAt       string               `json:"generatedAt"`
-	Today             string               `json:"today"`
-	Mode              string               `json:"mode"`
-	RequireMuse       bool                 `json:"requireMuse"`
-	Budget            int64                `json:"budget"`
-	MaxTrades         int                  `json:"maxTrades"`
-	MaxPositions      int                  `json:"maxPositions"`
-	DailyLossLimit    int64                `json:"dailyLossLimit"`
-	TradesToday       int                  `json:"tradesToday"`
-	InvestedAmount    float64              `json:"investedAmount"`
-	RemainingBudget   float64              `json:"remainingBudget"`
-	TodayRealizedPnL  float64              `json:"todayRealizedPnL"`
-	TodayReturnRate   float64              `json:"todayReturnRate"`
-	CumRealizedPnL    float64              `json:"cumRealizedPnL"`
-	UnrealizedPnL     float64              `json:"unrealizedPnL"`
-	TotalPnL          float64              `json:"totalPnL"`
-	CumReturnRate     float64              `json:"cumReturnRate"`
-	RealizedRate      float64              `json:"realizedRate"`
-	ClosedCount       int                  `json:"closedCount"`
-	WinCount          int                  `json:"winCount"`
-	WinRate           float64              `json:"winRate"`
-	LastRunAt         string               `json:"lastRunAt"`
-	LastTickResult    string               `json:"lastTickResult"`
-	SignalActive      bool                 `json:"signalActive"`
-	SignalBadge       string               `json:"signalBadge"`
-	SignalTone        string               `json:"signalTone"` // "buy" | "sell" | "warn" | "idle" | "off"
-	SignalTitle       string               `json:"signalTitle"`
-	SignalDetail      string               `json:"signalDetail"`
-	LastSignalAt      string               `json:"lastSignalAt"`
-	LastSignalMsg     string               `json:"lastSignalMsg"`
-	CandidatesDate    string               `json:"candidatesDate"`
-	CandidatesRecAt   string               `json:"candidatesReceivedAt"`
-	CandidatesActive  bool                 `json:"candidatesActive"`
-	Positions         []todayPositionView  `json:"positions"`
-	Candidates        []todayCandidateView `json:"candidates"`
-	Trades            []todayTradeView     `json:"trades"`
-	RecentLog         []string             `json:"recentLog"`
+	GeneratedAt      string               `json:"generatedAt"`
+	Today            string               `json:"today"`
+	Mode             string               `json:"mode"`
+	RequireMuse      bool                 `json:"requireMuse"`
+	Budget           int64                `json:"budget"`
+	MaxTrades        int                  `json:"maxTrades"`
+	MaxPositions     int                  `json:"maxPositions"`
+	DailyLossLimit   int64                `json:"dailyLossLimit"`
+	TradesToday      int                  `json:"tradesToday"`
+	InvestedAmount   float64              `json:"investedAmount"`
+	RemainingBudget  float64              `json:"remainingBudget"`
+	TodayRealizedPnL float64              `json:"todayRealizedPnL"`
+	TodayReturnRate  float64              `json:"todayReturnRate"`
+	CumRealizedPnL   float64              `json:"cumRealizedPnL"`
+	UnrealizedPnL    float64              `json:"unrealizedPnL"`
+	TotalPnL         float64              `json:"totalPnL"`
+	CumReturnRate    float64              `json:"cumReturnRate"`
+	RealizedRate     float64              `json:"realizedRate"`
+	ClosedCount      int                  `json:"closedCount"`
+	WinCount         int                  `json:"winCount"`
+	WinRate          float64              `json:"winRate"`
+	LastRunAt        string               `json:"lastRunAt"`
+	LastTickResult   string               `json:"lastTickResult"`
+	SignalActive     bool                 `json:"signalActive"`
+	SignalBadge      string               `json:"signalBadge"`
+	SignalTone       string               `json:"signalTone"` // "buy" | "sell" | "warn" | "idle" | "off"
+	SignalTitle      string               `json:"signalTitle"`
+	SignalDetail     string               `json:"signalDetail"`
+	LastSignalAt     string               `json:"lastSignalAt"`
+	LastSignalMsg    string               `json:"lastSignalMsg"`
+	CandidatesDate   string               `json:"candidatesDate"`
+	CandidatesRecAt  string               `json:"candidatesReceivedAt"`
+	CandidatesActive bool                 `json:"candidatesActive"`
+	Positions        []todayPositionView  `json:"positions"`
+	Candidates       []todayCandidateView `json:"candidates"`
+	Trades           []todayTradeView     `json:"trades"`
+	RecentLog        []string             `json:"recentLog"`
 }
 
 func (s *server) buildTodayData() todayDashboardData {
@@ -307,7 +307,12 @@ func (s *server) buildTodayData() todayDashboardData {
 	case st.PendingDecision != nil:
 		pd := st.PendingDecision
 		signalActive = true
-		if st.Approved != nil && st.Approved.ID == pd.ID {
+		if pd.TwoStage {
+			signalBadge = "2단계 검토"
+			signalTone = "buy"
+			signalTitle = s.store.signalProgress(pd) + " · " + s.store.symbolLabel(pd.Symbol)
+			signalDetail = fmt.Sprintf("신호가 %s원 · 예상 %d주 · 만료 %s", fmtNum(pd.Price), pd.QtyEst, time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05"))
+		} else if st.Approved != nil && st.Approved.ID == pd.ID {
 			signalBadge = "매수 승인됨"
 			signalTone = "buy"
 			signalTitle = fmt.Sprintf("%s 매수 승인 완료 (체결 대기)", s.store.symbolLabel(pd.Symbol))

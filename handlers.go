@@ -281,6 +281,20 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.store.mu.Lock()
+	if action == "approve" || action == "reject" {
+		st := s.store.loadState()
+		if p := st.PendingDecision; p != nil && p.TwoStage {
+			cfg := s.store.loadConfig()
+			if cfg == nil || cfg.settings().Mode != p.Mode || !cfg.settings().RequireMuse || !validSignal(p, time.Now()) || !s.store.receiveReview(*p, *data) {
+				s.store.mu.Unlock()
+				writeError(w, 409, "만료, 설정 변경 또는 기존 판단과 충돌한 검토입니다.")
+				return
+			}
+			s.store.mu.Unlock()
+			writeJSON(w, 200, map[string]any{"ok": true, "decisionId": decisionID, "action": action, "stage": "review"})
+			return
+		}
+	}
 	if prev := s.store.loadDecision(); prev != nil {
 		s.store.engineLog("Muse 판단 명령이 이전 미반영 명령을 덮어씁니다: " + prev.Action + " -> " + action)
 	}
@@ -344,7 +358,8 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	if st.PendingDecision != nil {
 		pd := st.PendingDecision
 		pendingDecision = map[string]interface{}{
-			"market": pd.Market, "indexChangeRate": pd.IndexChangeRate, "indexRecoveryPP": pd.IndexRecoveryPP,
+			"twoStage": pd.TwoStage,
+			"market":   pd.Market, "indexChangeRate": pd.IndexChangeRate, "indexRecoveryPP": pd.IndexRecoveryPP,
 			"indexTrend15m": pd.IndexTrend15m, "indexFetchedAt": indexFetchedAtJSON(pd.IndexFetchedAt),
 			"id":        pd.ID,
 			"symbol":    pd.Symbol,
@@ -357,6 +372,15 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 			"createdAt": time.Unix(pd.CreatedAt, 0).In(kst).Format(time.RFC3339),
 			"expiresAt": time.Unix(pd.ExpiresAt, 0).In(kst).Format(time.RFC3339),
 			"approved":  st.Approved != nil && st.Approved.ID == pd.ID,
+		}
+		if pd.TwoStage {
+			if r := s.store.comparisons().find(pd.ID); r != nil {
+				info := pendingDecision.(map[string]interface{})
+				info["museReviewed"] = r.Muse != ""
+				if r.Final != nil {
+					info["finalVerdict"] = r.Final.Verdict
+				}
+			}
 		}
 	}
 

@@ -51,7 +51,7 @@ func universeNames() map[string]string {
 	return map[string]string{
 		"005930": "삼성전자", "000660": "SK하이닉스", "035420": "NAVER",
 		"035720": "카카오", "005380": "현대차", "000270": "기아",
-		"105560": "KB금융", "373220": "LG에너지솔루션",
+		"105560": "KB금융", "373220": "LG에너지솔루션", "012330": "현대모비스",
 	}
 }
 
@@ -163,6 +163,8 @@ type UnknownOrder struct {
 }
 
 type PendingDecision struct {
+	TwoStage        bool     `json:"two_stage,omitempty"`
+	ReviewRevision  string   `json:"review_revision,omitempty"`
 	Market          string   `json:"market,omitempty"`
 	IndexChangeRate float64  `json:"index_change_rate"`
 	IndexRecoveryPP float64  `json:"index_recovery_pp"`

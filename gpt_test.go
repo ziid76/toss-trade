@@ -147,7 +147,7 @@ func TestMultiModelReview(t *testing.T) {
 	}
 	early := wait("pending") && s.backupAction(&p, 100) == ""
 	close(release)
-	if !wait("reject") || !early || s.backupAction(&p, 100) != "reject" {
+	if !wait("reject") || !early || s.backupAction(&p, 360)!="" || s.backupAction(&p, 361) != "reject" {
 		t.Fatal("observer overrode backup or results lost")
 	}
 }

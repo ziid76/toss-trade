@@ -38,6 +38,13 @@ func (e *engine) processDecisionFile(st *State) {
 	}
 	pending := st.PendingDecision
 	if pending != nil && pending.ID == d.DecisionID && (d.Action == "approve" || d.Action == "reject") {
+		if pending.TwoStage {
+			if validSignal(pending, time.Now()) {
+				e.store.receiveReview(*pending, *d)
+			}
+			e.store.clearDecision()
+			return
+		}
 		e.store.recordMuse(pending.ID, d.Action)
 	}
 	switch d.Action {
@@ -399,6 +406,13 @@ func (e *engine) tickLocked(source string) string {
 	}
 	st.LastRun = nowUnix
 	mode := set.Mode
+	if pd := st.PendingDecision; pd != nil && (!validSignal(pd, now) || pd.Mode != mode || pd.TwoStage && !set.RequireMuse) {
+		e.log("신호 만료 또는 모드 변경으로 판단 종료: " + e.label(pd.Symbol))
+		if nowUnix >= pd.ExpiresAt && pd.Mode == mode && time.Unix(pd.CreatedAt, 0).In(kst).Format("2006-01-02") == today {
+			st.Cooldown[pd.Symbol] = nowUnix + 1200
+		}
+		st.PendingDecision, st.Approved = nil, nil
+	}
 
 	e.processDecisionFile(st)
 	if mode == "off" && st.PendingDecision != nil {
@@ -599,15 +613,9 @@ func (e *engine) tickLocked(source string) string {
 		e.store.saveState(st)
 		return "거래 꺼짐 (신규 진입 없음)"
 	}
-	if hm < entryStart || hm > entryEnd {
-		if st.PendingDecision != nil {
-			e.log("진입 가능 시간이 지나 Muse 판단 대기 중이던 신호를 취소합니다: " +
-				e.label(st.PendingDecision.Symbol))
-			st.PendingDecision = nil
-			st.Approved = nil
-		}
+	if st.PendingDecision == nil && !entryWindow(time.Now(), 0) {
 		e.store.saveState(st)
-		return "진입 가능 시간(09:10~14:30)이 아닙니다."
+		return "신규 신호 생성 시간(09:10~14:30)이 아닙니다."
 	}
 	if st.HaltedDate == today {
 		e.blockLog(st, "주문 상태 불명으로 오늘 신규 진입이 중단된 상태입니다.")
@@ -694,7 +702,21 @@ func (e *engine) tickLocked(source string) string {
 			return "모드 변경으로 대기 신호 취소"
 		}
 		approved := st.Approved != nil && st.Approved.ID == pd.ID
-		if !approved && set.RequireMuse {
+		if pd.TwoStage {
+			approved = false
+			switch e.store.reviewAction(pd, nowUnix) {
+			case "approve":
+				approved = true
+			case "reject", "cancel":
+				st.PendingDecision, st.Approved = nil, nil
+				st.Cooldown[pd.Symbol] = nowUnix + 1800
+				e.store.saveState(st)
+				return "2단계 검토 종료 · 진입 보류"
+			default:
+				e.store.saveState(st)
+				return "Muse 또는 GPT 최종 검토·관리자 승인 대기"
+			}
+		} else if !approved && set.RequireMuse {
 			e.store.startReview(*pd, nowUnix)
 			switch e.store.backupAction(pd, nowUnix) {
 			case "approve":
@@ -833,7 +855,9 @@ func (e *engine) tickLocked(source string) string {
 
 	if set.RequireMuse {
 		names := e.store.candidateNames()
+		reviewCfg := e.store.gptSettings()
 		st.PendingDecision = &PendingDecision{
+			TwoStage: reviewCfg.twoStage(), ReviewRevision: reviewCfg.Revision,
 			Market: index.Symbol, IndexChangeRate: index.ChangeRate, IndexRecoveryPP: index.RecoveryPP,
 			IndexTrend15m: index.Trend15mRate, IndexFetchedAt: index.FetchedAt,
 			ID:        "dec" + now.Format("060102150405") + randomHex(3),

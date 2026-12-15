@@ -228,7 +228,7 @@ func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expir
 		e.blockLog(st, fmt.Sprintf("지수 필터 보류 %s %s - %s", symbol, market, reason))
 		return nil, false
 	}
-	if now.Format("15:04") > entryEnd || (expiry > 0 && now.Unix() >= expiry) {
+	if !entryWindow(now, expiry) {
 		e.log("지수 확인 중 진입 시간 또는 승인 기한 만료: " + symbol)
 		return nil, false
 	}
