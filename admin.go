@@ -6,6 +6,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"html"
 	"net/http"
 	"strconv"
@@ -559,6 +560,11 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 				` · ` + status + `</p><ul class="list-clean">`)
 			for _, c := range cand.Candidates {
 				line := h(c.Symbol)
+				market, estimated := marketForSymbol(c.Symbol, map[string]string{c.Symbol: c.Market})
+				line += " · " + market
+				if estimated {
+					line += " (기본값)"
+				}
 				if c.Name != "" {
 					line += " (" + h(c.Name) + ")"
 				}
@@ -572,6 +578,21 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 			b.WriteString(`<p class="card-sub" style="margin:0">수신된 후보 목록 없음 (후보가 올 때까지 진입하지 않음)</p>`)
 		}
 
+		b.WriteString(`<div class="sub-title">진입 지수 필터</div><p class="card-sub">전일 대비 −2% 이하이고 저점 대비 회복이 0.3%p 미만이면 해당 종목의 신규 진입을 10분간 보류합니다. 아래는 신호 확인 시점의 기록입니다.</p>`)
+		for _, market := range []string{"KOSPI", "KOSDAQ"} {
+			q := st.IndexQuotes[market]
+			if q == nil {
+				continue
+			}
+			summary := "지수 확인 실패 · 진입 보류"
+			if q.OK {
+				summary = fmt.Sprintf("전일 대비 %+.2f%% · 저점 대비 +%.2f%%p", q.ChangeRate, q.RecoveryPP)
+				if q.Trend15mRate != nil {
+					summary += fmt.Sprintf(" · 15분 %+.2f%%", *q.Trend15mRate)
+				}
+			}
+			fmt.Fprintf(&b, `<p class="card-sub">%s · %s · %s</p>`, market, time.Unix(q.FetchedAt, 0).In(kst).Format("01/02 15:04:05"), summary)
+		}
 		if st.PendingDecision != nil {
 			pd := st.PendingDecision
 			b.WriteString(`<div class="warn" style="margin-top:12px;margin-bottom:0">Muse 판단 대기 중: ` + h(s.store.symbolLabel(pd.Symbol)) + `

@@ -163,16 +163,21 @@ type UnknownOrder struct {
 }
 
 type PendingDecision struct {
-	ID        string  `json:"id"`
-	Symbol    string  `json:"symbol"`
-	Name      string  `json:"name"`
-	Price     float64 `json:"price"`
-	Momentum  float64 `json:"momentum"`
-	Avg30     float64 `json:"avg30"`
-	QtyEst    int64   `json:"qty_est"`
-	Mode      string  `json:"mode"`
-	CreatedAt int64   `json:"created_at"`
-	ExpiresAt int64   `json:"expires_at"`
+	Market          string   `json:"market,omitempty"`
+	IndexChangeRate float64  `json:"index_change_rate"`
+	IndexRecoveryPP float64  `json:"index_recovery_pp"`
+	IndexTrend15m   *float64 `json:"index_trend_15m,omitempty"`
+	IndexFetchedAt  int64    `json:"index_fetched_at,omitempty"`
+	ID              string   `json:"id"`
+	Symbol          string   `json:"symbol"`
+	Name            string   `json:"name"`
+	Price           float64  `json:"price"`
+	Momentum        float64  `json:"momentum"`
+	Avg30           float64  `json:"avg30"`
+	QtyEst          int64    `json:"qty_est"`
+	Mode            string   `json:"mode"`
+	CreatedAt       int64    `json:"created_at"`
+	ExpiresAt       int64    `json:"expires_at"`
 }
 
 type ApprovedDecision struct {
@@ -182,8 +187,10 @@ type ApprovedDecision struct {
 }
 
 type State struct {
-	Date      string                  `json:"date"`
-	Snapshots map[string][][2]float64 `json:"snapshots"`
+	IndexQuotes     map[string]*IndexQuote  `json:"index_quotes,omitempty"`
+	IndexFailStreak int                     `json:"index_fail_streak,omitempty"`
+	Date            string                  `json:"date"`
+	Snapshots       map[string][][2]float64 `json:"snapshots"`
 	// Positions가 실제 보유 목록입니다(최대 maxPositions종목).
 	Positions []*Position `json:"positions"`
 	// Position은 구버전 단일 포지션 상태 파일 호환용입니다.
@@ -258,6 +265,7 @@ func (st *State) investedAmount() float64 {
 }
 
 type Candidate struct {
+	Market string `json:"market,omitempty"`
 	Symbol string `json:"symbol"`
 	Name   string `json:"name"`
 	Reason string `json:"reason"`

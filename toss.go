@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,11 +20,14 @@ import (
 var httpClient = &http.Client{Timeout: 20 * time.Second}
 
 func httpRequest(method, rawURL string, headers map[string]string, body []byte) (int, []byte, error) {
+	return httpRequestContext(context.Background(), method, rawURL, headers, body)
+}
+func httpRequestContext(ctx context.Context, method, rawURL string, headers map[string]string, body []byte) (int, []byte, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequest(method, rawURL, reader)
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -48,6 +52,9 @@ type tossClient struct {
 }
 
 func (t *tossClient) accessToken(cfg *Config, force bool) (string, error) {
+	return t.accessTokenContext(context.Background(), cfg, force)
+}
+func (t *tossClient) accessTokenContext(ctx context.Context, cfg *Config, force bool) (string, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !force {
@@ -59,7 +66,7 @@ func (t *tossClient) accessToken(cfg *Config, force bool) (string, error) {
 	form.Set("grant_type", "client_credentials")
 	form.Set("client_id", cfg.ClientID)
 	form.Set("client_secret", cfg.ClientSecret)
-	status, resp, err := httpRequest("POST", tossAPIBase+"/oauth2/token",
+	status, resp, err := httpRequestContext(ctx, "POST", tossAPIBase+"/oauth2/token",
 		map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
 		[]byte(form.Encode()))
 	if err != nil {
@@ -82,6 +89,9 @@ func (t *tossClient) accessToken(cfg *Config, force bool) (string, error) {
 // apiCall은 토스 API를 호출합니다. 401이면 토큰을 새로 발급받아 1회 재시도합니다.
 // 반환: HTTP 상태, 디코딩된 JSON, 원본 본문, 연결 오류
 func (t *tossClient) apiCall(cfg *Config, method, path string, query url.Values, body interface{}, accountSeq string) (int, interface{}, []byte, error) {
+	return t.apiCallContext(context.Background(), cfg, method, path, query, body, accountSeq)
+}
+func (t *tossClient) apiCallContext(ctx context.Context, cfg *Config, method, path string, query url.Values, body interface{}, accountSeq string) (int, interface{}, []byte, error) {
 	rawURL := tossAPIBase + path
 	if len(query) > 0 {
 		rawURL += "?" + query.Encode()
@@ -91,7 +101,7 @@ func (t *tossClient) apiCall(cfg *Config, method, path string, query url.Values,
 		payload, _ = json.Marshal(body)
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		token, err := t.accessToken(cfg, attempt > 0)
+		token, err := t.accessTokenContext(ctx, cfg, attempt > 0)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -102,7 +112,7 @@ func (t *tossClient) apiCall(cfg *Config, method, path string, query url.Values,
 		if payload != nil {
 			headers["Content-Type"] = "application/json"
 		}
-		status, resp, reqErr := httpRequest(method, rawURL, headers, payload)
+		status, resp, reqErr := httpRequestContext(ctx, method, rawURL, headers, payload)
 		if status == 401 && attempt == 0 && reqErr == nil {
 			continue // 토큰 무효화 시 1회 재발급
 		}

@@ -385,6 +385,8 @@ func (e *engine) tickLocked(source string) string {
 	nowUnix := now.Unix()
 
 	if st.Date != today {
+		st.IndexQuotes = nil
+		st.IndexFailStreak = 0
 		st.Date = today
 		st.Snapshots = map[string][][2]float64{}
 		st.TradesToday = 0
@@ -734,6 +736,10 @@ func (e *engine) tickLocked(source string) string {
 				e.store.saveState(st)
 				return "승인 후 재검증 실패"
 			}
+			if _, ok := e.checkIndex(cfg, st, pd.Symbol, pd.Market, pd.ExpiresAt); !ok {
+				e.store.saveState(st)
+				return "승인 후 지수 재검증 보류"
+			}
 			e.log(fmt.Sprintf("승인 신호 재검증 통과: %s 현재가 %s원", e.label(pd.Symbol), fmtNum(price)))
 			result := e.executeEntry(cfg, st, set, accountSeq, universe, pd.Symbol, price, mode, nowUnix)
 			e.store.saveState(st)
@@ -809,6 +815,17 @@ func (e *engine) tickLocked(source string) string {
 	sigMsg := fmt.Sprintf("진입 신호: %s 현재가 %s원, 15분 모멘텀 %+.2f%%, 30분 평균 %s원 (보유 %d종목, 잔여 한도 %s원)",
 		e.label(best.symbol), fmtNum(best.price), best.momentum*100, fmtNum(best.avg30),
 		len(st.positions()), fmtNum(remainingBudget))
+	index, ok := e.checkIndex(cfg, st, best.symbol, "", 0)
+	if !ok {
+		e.store.saveState(st)
+		return "지수 필터로 진입 보류: " + best.symbol
+	}
+	sigMsg += fmt.Sprintf(" · %s %+.2f%%, 저점 대비 회복 %.2f%%p", index.Symbol, index.ChangeRate, index.RecoveryPP)
+	if index.Trend15mRate != nil {
+		sigMsg += fmt.Sprintf(", 15분 변화 %+.2f%%", *index.Trend15mRate)
+	} else {
+		sigMsg += ", 15분 변화 미확인"
+	}
 	st.LastSignalAt = nowUnix
 	st.LastSignalSym = best.symbol
 	st.LastSignalMsg = sigMsg
@@ -817,6 +834,8 @@ func (e *engine) tickLocked(source string) string {
 	if set.RequireMuse {
 		names := e.store.candidateNames()
 		st.PendingDecision = &PendingDecision{
+			Market: index.Symbol, IndexChangeRate: index.ChangeRate, IndexRecoveryPP: index.RecoveryPP,
+			IndexTrend15m: index.Trend15mRate, IndexFetchedAt: index.FetchedAt,
 			ID:        "dec" + now.Format("060102150405") + randomHex(3),
 			Symbol:    best.symbol,
 			Name:      names[best.symbol],

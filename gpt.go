@@ -128,14 +128,23 @@ func askGPT(client *http.Client, c gptSettings, p PendingDecision) (opinion, *to
 	}
 	// Round only the model input. Order checks continue using the original quotes.
 	pct := func(ratio float64) float64 { return math.Round(ratio*100000) / 1000 }
-	input, err := json.Marshal(map[string]float64{"momentum_pct": pct(p.Momentum), "vs_avg30_pct": pct(p.Price/p.Avg30 - 1)})
+	values := map[string]float64{"momentum_pct": pct(p.Momentum), "vs_avg30_pct": pct(p.Price/p.Avg30 - 1)}
+	if p.IndexFetchedAt > 0 {
+		round := func(x float64) float64 { return math.Round(x*1000) / 1000 }
+		values["index_pct"] = round(p.IndexChangeRate)
+		values["index_recovery_pp"] = round(p.IndexRecoveryPP)
+		if p.IndexTrend15m != nil {
+			values["index_15m_pct"] = round(*p.IndexTrend15m)
+		}
+	}
+	input, err := json.Marshal(values)
 	if err != nil {
 		return fail, nil
 	}
 	schema := json.RawMessage(`{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","reject","abstain"]},"reason":{"type":"string"}},"required":["verdict","reason"],"additionalProperties":false}`)
 	payload := map[string]any{
 		"model": c.Model, "store": false, "max_output_tokens": 400,
-		"instructions": "모멘텀과 30분 평균가 대비 등락률(%)만 평가. 추세 지속 우세 approve, 과열 우세 reject, 근거 부족 abstain. 이유는 한국어 한 문장.",
+		"instructions": "종목 모멘텀·30분 평균 대비 등락률과 제공된 지수 등락률·저점 회복폭(%p)·15분 변화율을 함께 평가. 누락값은 추측하지 않는다. 추세 지속 우세 approve, 위험 우세 reject, 근거 부족 abstain. 이유는 한국어 한 문장.",
 		"input":        string(input), "text": map[string]any{"format": map[string]any{"name": "review", "type": "json_schema", "strict": true, "schema": schema}},
 	}
 	switch c.Model {

@@ -204,6 +204,7 @@ func (s *server) handleCandidates(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[symbol] = true
 		clean = append(clean, Candidate{
+			Market: normalizeMarket(toString(m["market"])),
 			Symbol: symbol,
 			Name:   truncateRunes(strings.TrimSpace(toString(m["name"])), 50),
 			Reason: truncateRunes(strings.TrimSpace(toString(m["reason"])), 500),
@@ -343,6 +344,8 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	if st.PendingDecision != nil {
 		pd := st.PendingDecision
 		pendingDecision = map[string]interface{}{
+			"market": pd.Market, "indexChangeRate": pd.IndexChangeRate, "indexRecoveryPP": pd.IndexRecoveryPP,
+			"indexTrend15m": pd.IndexTrend15m, "indexFetchedAt": indexFetchedAtJSON(pd.IndexFetchedAt),
 			"id":        pd.ID,
 			"symbol":    pd.Symbol,
 			"name":      pd.Name,
@@ -366,7 +369,7 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 		list := []map[string]interface{}{}
 		for _, c := range cand.Candidates {
 			list = append(list, map[string]interface{}{
-				"symbol": c.Symbol, "name": c.Name, "reason": c.Reason,
+				"symbol": c.Symbol, "name": c.Name, "reason": c.Reason, "market": c.Market,
 			})
 		}
 		candidates = map[string]interface{}{
@@ -378,6 +381,12 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	todayPnl := 0.0
+	indexQuotes := map[string]any{}
+	for sym, q := range st.IndexQuotes {
+		if q != nil {
+			indexQuotes[sym] = map[string]any{"symbol": sym, "price": q.Price, "prevClose": q.PrevClose, "dayLow": q.DayLow, "changeRate": q.ChangeRate, "recoveryPP": q.RecoveryPP, "trend15m": q.Trend15mRate, "fetchedAt": indexFetchedAtJSON(q.FetchedAt), "ok": q.OK}
+		}
+	}
 	tradesToday := 0
 	if st.Date == today {
 		todayPnl = st.RealizedToday
@@ -392,16 +401,17 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 		"ok":                  true,
 		"mode":                set.Mode,
 		"requireMuseApproval": set.RequireMuse,
-		"position":            position,
-		"positions":           positions,
-		"maxPositions":        maxPositions,
-		"pendingDecision":     pendingDecision,
-		"todayPnl":            todayPnl,
-		"tradesToday":         tradesToday,
-		"candidates":          candidates,
-		"universe":            s.store.effectiveUniverse(today),
-		"lastRunAt":           lastRunAt,
-		"recentLog":           s.store.recentLogLines(30),
+		"indexQuotes":         indexQuotes, "indexFailStreak": st.IndexFailStreak,
+		"position":        position,
+		"positions":       positions,
+		"maxPositions":    maxPositions,
+		"pendingDecision": pendingDecision,
+		"todayPnl":        todayPnl,
+		"tradesToday":     tradesToday,
+		"candidates":      candidates,
+		"universe":        s.store.effectiveUniverse(today),
+		"lastRunAt":       lastRunAt,
+		"recentLog":       s.store.recentLogLines(30),
 	})
 }
 
