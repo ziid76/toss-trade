@@ -281,6 +281,31 @@ func (s *server) validCSRF(r *http.Request, sessionToken string) bool {
 	return sessionToken != "" && r.PostForm.Get("csrf") == csrfToken(sessionToken)
 }
 
+// 로그인 폼(POST, login 필드) 처리 공용 헬퍼. today/backtest 화면이 같은
+// 로그인 폼(renderTodayLogin)을 쓰므로, 폼이 제출되는 모든 화면 핸들러가
+// 이 처리를 거쳐야 합니다. ParseForm 이후에 호출하세요.
+// 반환: 새 세션 토큰(성공 시), 로그인 시도 여부, 성공 여부.
+func tryLogin(w http.ResponseWriter, r *http.Request, cfg *Config) (string, bool, bool) {
+	if r.Method != http.MethodPost || cfg.AdminPasswordHash == "" || !r.PostForm.Has("login") {
+		return "", false, false
+	}
+	if !verifyPassword(r.PostForm.Get("password"), cfg.AdminPasswordHash) {
+		return "", true, false
+	}
+	token := adminSessions.create()
+	secure := r.Header.Get("X-Forwarded-Proto") == "https" || r.TLS != nil
+	http.SetCookie(w, &http.Cookie{
+		Name:     "admin_session",
+		Value:    token,
+		Path:     "/toss-proxy/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+		MaxAge:   12 * 3600,
+	})
+	return token, true, true
+}
+
 func (s *server) renderAdmin(cfg *Config, loggedIn bool, sessionToken, message, testResult, engineResult string) string {
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html>

@@ -678,6 +678,15 @@ func (s *server) handleBacktest(w http.ResponseWriter, r *http.Request) {
 		cfg = &Config{Trading: defaultTrading()}
 	}
 
+	if r.URL.Query().Get("logout") != "" {
+		if cookie, err := r.Cookie("admin_session"); err == nil {
+			adminSessions.destroy(cookie.Value)
+		}
+		http.SetCookie(w, &http.Cookie{Name: "admin_session", Value: "", Path: "/toss-proxy/", MaxAge: -1})
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
+		return
+	}
+
 	sessionToken := ""
 	if cookie, err := r.Cookie("admin_session"); err == nil {
 		sessionToken = cookie.Value
@@ -699,15 +708,26 @@ func (s *server) handleBacktest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	message := ""
+	loginErr := ""
 	if r.Method == http.MethodPost {
-		if !loggedIn && !proxyAuth {
-			writeError(w, 401, "인증이 필요합니다.")
-			return
-		}
 		r.ParseForm()
+		// 로그인 폼(renderTodayLogin)은 이 화면 주소로 제출되므로 여기서 처리합니다.
+		if _, attempted, ok := tryLogin(w, r, cfg); attempted {
+			if ok {
+				http.Redirect(w, r, r.URL.Path, http.StatusFound)
+				return
+			}
+			loginErr = "비밀번호가 올바르지 않습니다."
+		} else if !loggedIn && !proxyAuth {
+			if r.URL.Query().Get("format") == "json" {
+				writeError(w, 401, "인증이 필요합니다.")
+				return
+			}
+			loginErr = "로그인이 필요합니다. 다시 로그인해 주세요."
+		}
 		if loggedIn && !proxyAuth && !s.validCSRF(r, sessionToken) {
 			message = "요청이 만료됐습니다. 페이지를 새로고침한 뒤 다시 시도하세요."
-		} else if r.PostForm.Has("set_primary") {
+		} else if (loggedIn || proxyAuth) && r.PostForm.Has("set_primary") {
 			model := normalizeModelName(r.PostForm.Get("primary_model"))
 			set := cfg.settings()
 			set.PrimaryModel = model
@@ -739,7 +759,7 @@ func (s *server) handleBacktest(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if !loggedIn {
-		w.Write([]byte(renderTodayLogin(cfg.AdminPasswordHash == "", "")))
+		w.Write([]byte(renderTodayLogin(cfg.AdminPasswordHash == "", loginErr)))
 		return
 	}
 	report := s.runBacktestSimulation(tpPct, slPct)
