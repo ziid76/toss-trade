@@ -265,3 +265,94 @@ func TestIndexQuoteDailyFutureTimestamp(t *testing.T) {
 		t.Fatal("crash with unknown low should suppress")
 	}
 }
+
+// 지수 회복 재신호: 회복 폭 + 15분 방향 조건.
+func TestIndexRecoveryConfirmed(t *testing.T) {
+	pos, neg := 0.21, -0.1
+	cases := []struct {
+		q    *IndexQuote
+		want bool
+	}{
+		{&IndexQuote{OK: true, ChangeRate: -2.5, RecoveryPP: 0.55, Trend15mRate: &pos}, true},
+		{&IndexQuote{OK: true, ChangeRate: -2.5, RecoveryPP: 0.55, Trend15mRate: &neg}, false},
+		{&IndexQuote{OK: true, ChangeRate: -2.9, RecoveryPP: 0.1, Trend15mRate: &pos}, false},
+		{&IndexQuote{OK: true, ChangeRate: -2.5, RecoveryPP: 0.9}, true},  // 추세 미확인 + 강한 회복
+		{&IndexQuote{OK: true, ChangeRate: -1.5, RecoveryPP: 0.4}, true},  // 급락 구간 이탈
+		{&IndexQuote{OK: true, ChangeRate: -2.5, RecoveryPP: 0.4}, false}, // 추세 미확인 + 약한 회복
+		{&IndexQuote{OK: false, RecoveryPP: 1.0, Trend15mRate: &pos}, false},
+		{nil, false},
+	}
+	for i, c := range cases {
+		if got := indexRecoveryConfirmed(c.q); got != c.want {
+			t.Fatalf("case %d: got %v want %v (%+v)", i, got, c.want, c.q)
+		}
+	}
+}
+
+// 거절 사유 구분: 급락 구간 신호/지수 사유만 재신호 대상.
+func TestRejectIsIndexRelated(t *testing.T) {
+	crash := &PendingDecision{IndexFetchedAt: 1, IndexChangeRate: -2.95}
+	mild := &PendingDecision{IndexFetchedAt: 1, IndexChangeRate: -0.5}
+	if !rejectIsIndexRelated(crash, "변동성 과다") {
+		t.Fatal("crash-zone signal should be index related")
+	}
+	if rejectIsIndexRelated(mild, "과열·변동성 과다") {
+		t.Fatal("stock-specific reject must keep 30min cooldown")
+	}
+	if !rejectIsIndexRelated(mild, "지수 급락 구간이라 거절") {
+		t.Fatal("explicit index reason should be index related")
+	}
+	if rejectIsIndexRelated(nil, "지수 급락") {
+		t.Fatal("nil pending")
+	}
+}
+
+// 감시 표시 → 최소 간격 후 회복 확인 시 쿨다운 해제, 하루 상한 적용.
+func TestReleaseIndexWatches(t *testing.T) {
+	s, err := newStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &engine{store: s, toss: &tossClient{store: s}}
+	now := time.Now().In(kst)
+	s.saveToken(&tokenCache{AccessToken: "mock", ExpiresAt: now.Unix() + 3600})
+	old := httpClient
+	defer func() { httpClient = old }()
+	// 전일 종가 5000, 저점 4850, 현재 4900(-2.0%, 회복 1.0%p), 15분 전 4870 → 추세 양수
+	httpClient = &http.Client{Transport: mockGPT(func(req *http.Request) (*http.Response, error) {
+		stamp := now.Format(time.RFC3339)
+		body := "{}"
+		switch req.URL.Query().Get("interval") {
+		case "":
+			body = fmt.Sprintf(`{"result":[{"symbol":"KOSPI","timestamp":%q,"lastPrice":"4900"}]}`, stamp)
+		case "1d":
+			body = fmt.Sprintf(`{"result":{"candles":[{"timestamp":%q,"lowPrice":"4850"},{"timestamp":%q,"closePrice":"5000"}]}}`, stamp, now.AddDate(0, 0, -1).Format(time.RFC3339))
+		case "1m":
+			body = fmt.Sprintf(`{"result":{"candles":[{"timestamp":%q,"closePrice":"4900"},{"timestamp":%q,"closePrice":"4870"}]}}`, stamp, now.Add(-15*time.Minute).Format(time.RFC3339))
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	// entryWindow(09:10~14:30) 안에서만 해제되므로 해제 시각을 장중으로 고정합니다.
+	releaseAt := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, kst)
+	st := newState()
+	st.Cooldown["267260"] = releaseAt.Unix() + 1200
+	if !markIndexWatch(st, "267260", "KOSPI", releaseAt.Add(-5*time.Minute)) {
+		t.Fatal("mark failed")
+	}
+	e.releaseIndexWatches(&Config{}, st, releaseAt) // 최소 간격(10분) 미달 → 유지
+	if st.Cooldown["267260"] == 0 {
+		t.Fatal("released before min gap")
+	}
+	e.releaseIndexWatches(&Config{}, st, releaseAt.Add(6*time.Minute)) // 11분 경과 → 해제
+	if _, exists := st.Cooldown["267260"]; exists {
+		t.Fatal("cooldown not released on recovery")
+	}
+	if st.IndexWatch["267260"].Active || st.IndexWatch["267260"].Releases != 1 {
+		t.Fatalf("watch state %+v", st.IndexWatch["267260"])
+	}
+	// 하루 상한(2회) 도달 후에는 감시 표시 자체가 되지 않습니다.
+	st.IndexWatch["267260"].Releases = indexResignalMaxPerDay
+	if markIndexWatch(st, "267260", "KOSPI", releaseAt) {
+		t.Fatal("mark should fail at daily cap")
+	}
+}

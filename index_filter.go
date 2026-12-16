@@ -20,6 +20,14 @@ const (
 	indexPriceMaxFuture = 2 * time.Minute // 시계 오차 허용
 	// 1분봉은 봉 시작 시각 기준이라 최신 봉이 최대 약 1분+제공 지연만큼 오래될 수 있습니다.
 	indexMinuteMaxAge = 5 * time.Minute
+
+	// 지수 회복 재신호: 급락 구간에서 거절/억제된 종목은 쿨다운(30분/10분)이
+	// 끝나기 전이라도 지수 회복 방향이 확인되면 쿨다운을 풀어 재신호합니다.
+	// 무한 재신호 방지: 표시 후 최소 10분 경과 + 종목당 하루 최대 2회 해제.
+	indexResignalMinGapSeconds = 600
+	indexResignalMaxPerDay     = 2
+	// 15분 변화율을 확인할 수 없을 때 회복 폭만으로 방향을 인정하는 기준(%포인트).
+	indexRecoveryStrongPP = 0.8
 )
 
 // 지수 조회 결과. State에 저장돼 state.php로도 노출됩니다(계좌 정보 없음).
@@ -320,12 +328,62 @@ func (s *store) candidateMarkets() map[string]string {
 	return markets
 }
 
-func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expiry int64) (*IndexQuote, bool) {
-	market = normalizeMarket(market)
-	fallback := false
-	if market == "" {
-		market, fallback = marketForSymbol(symbol, e.store.candidateMarkets())
+// 거절이 지수 급락 때문인지 판정합니다. 신호 생성 시점 지수가 급락 구간이었거나
+// 거절 사유에 지수 급락이 명시된 경우만 회복 재신호 대상으로 봅니다.
+// 종목 자체 사유(과열·변동성 등) 거절은 기존 30분 쿨다운을 그대로 유지합니다.
+func rejectIsIndexRelated(pd *PendingDecision, reason string) bool {
+	if pd == nil {
+		return false
 	}
+	if pd.IndexFetchedAt > 0 && pd.IndexChangeRate <= indexCrashRatePct+1e-9 {
+		return true
+	}
+	for _, kw := range []string{"지수 급락", "지수 하락", "급락 구간", "코스피 급락", "코스닥 급락", "지수 반등 미확인", "반등 방향 미확인"} {
+		if strings.Contains(reason, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// 회복 재신호 감시 표시. 오늘 해제 횟수가 상한에 닿았으면 표시하지 않고 false를 반환합니다.
+func markIndexWatch(st *State, symbol, market string, now time.Time) bool {
+	if st.IndexWatch == nil {
+		st.IndexWatch = map[string]*IndexWatch{}
+	}
+	w := st.IndexWatch[symbol]
+	if w == nil {
+		w = &IndexWatch{}
+		st.IndexWatch[symbol] = w
+	}
+	if w.Releases >= indexResignalMaxPerDay {
+		w.Active = false
+		return false
+	}
+	if m := normalizeMarket(market); m != "" {
+		w.Market = m
+	}
+	w.Active = true
+	w.Since = now.Unix()
+	return true
+}
+
+// 지수 회복 방향 확인. 저점 대비 회복이 억제 기준(0.3%포인트) 이상이고
+// 최근 15분 변화율이 양수이면 회복으로 봅니다. 15분 변화율을 확인할 수 없으면
+// 회복 폭이 0.8%포인트 이상이거나 급락 구간을 벗어난 경우에만 인정합니다.
+func indexRecoveryConfirmed(q *IndexQuote) bool {
+	if q == nil || !q.OK || q.RecoveryPP < indexRecoveryMinPP-1e-9 {
+		return false
+	}
+	if q.Trend15mRate != nil {
+		return *q.Trend15mRate > 0
+	}
+	return q.RecoveryPP >= indexRecoveryStrongPP-1e-9 || q.ChangeRate > indexCrashRatePct+1e-9
+}
+
+// 지수 1개 시장 조회+파싱. prices가 실패하거나 timestamp가 null이어도 1분봉으로
+// 대체할 수 있도록 세 응답을 모두 조회합니다(신호 틱에서만 호출, 한도보다 훨씬 적음).
+func (e *engine) fetchIndexQuote(cfg *Config, st *State, market string) (*IndexQuote, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	path := "/api/v1/market-indicators/"
@@ -342,8 +400,6 @@ func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expir
 		}
 		return data
 	}
-	// prices가 실패하거나 timestamp가 null이어도 1분봉으로 대체할 수 있도록
-	// 세 응답을 모두 조회합니다(신호 틱에서만 호출, 한도보다 훨씬 적음).
 	prices := get("prices", url.Values{"symbols": {market}})
 	daily := get(market+"/candles", url.Values{"interval": {"1d"}, "count": {"2"}})
 	minutes := get(market+"/candles", url.Values{"interval": {"1m"}, "count": {"16"}})
@@ -361,6 +417,63 @@ func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expir
 	} else {
 		st.IndexFailStreak++
 	}
+	return q, parseNote
+}
+
+// 감시 중인 종목들의 지수를 확인해 회복 방향이 확인되면 쿨다운을 풉니다.
+// 신호 생성 시간(09:10~14:30)에만, 표시 후 최소 간격이 지난 종목만 확인하며
+// 같은 시장은 틱당 한 번만 조회합니다. 해제된 종목은 이번 틱 신호 평가에
+// 포함되고, 신호가 만들어지면 지수 지표가 기존 경로대로 신호에 실립니다.
+func (e *engine) releaseIndexWatches(cfg *Config, st *State, now time.Time) {
+	if len(st.IndexWatch) == 0 || !entryWindow(now, 0) {
+		return
+	}
+	nowUnix := now.Unix()
+	quotes := map[string]*IndexQuote{}
+	for symbol, w := range st.IndexWatch {
+		if w == nil || !w.Active || w.Releases >= indexResignalMaxPerDay {
+			continue
+		}
+		if nowUnix-w.Since < indexResignalMinGapSeconds {
+			continue
+		}
+		if until, exists := st.Cooldown[symbol]; !exists || until <= nowUnix {
+			w.Active = false // 쿨다운이 이미 끝났으면 감시 종료
+			continue
+		}
+		market := normalizeMarket(w.Market)
+		if market == "" {
+			market, _ = marketForSymbol(symbol, e.store.candidateMarkets())
+			w.Market = market
+		}
+		q, seen := quotes[market]
+		if !seen {
+			q, _ = e.fetchIndexQuote(cfg, st, market)
+			quotes[market] = q
+		}
+		if !indexRecoveryConfirmed(q) {
+			continue
+		}
+		delete(st.Cooldown, symbol)
+		w.Active = false
+		w.Releases++
+		trend := "15분 변화 미확인"
+		if q.Trend15mRate != nil {
+			trend = fmt.Sprintf("15분 변화 %+.2f%%", *q.Trend15mRate)
+		}
+		e.log(fmt.Sprintf("지수 회복 확인으로 재신호 대기 해제: %s %s %+.2f%%, 저점 대비 회복 %.2f%%p, %s (오늘 재신호 %d/%d회) - 신호 조건을 다시 평가합니다",
+			e.label(symbol), q.Symbol, q.ChangeRate, q.RecoveryPP, trend, w.Releases, indexResignalMaxPerDay))
+	}
+}
+
+func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expiry int64) (*IndexQuote, bool) {
+	market = normalizeMarket(market)
+	fallback := false
+	if market == "" {
+		market, fallback = marketForSymbol(symbol, e.store.candidateMarkets())
+	}
+	q, parseNote := e.fetchIndexQuote(cfg, st, market)
+	now := time.Now().In(kst)
 	allow, reason := evaluateIndexFilter(q)
 	if !allow {
 		if !q.OK && parseNote != "" {
@@ -369,6 +482,10 @@ func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expir
 		if q.OK {
 			st.Cooldown[symbol] = now.Unix() + 600
 			reason += " (10분 쿨다운)"
+			// 급락 억제는 회복 확인 시 쿨다운을 풀 수 있도록 감시 표시합니다.
+			if markIndexWatch(st, symbol, market, now) {
+				reason += ", 지수 회복 확인 시 재신호"
+			}
 		}
 		e.blockLog(st, fmt.Sprintf("지수 필터 보류 %s %s - %s", symbol, market, reason))
 		return nil, false

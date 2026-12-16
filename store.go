@@ -63,6 +63,12 @@ type TradingSettings struct {
 	Universe       []string `json:"universe"`
 	RequireMuse    bool     `json:"require_muse"`
 	PrimaryModel   string   `json:"primary_model,omitempty"`
+	// 매도 방식: full(전량거래, 기본) | partial(부분거래) | trailing(트레일링). sell_mode.go 참조.
+	SellMode string `json:"sell_mode,omitempty"`
+	// 매도 파라미터(% 단위). 비어 있으면 기본값(부분 익절 1, 트레일링 활성화 2, 추적 폭 1).
+	PartialTakeProfitPct  float64 `json:"partial_take_profit_pct,omitempty"`
+	TrailingActivationPct float64 `json:"trailing_activation_pct,omitempty"`
+	TrailingDropPct       float64 `json:"trailing_drop_pct,omitempty"`
 }
 
 func defaultTrading() TradingSettings {
@@ -74,6 +80,11 @@ func defaultTrading() TradingSettings {
 		Universe:       defaultUniverse(),
 		RequireMuse:    true, // 기본은 주모델 판단 대기 ON
 		PrimaryModel:   "muse",
+		SellMode:       sellModeFull, // 기본은 기존 전량거래
+
+		PartialTakeProfitPct:  defaultPartialTakeProfitPct,
+		TrailingActivationPct: defaultTrailingActivationPct,
+		TrailingDropPct:       defaultTrailingDropPct,
 	}
 }
 
@@ -114,6 +125,10 @@ func normalizeTrading(t TradingSettings) TradingSettings {
 	}
 	t.Universe = clean
 	t.PrimaryModel = normalizeModelName(t.PrimaryModel)
+	t.SellMode = normalizeSellMode(t.SellMode)
+	t.PartialTakeProfitPct = normalizeSellPct(t.PartialTakeProfitPct, defaultPartialTakeProfitPct, 0.1, 5)
+	t.TrailingActivationPct = normalizeSellPct(t.TrailingActivationPct, defaultTrailingActivationPct, 0.5, 10)
+	t.TrailingDropPct = normalizeSellPct(t.TrailingDropPct, defaultTrailingDropPct, 0.1, 5)
 	return t
 }
 
@@ -149,6 +164,12 @@ type Position struct {
 	Date       string  `json:"date"`
 	Mode       string  `json:"mode"`
 	BuyOrderID string  `json:"buy_order_id,omitempty"`
+	// 매도 방식용 상태(sell_mode.go). 구버전 상태 파일에는 없어도 됩니다.
+	HighPrice      float64 `json:"high_price,omitempty"`      // 진입 후 최고가(트레일링 기준)
+	PartialSold    bool    `json:"partial_sold,omitempty"`    // 부분 익절 완료 여부
+	PartialSkipped bool    `json:"partial_skipped,omitempty"` // 1주 보유로 부분 매도 불가 안내를 남겼는지
+	StopPrice      float64 `json:"stop_price,omitempty"`      // 조정된 손절선(부분 매도 후 본전)
+	TrailingActive bool    `json:"trailing_active,omitempty"` // 트레일링 활성화 여부
 }
 
 type PendingOrder struct {
@@ -199,9 +220,19 @@ type ApprovedDecision struct {
 	At     int64  `json:"at"`
 }
 
+// 지수 회복 재신호 감시. 급락 구간에서 거절/억제된 종목을 표시해 두고,
+// 지수 회복 방향이 확인되면 쿨다운을 풀어 신호를 다시 만들 수 있게 합니다.
+type IndexWatch struct {
+	Market   string `json:"market"`             // KOSPI | KOSDAQ
+	Active   bool   `json:"active"`             // 회복 확인 대기 중인지
+	Since    int64  `json:"since"`              // 감시 표시 시각(unix)
+	Releases int    `json:"releases,omitempty"` // 오늘 쿨다운을 풀어준 횟수
+}
+
 type State struct {
 	IndexQuotes     map[string]*IndexQuote  `json:"index_quotes,omitempty"`
 	IndexFailStreak int                     `json:"index_fail_streak,omitempty"`
+	IndexWatch      map[string]*IndexWatch  `json:"index_watch,omitempty"`
 	Date            string                  `json:"date"`
 	Snapshots       map[string][][2]float64 `json:"snapshots"`
 	// Positions가 실제 보유 목록입니다(최대 maxPositions종목).

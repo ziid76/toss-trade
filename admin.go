@@ -188,6 +188,9 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			universe := strings.FieldsFunc(form.Get("universe"), func(c rune) bool {
 				return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r'
 			})
+			partialPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("partial_take_profit_pct")), 64)
+			trailActPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("trailing_activation_pct")), 64)
+			trailDropPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("trailing_drop_pct")), 64)
 			cfg.Trading = normalizeTrading(TradingSettings{
 				Mode:           mode,
 				Budget:         budget,
@@ -197,11 +200,17 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				// 기본은 Muse 판단 대기 ON. '기계적 진입' 체크 시에만 판단 없이 진입합니다.
 				RequireMuse:  !form.Has("mechanical_entry"),
 				PrimaryModel: cfg.settings().PrimaryModel,
+				// 매도 방식(전량거래/부분거래/트레일링)과 파라미터. sell_mode.go 참조.
+				SellMode:              form.Get("sell_mode"),
+				PartialTakeProfitPct:  partialPct,
+				TrailingActivationPct: trailActPct,
+				TrailingDropPct:       trailDropPct,
 			})
 			cfg.TradingSet = true
 			if s.store.saveConfig(cfg) == nil {
 				s.store.engineLog("관리 화면에서 거래 설정 변경: 모드=" + mode +
-					", 한도=" + fmtNum(float64(cfg.Trading.Budget)) + "원")
+					", 한도=" + fmtNum(float64(cfg.Trading.Budget)) + "원" +
+					", 매도 방식=" + sellModeLabel(cfg.Trading.SellMode))
 				if message == "" {
 					message = "거래 설정을 저장했습니다. 현재 모드: " + mode
 				}
@@ -538,6 +547,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
         <div class="stat-box"><span>오늘 진입</span><strong class="num">` + strconv.Itoa(st.TradesToday) + ` / ` + strconv.Itoa(set.MaxTrades) + `회</strong></div>
         <div class="stat-box"><span>오늘 실현손익</span><strong class="num">` + fmtNum(st.RealizedToday) + `원</strong></div>
         <div class="stat-box"><span>보유 / 잔여 한도</span><strong class="num">` + strconv.Itoa(len(st.positions())) + `종목 · ` + fmtNum(float64(set.Budget)-st.investedAmount()) + `원</strong></div>
+        <div class="stat-box"><span>매도 방식</span><strong>` + h(sellModeLabel(set.SellMode)) + `</strong></div>
       </div>
       <form method="post">` + csrf + `
         <div class="btn-row" style="margin-top:0">
@@ -551,9 +561,16 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 		if pos := st.positions(); len(pos) > 0 {
 			b.WriteString(`<div class="sub-title">보유 포지션 (투입 합계 ` + fmtNum(st.investedAmount()) + `원)</div><ul class="list-clean">`)
 			for _, p := range pos {
+				extra := ""
+				if p.PartialSold {
+					extra += ", 부분 익절 완료(본전 손절 " + fmtNum(p.StopPrice) + "원)"
+				}
+				if p.TrailingActive {
+					extra += ", 트레일링 활성(최고가 " + fmtNum(p.HighPrice) + "원)"
+				}
 				b.WriteString(`<li class="num">` + h(s.store.symbolLabel(p.Symbol)) + ` ` + strconv.FormatInt(p.Qty, 10) + `주 @ ` +
 					fmtNum(p.EntryPrice) + `원 (` + h(p.Mode) + `, ` +
-					time.Unix(p.EntryTime, 0).In(kst).Format("15:04:05") + ` 진입)</li>`)
+					time.Unix(p.EntryTime, 0).In(kst).Format("15:04:05") + ` 진입` + h(extra) + `)</li>`)
 			}
 			b.WriteString(`</ul>`)
 		} else {
@@ -655,6 +672,33 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 
       <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
         Muse 판단 없이 기계적 진입 (체크하지 않으면 진입 신호 시 Muse 승인을 최대 20분 기다리고, 승인 없으면 진입하지 않습니다)</label>
+
+      <label class="field">매도 방식 (현재 적용 중: ` + h(sellModeLabel(set.SellMode)) + `)</label>
+      <div class="radio-row">
+        <label class="radio-pill"><input type="radio" name="sell_mode" value="full"` + checked(set.SellMode == sellModeFull) + `> 전량거래</label>
+        <label class="radio-pill"><input type="radio" name="sell_mode" value="partial"` + checked(set.SellMode == sellModePartial) + `> 부분거래</label>
+        <label class="radio-pill"><input type="radio" name="sell_mode" value="trailing"` + checked(set.SellMode == sellModeTrailing) + `> 트레일링</label>
+      </div>
+      <ul class="list-clean">
+        <li><strong>전량거래</strong> (기본): 익절 +2% / 손절 -1.2%에 전량 매도합니다.</li>
+        <li><strong>부분거래</strong>: 부분 익절선 도달 시 절반(내림, 최소 1주)을 팔고, 나머지는 본전 손절로 보호한 뒤 +2% 익절 또는 본전 손절합니다. 보유 1주면 전량거래와 동일하게 동작합니다.</li>
+        <li><strong>트레일링</strong>: 활성화 수익률 도달 전에는 손절 -1.2%를 유지하고, 도달 후에는 진입 후 최고가 대비 추적 폭만큼 하락하면 전량 매도합니다. 기준선은 진입가 아래로 내려가지 않습니다.</li>
+        <li>15:15 강제 청산·전일 포지션 청산·수동 강제 청산은 방식과 무관하게 전량 매도합니다.</li>
+      </ul>
+      <div class="form-grid">
+        <div>
+          <label class="field">부분 익절선 (%, 기본 1)</label>
+          <input type="text" class="num" name="partial_take_profit_pct" value="` + strconv.FormatFloat(set.PartialTakeProfitPct, 'f', -1, 64) + `">
+        </div>
+        <div>
+          <label class="field">트레일링 활성화 (%, 기본 2)</label>
+          <input type="text" class="num" name="trailing_activation_pct" value="` + strconv.FormatFloat(set.TrailingActivationPct, 'f', -1, 64) + `">
+        </div>
+        <div>
+          <label class="field">트레일링 추적 폭 (%, 기본 1)</label>
+          <input type="text" class="num" name="trailing_drop_pct" value="` + strconv.FormatFloat(set.TrailingDropPct, 'f', -1, 64) + `">
+        </div>
+      </div>
 
       <label class="field">참고용 종목 코드 (진입 후보는 Muse 후보 목록만 사용)</label>
       <textarea name="universe" rows="2">` + h(strings.Join(set.Universe, ", ")) + `</textarea>

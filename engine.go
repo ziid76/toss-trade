@@ -2,7 +2,7 @@ package main
 
 // 자동매매 엔진. 서버 프로세스 안에서 1분마다 틱이 돕니다.
 // 안전 원칙: 기본 꺼짐, 총 투입 2,000만 원 하드캡(전 포지션 합산), 동시 보유 최대 3종목,
-// 하루 거래/손실 제한, 익절 +2% / 손절 -1.2%(포지션별) / 15:15 전 포지션 강제 청산(오버나잇 금지),
+// 하루 거래/손실 제한, 익절 +2% / 손절 -1.2%(포지션별, 매도 방식은 sell_mode.go) / 15:15 전 포지션 강제 청산(오버나잇 금지),
 // 미체결·상태 불명 시 신규 주문 금지. 고가 종목 1주를 사고 남은 한도로 다른 종목에 추가 진입할 수 있습니다.
 // 진입 신호 시 Muse 판단을 최대 20분 기다리며, 손절/익절/강제 청산은 판단과 무관하게 기계적으로 실행됩니다.
 
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -65,8 +66,13 @@ func (e *engine) processDecisionFile(st *State) {
 			if d.Reason != "" {
 				msg += " - " + d.Reason
 			}
-			e.log(msg + " - 해당 종목 30분 쿨다운")
 			st.Cooldown[pending.Symbol] = time.Now().Unix() + 1800
+			if rejectIsIndexRelated(pending, d.Reason) && markIndexWatch(st, pending.Symbol, pending.Market, time.Now()) {
+				msg += " - 해당 종목 30분 쿨다운(지수 회복 확인 시 재신호)"
+			} else {
+				msg += " - 해당 종목 30분 쿨다운"
+			}
+			e.log(msg)
 			st.PendingDecision = nil
 			st.Approved = nil
 		} else {
@@ -233,6 +239,11 @@ func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64,
 	}
 	pnl := (avgPrice-pos.EntryPrice)*float64(filledQty) - commission - tax
 	st.RealizedToday += pnl
+	// 부분 익절이 체결되면 잔여분은 본전 손절선으로 보호합니다(sell_mode.go).
+	if strings.HasPrefix(reason, "부분 익절") {
+		pos.PartialSold = true
+		pos.StopPrice = pos.EntryPrice
+	}
 	e.closeOpenTrades(pos.Symbol, reason, filledQty, avgPrice, commission, tax)
 	e.log(fmt.Sprintf("매도 체결(%s): %s %d주 @ %s원, 실현손익 %s원, 오늘 누적 %s원",
 		reason, e.label(pos.Symbol), filledQty, fmtNum(avgPrice), fmtNum(pnl), fmtNum(st.RealizedToday)))
@@ -394,6 +405,7 @@ func (e *engine) tickLocked(source string) string {
 	if st.Date != today {
 		st.IndexQuotes = nil
 		st.IndexFailStreak = 0
+		st.IndexWatch = nil
 		st.Date = today
 		st.Snapshots = map[string][][2]float64{}
 		st.TradesToday = 0
@@ -516,7 +528,8 @@ func (e *engine) tickLocked(source string) string {
 		}
 		var closePos *Position
 		var closePrice, closeRate float64
-		closeReason := ""
+		var closeQty int64
+		closeReason, closeDetail := "", ""
 		for _, pos := range st.positions() {
 			price, ok := prices[pos.Symbol]
 			if !ok || price <= 0 {
@@ -524,7 +537,8 @@ func (e *engine) tickLocked(source string) string {
 				continue
 			}
 			rate := (price - pos.EntryPrice) / pos.EntryPrice
-			reason := ""
+			reason, detail := "", ""
+			qty := pos.Qty
 			switch {
 			case st.ForceClose:
 				reason = "수동 강제 청산"
@@ -532,22 +546,30 @@ func (e *engine) tickLocked(source string) string {
 				reason = "전일 포지션 청산"
 			case hm >= forceCloseTime && hm < marketCloseTime:
 				reason = "장 마감 전 강제 청산"
-			case rate >= takeProfitRate:
-				reason = "익절"
-			case rate <= stopLossRate:
-				reason = "손절"
+			default:
+				// 익절/손절은 관리 화면에서 고른 매도 방식대로 판정합니다(sell_mode.go).
+				dec, note := evaluateExit(pos, price, set)
+				if note != "" {
+					e.log(note)
+				}
+				reason, qty, detail = dec.Reason, dec.Qty, dec.Detail
 			}
-			if reason != "" {
+			if reason != "" && qty > 0 {
 				closePos, closePrice, closeRate, closeReason = pos, price, rate, reason
+				closeQty, closeDetail = qty, detail
 				break
 			}
 		}
 		if closePos != nil {
 			pos, price, rate, reason := closePos, closePrice, closeRate, closeReason
+			if closeDetail != "" {
+				e.log(fmt.Sprintf("매도 판단(%s, %s): %s %d주, 수익률 %+.2f%% - %s",
+					sellModeLabel(set.SellMode), reason, e.label(pos.Symbol), closeQty, rate*100, closeDetail))
+			}
 			if pos.Mode == "paper" {
-				tax := price * float64(pos.Qty) * 0.0015
-				commission := price * float64(pos.Qty) * 0.00015
-				e.finalizeSell(st, pos.Symbol, reason+" (모의)", pos.Qty, price, commission, tax)
+				tax := price * float64(closeQty) * 0.0015
+				commission := price * float64(closeQty) * 0.00015
+				e.finalizeSell(st, pos.Symbol, reason+" (모의)", closeQty, price, commission, tax)
 				e.store.saveState(st)
 				return "모의 청산 완료: " + e.label(pos.Symbol)
 			}
@@ -580,7 +602,7 @@ func (e *engine) tickLocked(source string) string {
 				e.log("보유 내역에 종목이 없어 포지션 기록을 지웁니다(수동 매도 추정): " + e.label(pos.Symbol))
 				return "포지션 기록 정리"
 			}
-			sellQty := pos.Qty
+			sellQty := closeQty
 			if heldQty < sellQty {
 				sellQty = heldQty
 			}
@@ -711,6 +733,9 @@ func (e *engine) tickLocked(source string) string {
 			case "reject", "cancel":
 				st.PendingDecision, st.Approved = nil, nil
 				st.Cooldown[pd.Symbol] = nowUnix + 1800
+				if rejectIsIndexRelated(pd, "") {
+					markIndexWatch(st, pd.Symbol, pd.Market, time.Now())
+				}
 				e.store.saveState(st)
 				return "2단계 검토 종료 · 진입 보류"
 			default:
@@ -726,6 +751,9 @@ func (e *engine) tickLocked(source string) string {
 			case "reject":
 				st.PendingDecision, st.Approved = nil, nil
 				st.Cooldown[pd.Symbol] = nowUnix + 1800
+				if rejectIsIndexRelated(pd, "") {
+					markIndexWatch(st, pd.Symbol, pd.Market, time.Now())
+				}
 				e.store.saveState(st)
 				return "GPT 백업 거절"
 			}
@@ -775,6 +803,10 @@ func (e *engine) tickLocked(source string) string {
 		}
 		return fmt.Sprintf("Muse 판단 대기 중: %s (%d분 남음)", e.label(pd.Symbol), remainMin)
 	}
+
+	// 4-1-1) 지수 회복 재신호: 급락 구간 거절/억제 종목의 쿨다운을
+	// 지수 회복 방향이 확인되면 풀어 이번 틱 신호 평가에 포함시킵니다.
+	e.releaseIndexWatches(cfg, st, time.Now().In(kst))
 
 	// 4-2) 신호 계산: 최근 15분 모멘텀 + 30분 평균 위
 	type signal struct {
