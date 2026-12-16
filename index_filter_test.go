@@ -91,11 +91,20 @@ func TestIndexQuoteInputs(t *testing.T) {
 	prices := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":"2026-12-15T14:00:00+09:00","lastPrice":"4830"}]}`)
 	daily := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-14T09:00:00+09:00","closePrice":"5000"},{"timestamp":"2026-12-15T09:00:00+09:00","lowPrice":"4775"}]}}`)
 	candles := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-15T13:45:00+09:00","closePrice":"4800"},{"timestamp":"2026-12-15T05:00:00Z","closePrice":"4830"}]}}`)
-	q := parseIndexQuote("KOSPI", prices, daily, candles, now)
+	q, note := parseIndexQuote("KOSPI", prices, daily, candles, now)
+	if note != "" {
+		t.Fatal("unexpected note", note)
+	}
 	if !q.OK || math.Abs(q.ChangeRate+3.4) > 1e-9 || math.Abs(q.RecoveryPP-1.1) > 1e-9 || q.Trend15mRate == nil || *q.Trend15mRate != 0.625 {
 		t.Fatalf("%+v", q)
 	}
-	for _, bad := range []*IndexQuote{nil, parseIndexQuote("KOSDAQ", prices, daily, nil, now), parseIndexQuote("KOSPI", prices, daily, nil, now.Add(121*time.Second)), parseIndexQuote("KOSPI", prices, nil, nil, now), computeIndexQuote("KOSPI", 4830, 5000, 0, 1)} {
+	badKosdaq, _ := parseIndexQuote("KOSDAQ", prices, daily, nil, now)
+	badStale, staleNote := parseIndexQuote("KOSPI", prices, daily, nil, now.Add(11*time.Minute))
+	badDaily, _ := parseIndexQuote("KOSPI", prices, nil, nil, now)
+	if !strings.Contains(staleNote, "신선도 초과") {
+		t.Fatal("stale note", staleNote)
+	}
+	for _, bad := range []*IndexQuote{nil, badKosdaq, badStale, badDaily, computeIndexQuote("KOSPI", 4830, 5000, 0, 1)} {
 		if ok, _ := evaluateIndexFilter(bad); ok {
 			t.Fatal("bad input allowed", bad)
 		}
@@ -179,18 +188,80 @@ func TestIndexCrashBlocksWithoutCooldownOnOutage(t *testing.T) {
 			case "1d":
 				body = fmt.Sprintf(`{"result":{"candles":[{"timestamp":%q,"lowPrice":"969"},{"timestamp":%q,"closePrice":"1000"}]}}`, stamp, now.AddDate(0, 0, -1).Format(time.RFC3339))
 			case "1m":
-				t.Fatal("unnecessary minute fetch on recheck")
+				body = fmt.Sprintf(`{"result":{"candles":[{"timestamp":%q,"closePrice":"970"}]}}`, stamp)
 			}
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	st := newState()
-	if _, ok := e.checkIndex(&Config{}, st, "123456", "KOSDAQ", now.Unix()+300); ok || st.Cooldown["123456"] == 0 || calls != 2 {
+	if _, ok := e.checkIndex(&Config{}, st, "123456", "KOSDAQ", now.Unix()+300); ok || st.Cooldown["123456"] == 0 || calls != 3 {
 		t.Fatal("crash recheck", calls)
 	}
 	outage = true
 	st.IndexFailStreak = 30
 	if _, ok := e.checkIndex(&Config{}, st, "654321", "KOSDAQ", now.Unix()+300); ok || st.Cooldown["654321"] != 0 || st.IndexFailStreak != 31 {
 		t.Fatal("outage bypass")
+	}
+}
+
+// 2026-12-16 하루 종일 지수 조회가 실패한 회귀 테스트.
+// 공식 스펙상 prices timestamp는 nullable이라 null이면 기존 2분 신선도 조건에서 항상 실패했습니다.
+func TestIndexQuoteNullTimestampFallback(t *testing.T) {
+	now, _ := time.Parse(time.RFC3339, "2026-12-16T13:06:00+09:00")
+	now = now.In(kst)
+	daily := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-16T09:00:00+09:00","lowPrice":"4775","closePrice":"4830"},{"timestamp":"2026-12-15T09:00:00+09:00","closePrice":"5000"}]}}`)
+	minutes := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-16T13:05:00+09:00","closePrice":"4830"},{"timestamp":"2026-12-16T12:50:00+09:00","closePrice":"4800"}]}}`)
+
+	// timestamp null + 신선한 1분봉 → 1분봉 종가로 대체해 성공
+	nullTS := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":null,"lastPrice":"4830"}]}`)
+	q, note := parseIndexQuote("KOSPI", nullTS, daily, minutes, now)
+	if !q.OK || q.Price != 4830 || !strings.Contains(note, "timestamp null") || !strings.Contains(note, "1분봉") {
+		t.Fatalf("null ts fallback: %+v note=%q", q, note)
+	}
+	// timestamp null + 1분봉 없음 → 실패하되 원인이 남음
+	q, note = parseIndexQuote("KOSPI", nullTS, daily, nil, now)
+	if q.OK || !strings.Contains(note, "timestamp null") {
+		t.Fatalf("null ts no fallback: %+v note=%q", q, note)
+	}
+	// 9분 지연 timestamp는 허용, 11분 지연은 1분봉 대체
+	delayed := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":"2026-12-16T12:57:00+09:00","lastPrice":"4830"}]}`)
+	if q, note = parseIndexQuote("KOSPI", delayed, daily, nil, now); !q.OK || note != "" {
+		t.Fatalf("9m delayed: %+v note=%q", q, note)
+	}
+	stale := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":"2026-12-16T12:55:00+09:00","lastPrice":"4830"}]}`)
+	if q, note = parseIndexQuote("KOSPI", stale, daily, minutes, now); !q.OK || !strings.Contains(note, "신선도 초과") {
+		t.Fatalf("11m stale fallback: %+v note=%q", q, note)
+	}
+	// 소수초 timestamp, 심볼 소문자
+	frac := decodeJSON(t, `{"result":[{"symbol":"kospi","timestamp":"2026-12-16T13:05:59.123+09:00","lastPrice":"4830.5"}]}`)
+	if q, _ = parseIndexQuote("KOSPI", frac, daily, nil, now); !q.OK || q.Price != 4830.5 {
+		t.Fatalf("fractional ts: %+v", q)
+	}
+	// 심볼 없음 → 원인 명시
+	other := decodeJSON(t, `{"result":[{"symbol":"KOSDAQ","timestamp":"2026-12-16T13:06:00+09:00","lastPrice":"970"}]}`)
+	if q, note = parseIndexQuote("KOSPI", other, daily, nil, now); q.OK || !strings.Contains(note, "심볼 없음") {
+		t.Fatalf("missing symbol: %+v note=%q", q, note)
+	}
+}
+
+// 일봉 timestamp가 오늘 15:30(미래)으로 와도 오늘 봉으로 처리하고,
+// 미래 날짜 봉이 섞여 있어도 전체를 실패시키지 않습니다.
+func TestIndexQuoteDailyFutureTimestamp(t *testing.T) {
+	now, _ := time.Parse(time.RFC3339, "2026-12-16T13:06:00+09:00")
+	now = now.In(kst)
+	prices := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":"2026-12-16T13:06:00+09:00","lastPrice":"4830"}]}`)
+	daily := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-17T09:00:00+09:00","lowPrice":"1","closePrice":"1"},{"timestamp":"2026-12-16T15:30:00+09:00","lowPrice":"4775","closePrice":"4830"},{"timestamp":"2026-12-15T09:00:00+09:00","closePrice":"5000"}]}}`)
+	q, note := parseIndexQuote("KOSPI", prices, daily, nil, now)
+	if !q.OK || q.DayLow != 4775 || q.PrevClose != 5000 {
+		t.Fatalf("future daily: %+v note=%q", q, note)
+	}
+	// 오늘 일봉이 아직 없으면 저점=현재가 보수 계산으로 통과(급락이면 회복 0이라 억제됨)
+	noToday := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-15T09:00:00+09:00","closePrice":"5000"},{"timestamp":"2026-12-14T09:00:00+09:00","closePrice":"4900"}]}}`)
+	q, note = parseIndexQuote("KOSPI", prices, noToday, nil, now)
+	if !q.OK || q.RecoveryPP != 0 || !strings.Contains(note, "보수 계산") {
+		t.Fatalf("no today candle: %+v note=%q", q, note)
+	}
+	if allow, _ := evaluateIndexFilter(q); allow {
+		t.Fatal("crash with unknown low should suppress")
 	}
 }

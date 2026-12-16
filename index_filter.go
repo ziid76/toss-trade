@@ -12,6 +12,14 @@ import (
 const (
 	indexCrashRatePct  = -2.0 // 전일 대비 이 이하이면 급락 구간
 	indexRecoveryMinPP = 0.3  // 장중 저점 대비 회복이 이 미만(%포인트)일 때만 억제(급락 진행/저점 부근). 이상이면 방향성 판단을 Muse에 넘김
+
+	// 지수 현재가 신선도 상한. 공식 스펙상 timestamp는 nullable(데이터 미제공 시 null)이고
+	// 제공 주기가 명시돼 있지 않아, 기존 2분 조건은 지연 제공만으로 하루 종일 실패할 수 있었습니다.
+	// 10분까지는 허용하되 그보다 오래된 지수로는 급락 판정을 하지 않습니다.
+	indexPriceMaxAge    = 10 * time.Minute
+	indexPriceMaxFuture = 2 * time.Minute // 시계 오차 허용
+	// 1분봉은 봉 시작 시각 기준이라 최신 봉이 최대 약 1분+제공 지연만큼 오래될 수 있습니다.
+	indexMinuteMaxAge = 5 * time.Minute
 )
 
 // 지수 조회 결과. State에 저장돼 state.php로도 노출됩니다(계좌 정보 없음).
@@ -102,48 +110,160 @@ func indexItems(data any, key string) []any {
 	return asList(result)
 }
 
+// timestamp 파싱. 공식 형식은 RFC3339(+09:00)이며 소수초가 붙을 수 있습니다.
+// 오프셋이 없으면 KST로 간주합니다. 파싱 실패 시 zero time을 반환합니다.
 func indexTime(m map[string]any) time.Time {
-	t, _ := time.Parse(time.RFC3339, toString(m["timestamp"]))
-	return t.In(kst)
+	raw := strings.TrimSpace(toString(m["timestamp"]))
+	if raw == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, raw, kst); err == nil {
+			return t.In(kst)
+		}
+	}
+	return time.Time{}
 }
 
-func freshIndex(t, now time.Time) bool {
+func freshIndex(t, now time.Time, maxAge time.Duration) bool {
+	if t.IsZero() || t.Format("2006-01-02") != now.Format("2006-01-02") {
+		return false
+	}
 	age := now.Sub(t)
-	return t.Format("2006-01-02") == now.Format("2006-01-02") && age >= -5*time.Second && age <= 2*time.Minute
+	return age >= -indexPriceMaxFuture && age <= maxAge
 }
 
-func parseIndexQuote(symbol string, prices, daily, minutes any, now time.Time) *IndexQuote {
-	bad := &IndexQuote{Symbol: symbol, FetchedAt: now.Unix()}
-	var price, low, prev float64
-	var lastDay time.Time
-	for _, item := range indexItems(prices, "prices") {
+// 1분봉 최신 종가. prices timestamp가 null/지연이라 현재가를 못 쓸 때의 대체값입니다.
+// 봉 timestamp는 봉 시작 시각(공식 스펙)입니다.
+func latestMinuteClose(data any, now time.Time) (float64, time.Time, bool) {
+	var best float64
+	var bestT time.Time
+	for _, item := range indexItems(data, "candles") {
 		m := asMap(item)
-		if toString(m["symbol"]) == symbol && freshIndex(indexTime(m), now) {
-			price, _ = toFloat(m["lastPrice"])
+		if m == nil {
+			continue
+		}
+		t := indexTime(m)
+		close, _ := toFloat(m["closePrice"])
+		if !positive(close) || !freshIndex(t, now, indexMinuteMaxAge) {
+			continue
+		}
+		if bestT.IsZero() || t.After(bestT) {
+			best, bestT = close, t
+		}
+	}
+	return best, bestT, positive(best)
+}
+
+// 지수 응답 파싱. 두 번째 반환값은 실패 원인 또는 대체 경로를 쓴 경우의 참고 사유입니다.
+// 공식 스펙(openapi 1.2.32): prices는 result 배열, 항목은 symbol/timestamp(nullable)/lastPrice(문자열 십진수).
+// candles는 result.candles 배열(최신순), 항목 timestamp는 봉 시작 시각, 가격은 문자열 십진수입니다.
+func parseIndexQuote(symbol string, prices, daily, minutes any, now time.Time) (*IndexQuote, string) {
+	bad := &IndexQuote{Symbol: symbol, FetchedAt: now.Unix()}
+	today := now.Format("2006-01-02")
+
+	// 1) 현재가
+	var price float64
+	priceNote := ""
+	items := indexItems(prices, "prices")
+	var found map[string]any
+	for _, item := range items {
+		m := asMap(item)
+		if m != nil && strings.EqualFold(strings.TrimSpace(toString(m["symbol"])), symbol) {
+			found = m
 			break
 		}
 	}
-	if !positive(price) {
-		return bad
+	switch {
+	case prices == nil:
+		priceNote = "prices 응답 없음"
+	case found == nil:
+		priceNote = fmt.Sprintf("prices 응답에 %s 심볼 없음(항목 %d개)", symbol, len(items))
+	default:
+		p, _ := toFloat(found["lastPrice"])
+		rawTS := strings.TrimSpace(toString(found["timestamp"]))
+		ts := indexTime(found)
+		switch {
+		case !positive(p):
+			priceNote = fmt.Sprintf("lastPrice 해석 실패(값 %q)", toString(found["lastPrice"]))
+		case rawTS == "":
+			// 스펙상 데이터 미제공 시 timestamp가 null입니다. 이때 lastPrice의 신선도를
+			// 확인할 수 없으므로 그대로 쓰지 않고 1분봉 대체를 시도합니다.
+			priceNote = "prices timestamp null(데이터 미제공)"
+		case ts.IsZero():
+			priceNote = fmt.Sprintf("prices timestamp 파싱 실패(값 %q)", rawTS)
+		case ts.Format("2006-01-02") != today:
+			priceNote = fmt.Sprintf("prices timestamp 날짜 불일치(%s)", ts.Format(time.RFC3339))
+		case now.Sub(ts) > indexPriceMaxAge:
+			priceNote = fmt.Sprintf("prices timestamp 신선도 초과(%s, %s 경과)", ts.Format(time.RFC3339), now.Sub(ts).Round(time.Second))
+		case now.Sub(ts) < -indexPriceMaxFuture:
+			priceNote = fmt.Sprintf("prices timestamp가 미래(%s)", ts.Format(time.RFC3339))
+		default:
+			price = p
+		}
 	}
-	for _, item := range indexItems(daily, "candles") {
+	if !positive(price) {
+		if mp, mt, ok := latestMinuteClose(minutes, now); ok {
+			price = mp
+			priceNote += fmt.Sprintf(" → 1분봉 최신 종가 %g(%s)로 대체", mp, mt.Format("15:04:05"))
+		} else {
+			return bad, priceNote + "; 1분봉 대체도 불가(최신 봉 없음/신선도 초과)"
+		}
+	}
+
+	// 2) 일봉: 오늘 저점 + 전일 종가. 오늘 봉 timestamp가 장 마감(15:30) 등 미래 시각으로
+	// 와도 날짜가 오늘이면 오늘 봉으로 취급하고, 미래 날짜 봉은 건너뜁니다.
+	var low, prev float64
+	var lastDay time.Time
+	dailyItems := indexItems(daily, "candles")
+	skipped := 0
+	for _, item := range dailyItems {
 		m := asMap(item)
+		if m == nil {
+			skipped++
+			continue
+		}
 		ts := indexTime(m)
-		if ts.IsZero() || ts.After(now) {
-			return bad
+		if ts.IsZero() {
+			skipped++
+			continue
 		}
-		if ts.Format("2006-01-02") == now.Format("2006-01-02") {
-			low, _ = toFloat(m["lowPrice"])
-		} else if ts.After(lastDay) && now.Sub(ts) < 14*24*time.Hour {
-			prev, _ = toFloat(m["closePrice"])
-			lastDay = ts
+		date := ts.Format("2006-01-02")
+		switch {
+		case date == today:
+			if v, _ := toFloat(m["lowPrice"]); positive(v) {
+				low = v
+			}
+		case date < today && ts.After(lastDay) && now.Sub(ts) < 14*24*time.Hour:
+			if v, _ := toFloat(m["closePrice"]); positive(v) {
+				prev, lastDay = v, ts
+			}
+		default:
+			skipped++
 		}
+	}
+	if daily == nil {
+		return bad, "일봉 응답 없음"
+	}
+	if !positive(prev) {
+		return bad, fmt.Sprintf("일봉에서 전일 종가를 찾지 못함(항목 %d개, 건너뜀 %d개, 오늘 저점 %g)", len(dailyItems), skipped, low)
+	}
+	note := priceNote
+	if !positive(low) {
+		// 오늘 일봉이 아직 없으면 저점을 현재가로 둬 회복 폭 0으로 보수적으로 계산합니다.
+		// 급락 구간이면 억제되고, 급락이 아니면 통과합니다.
+		low = price
+		if note != "" {
+			note += "; "
+		}
+		note += "오늘 일봉 저점 없음 → 저점=현재가로 보수 계산(회복 0)"
 	}
 	q := computeIndexQuote(symbol, price, prev, low, now.Unix())
-	if q.OK {
-		q.Trend15mRate = indexTrend(minutes, now)
+	if !q.OK {
+		return bad, fmt.Sprintf("지수 계산 실패(현재가 %g, 전일 종가 %g, 저점 %g)", price, prev, low)
 	}
-	return q
+	q.Trend15mRate = indexTrend(minutes, now)
+	return q, note
 }
 
 // Compare actual timestamps, not array offsets. Never cross trading days.
@@ -152,9 +272,12 @@ func indexTrend(data any, now time.Time) *float64 {
 	var latest time.Time
 	for _, item := range indexItems(data, "candles") {
 		m := asMap(item)
+		if m == nil {
+			continue
+		}
 		t := indexTime(m)
 		close, _ := toFloat(m["closePrice"])
-		if t.After(now) || t.Format("2006-01-02") != now.Format("2006-01-02") || !positive(close) {
+		if t.IsZero() || t.After(now.Add(indexPriceMaxFuture)) || t.Format("2006-01-02") != now.Format("2006-01-02") || !positive(close) {
 			continue
 		}
 		closes[t.Unix()] = close
@@ -162,8 +285,22 @@ func indexTrend(data any, now time.Time) *float64 {
 			latest = t
 		}
 	}
-	ref := closes[latest.Unix()-900]
-	if !freshIndex(latest, now) || ref == 0 {
+	if latest.IsZero() || !freshIndex(latest, now, indexMinuteMaxAge) {
+		return nil
+	}
+	// 정확히 15분 전 봉이 없으면 ±1분 안에서 가장 가까운 봉을 씁니다.
+	var ref float64
+	bestDiff := int64(61)
+	for ts, close := range closes {
+		diff := ts - (latest.Unix() - 900)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff < bestDiff {
+			bestDiff, ref = diff, close
+		}
+	}
+	if ref == 0 {
 		return nil
 	}
 	change := (closes[latest.Unix()] - ref) / ref * 100
@@ -189,27 +326,32 @@ func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expir
 	if market == "" {
 		market, fallback = marketForSymbol(symbol, e.store.candidateMarkets())
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	path := "/api/v1/market-indicators/"
 	get := func(endpoint string, params url.Values) any {
-		status, data, _, err := e.toss.apiCallContext(ctx, cfg, "GET", path+endpoint, params, nil, "")
+		status, data, raw, err := e.toss.apiCallContext(ctx, cfg, "GET", path+endpoint, params, nil, "")
 		if err != nil || status != 200 {
-			e.log(fmt.Sprintf("지수 조회 실패 %s %s HTTP %d", market, endpoint, status))
+			// 에러 본문에는 코드/메시지만 담기며 키·토큰·계좌 정보는 없습니다.
+			e.log(fmt.Sprintf("지수 조회 실패 %s %s HTTP %d err=%v body=%s", market, endpoint, status, err, truncate(string(raw), 300)))
+			return nil
+		}
+		if data == nil {
+			e.log(fmt.Sprintf("지수 조회 실패 %s %s HTTP 200이나 JSON 해석 불가 body=%s", market, endpoint, truncate(string(raw), 300)))
 			return nil
 		}
 		return data
 	}
+	// prices가 실패하거나 timestamp가 null이어도 1분봉으로 대체할 수 있도록
+	// 세 응답을 모두 조회합니다(신호 틱에서만 호출, 한도보다 훨씬 적음).
 	prices := get("prices", url.Values{"symbols": {market}})
-	var daily, minutes any
-	if prices != nil {
-		daily = get(market+"/candles", url.Values{"interval": {"1d"}, "count": {"2"}})
-		if daily != nil && expiry == 0 {
-			minutes = get(market+"/candles", url.Values{"interval": {"1m"}, "count": {"16"}})
-		}
-	}
+	daily := get(market+"/candles", url.Values{"interval": {"1d"}, "count": {"2"}})
+	minutes := get(market+"/candles", url.Values{"interval": {"1m"}, "count": {"16"}})
 	now := time.Now().In(kst)
-	q := parseIndexQuote(market, prices, daily, minutes, now)
+	q, parseNote := parseIndexQuote(market, prices, daily, minutes, now)
+	if parseNote != "" {
+		e.log(fmt.Sprintf("지수 파싱 %s: %s", market, parseNote))
+	}
 	if st.IndexQuotes == nil {
 		st.IndexQuotes = map[string]*IndexQuote{}
 	}
@@ -221,6 +363,9 @@ func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expir
 	}
 	allow, reason := evaluateIndexFilter(q)
 	if !allow {
+		if !q.OK && parseNote != "" {
+			reason += " (원인: " + parseNote + ")"
+		}
 		if q.OK {
 			st.Cooldown[symbol] = now.Unix() + 600
 			reason += " (10분 쿨다운)"
