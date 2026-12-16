@@ -36,23 +36,28 @@ func (c gptSettings) backupModel() string {
 
 // The first result is the only one eligible for backup. No voting or failover
 // between models, even if an observer finishes earlier.
+// 매수·매도 신호가 발생하면 설정된 GPT 모델들을 1차 판단에 모두 호출합니다.
+// 최종 결정은 Muse(주모델) 검토가 내리고, GPT 결과는 기록·비교용입니다.
+// (백업 모드에서 Muse 판단이 없을 때만 기존 백업 규칙이 적용됩니다.)
 func (c gptSettings) reviewModels() []string {
+	if c.Mode == "off" || c.Mode == "" {
+		return nil
+	}
 	var ids []string
 	if c.backup() {
 		ids = append(ids, c.backupModel())
 	}
-	if c.Mode == "compare" || c.twoStage() {
-		for _, id := range append([]string{c.Model}, c.CompareModels...) {
-			if !slices.Contains(ids, id) {
-				ids = append(ids, id)
-			}
+	for _, id := range append([]string{c.Model}, c.CompareModels...) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
 		}
 	}
 	return ids
 }
 func (c gptSettings) backup() bool { return c.Mode == "backup" || c.Mode == "both" }
 func (c gptSettings) due(p *PendingDecision, now int64) bool {
-	return c.Key != "" && now < p.ExpiresAt && (c.Mode == "compare" || c.twoStage() || c.Mode == "backup" && now >= p.CreatedAt+int64(c.Wait))
+	// 신호 발생 즉시 GPT 1차 판단을 시작합니다(Muse 5분 점검 전에 결과가 준비되도록).
+	return c.Key != "" && now < p.ExpiresAt && len(c.reviewModels()) > 0
 }
 
 type opinion struct {
@@ -76,6 +81,12 @@ type comparison struct {
 	Human                                         string
 	ID, Symbol, Mode, Model, Revision, Muse, Used string
 	Created                                       int64
+	Side                                          string  `json:",omitempty"` // BUY | SELL
+	EntryPrice                                    float64 `json:",omitempty"` // 매도 판단 시 진입가
+	FinalDecision                                 string  `json:",omitempty"`
+	ResultPnL                                     float64 `json:",omitempty"`
+	ResultRate                                    float64 `json:",omitempty"`
+	HasResult                                     bool    `json:",omitempty"`
 	opinion
 }
 type comparisons []comparison
@@ -235,8 +246,11 @@ func (s *store) startReview(p PendingDecision, now int64) {
 		return
 	}
 	models := c.reviewModels()
+	if len(models) == 0 {
+		return
+	}
 	pending := opinion{"pending", "분석 중"}
-	entry := comparison{ID: p.ID, Symbol: p.Symbol, Name: p.Name, QtyEst: p.QtyEst, SignalPrice: p.Price, Created: p.CreatedAt, Mode: p.Mode, Model: models[0], Revision: c.Revision, opinion: pending}
+	entry := comparison{ID: p.ID, Symbol: p.Symbol, Name: p.Name, QtyEst: p.QtyEst, SignalPrice: p.Price, Created: p.CreatedAt, Mode: p.Mode, Model: models[0], Revision: c.Revision, Side: "BUY", opinion: pending}
 	if p.TwoStage {
 		entry.FinalModel = c.finalModel()
 	}
@@ -279,8 +293,11 @@ func (s *store) runReview(client *http.Client, c gptSettings, p PendingDecision)
 				}
 			}
 		}
-		if s.saveComparisons(rows) && p.TwoStage && row.Muse != "" {
-			s.triggerFinal(p)
+		if s.saveComparisons(rows) {
+			s.syncJudgmentsFromComparison(row)
+			if p.TwoStage && row.Muse != "" {
+				s.triggerFinal(p)
+			}
 		}
 	}
 }
@@ -310,7 +327,9 @@ func (s *store) recordMuse(id, action string) {
 	rows := s.comparisons()
 	if row := rows.find(id); row != nil {
 		row.Muse = action
-		s.saveComparisons(rows)
+		if s.saveComparisons(rows) {
+			s.syncJudgmentsFromComparison(row)
+		}
 	}
 }
 

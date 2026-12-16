@@ -224,104 +224,16 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 			b.WriteString(`<button name="gpt_action" value="reject">백업 거절</button></div></form>`)
 		}
 	}
-	b.WriteString(`</section><section class="card ai"><div class="card-head"><h2 class="card-title">장중 시그널 비교</h2><span class="card-sub">최근 10개 신호</span></div>`)
-	if len(rows) == 0 {
-		return b.String() + `<div class="ai-tip">아직 평가한 신호가 없습니다. 장중 비교를 켜면 모델별 판단과 근거가 표시됩니다.</div></section>`
-	}
-	labels := s.candidateNames()
-	if len(rows) > 0 {
-		for _, tr := range s.loadTrades() {
-			if tr != nil && tr.Name != "" && labels[tr.Symbol] == "" {
-				labels[tr.Symbol] = tr.Name
-			}
-		}
-	}
-	b.WriteString(reviewTable(rows, labels))
-	type metric struct{ calls, paired, agree, errors int }
-	stats := map[string]*metric{}
-	var names []string
-	var sum tokenUsage
-	measured := 0
-	for _, r := range rows {
-		if r.Final != nil && r.Final.Usage != nil {
-			u := r.Final.Usage
-			measured++
-			sum.Input += u.Input
-			sum.Output += u.Output
-			sum.Details.Reasoning += u.Details.Reasoning
-		}
-		for _, v := range r.reviews() {
-			if stats[v.Model] == nil {
-				names = append(names, v.Model)
-				stats[v.Model] = &metric{}
-			}
-			m := stats[v.Model]
-			m.calls++
-			if v.Verdict == "error" {
-				m.errors++
-			}
-			if r.Muse != "" && (v.Verdict == "approve" || v.Verdict == "reject") {
-				m.paired++
-				if v.Verdict == r.Muse {
-					m.agree++
-				}
-			}
-			if u := v.Usage; u != nil {
-				measured++
-				sum.Input += u.Input
-				sum.Output += u.Output
-				sum.Details.Reasoning += u.Details.Reasoning
-			}
-		}
-	}
-	b.WriteString(`<div class="ai-stats">`)
-	for _, id := range names {
-		m := stats[id]
-		fmt.Fprintf(&b, `<div><strong>%s</strong><br>Muse 일치 %d / 공동 판단 %d건<br>요청 %d건 · 오류 %d건</div>`, h(id), m.agree, m.paired, m.calls, m.errors)
-	}
-	b.WriteString("</div>")
-	if measured > 0 {
-		fmt.Fprintf(&b, `<p class="card-sub">보관 신호 중 사용량 확인 %d건 합계 · %s · 연결 테스트 제외</p>`, measured, sum.label())
-	}
-	for i := len(rows) - 1; i >= 0 && i >= len(rows)-10; i-- {
-		r := rows[i]
-		muse := "응답 없음"
-		if r.Muse != "" {
-			muse = verdictLabel(r.Muse)
-		}
-		outcome := "관측 전 또는 시세 없음"
-		if r.ObservedAt > 0 && r.SignalPrice > 0 {
-			outcome = fmt.Sprintf("신호 %d초 후 %+.2f%%", r.ObservedAt-r.Created, (r.LaterPrice/r.SignalPrice-1)*100)
-		}
-		open := ""
-		if i == len(rows)-1 {
-			open = " open"
-		}
-		fmt.Fprintf(&b, `<details class="ai-result"%s><summary>%s · %s (%s) · Muse %s <span class="card-sub">%s %s</span></summary>`, open, time.Unix(r.Created, 0).In(kst).Format("01/02 15:04:05"), h(r.label(labels)), h(r.Mode), h(muse), outcome, h(r.Used))
-		if r.Muse != "" {
-			fmt.Fprintf(&b, `<p>Muse %s · %s</p>`, h(muse), h(r.MuseReason))
-		}
-		if r.Final != nil {
-			fmt.Fprintf(&b, `<p>최종 %s %s · %s<br><span class="card-sub">%s</span></p>`, h(r.Final.Model), reviewBadge(r.Final.Verdict), h(r.Final.Reason), r.Final.Usage.label())
-		}
-		for _, v := range r.reviews() {
-			role := ""
-			if v.Model != "" && v.Model == r.BackupModel {
-				role = " · 백업"
-			}
-			fmt.Fprintf(&b, `<div class="ai-row"><strong>%s%s</strong><span class="ai-badge" data-v="%s">%s</span><div>%s<div class="card-sub">%s</div></div></div>`, h(v.Model), role, h(v.Verdict), h(verdictLabel(v.Verdict)), h(v.Reason), v.Usage.label())
-		}
-		b.WriteString("</details>")
-	}
+	// 모델별 장중 시그널 비교와 판단 사유 메시지는 모델 백테스트 화면으로 통합했습니다.
+	b.WriteString(`<p class="ai-note">모델별 장중 시그널 비교, 판단 사유, 종목·시그널 금액별 결과는 <a href="backtest">모델 백테스트</a> 화면에서 확인하세요. 이 화면에서는 GPT 설정과 실거래 승인만 다룹니다.</p>`)
 	return b.String() + "</section>"
 }
-
 func (r comparison) reviews() []modelReview {
 	return append([]modelReview{{Model: r.Model, opinion: r.opinion, Usage: r.Usage}}, r.Observers...)
 }
 
 func verdictLabel(v string) string {
-	return map[string]string{"approve": "승인", "reject": "거절", "abstain": "유보", "pending": "분석 중", "error": "오류"}[v]
+	return map[string]string{"approve": "승인", "reject": "거절", "sell": "매도", "hold": "보유", "abstain": "유보", "pending": "분석 중", "error": "오류"}[v]
 }
 
 func (r comparison) label(names map[string]string) string {
@@ -333,66 +245,4 @@ func (r comparison) label(names map[string]string) string {
 		return r.Symbol
 	}
 	return name + " (" + r.Symbol + ")"
-}
-
-func reviewBadge(v string) string {
-	label := verdictLabel(v)
-	switch v {
-	case "approve":
-		label = "승인"
-	case "pending":
-		label = "대기"
-	case "":
-		return "—"
-	}
-	return `<span class="ai-badge" data-v="` + h(v) + `">` + h(label) + `</span>`
-}
-
-func reviewTable(rows comparisons, names map[string]string) string {
-	rows = rows[max(0, len(rows)-10):]
-	var models []string
-	for i := len(rows) - 1; i >= 0; i-- {
-		for _, v := range rows[i].reviews() {
-			if !slices.Contains(models, v.Model) {
-				models = append(models, v.Model)
-			}
-		}
-	}
-	var b strings.Builder
-	b.WriteString(`<div class="review-scroll" tabindex="0"><table class="review-grid"><thead><tr><th>신호 시각 · KST</th><th>종목</th><th>신호가 / 예상 금액</th>`)
-	for _, id := range models {
-		fmt.Fprintf(&b, "<th>1차<br>%s</th>", h(id))
-	}
-	b.WriteString("<th>Muse</th><th>최종 판단</th><th>판단 반영</th></tr></thead><tbody>")
-	for i := len(rows) - 1; i >= 0; i-- {
-		r := rows[i]
-		amount := "—"
-		if r.QtyEst > 0 {
-			amount = fmtNum(r.SignalPrice*float64(r.QtyEst)) + "원"
-		}
-		fmt.Fprintf(&b, `<tr><td>%s<br><small>%s</small></td><td>%s</td><td>%s원<br><small>%s</small></td>`, time.Unix(r.Created, 0).In(kst).Format("01/02 15:04:05"), h(r.Mode), h(r.label(names)), fmtNum(r.SignalPrice), amount)
-		first := map[string]string{}
-		for _, v := range r.reviews() {
-			first[v.Model] = v.Verdict
-		}
-		for _, id := range models {
-			fmt.Fprintf(&b, "<td>%s</td>", reviewBadge(first[id]))
-		}
-		final, used := "", r.Used
-		if r.Final != nil {
-			final = r.Final.Verdict
-		}
-		if used == "" {
-			used = "—"
-		}
-		if r.Muse == "reject" {
-			used = "Muse 거절"
-		} else if r.Human == "approve" && r.Used == "" {
-			used = "관리자 승인"
-		} else if r.Mode == "live" && final == "approve" && r.Used == "" && time.Now().Unix() < r.Created+decisionWaitSeconds {
-			used = "관리자 대기"
-		}
-		fmt.Fprintf(&b, "<td>%s</td><td>%s<br><small>%s</small></td><td>%s</td></tr>", reviewBadge(r.Muse), reviewBadge(final), h(r.FinalModel), h(used))
-	}
-	return b.String() + "</tbody></table></div>"
 }

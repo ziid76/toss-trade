@@ -170,6 +170,28 @@ type Position struct {
 	PartialSkipped bool    `json:"partial_skipped,omitempty"` // 1주 보유로 부분 매도 불가 안내를 남겼는지
 	StopPrice      float64 `json:"stop_price,omitempty"`      // 조정된 손절선(부분 매도 후 본전)
 	TrailingActive bool    `json:"trailing_active,omitempty"` // 트레일링 활성화 여부
+	SignalID       string  `json:"signal_id,omitempty"`       // 진입을 만든 매수 시그널 ID(성과 연결용)
+	SellHoldUntil  int64   `json:"sell_hold_until,omitempty"` // Muse 보유 판단 후 매도 재신호 억제 기한
+	SellHoldHigh   float64 `json:"sell_hold_high,omitempty"`  // 보유 판단 시점 최고가(새 고점 시 재신호)
+}
+
+// PendingSell은 매도 신호(트레일링·익절 등)에 대한 GPT 1차 판단과
+// Muse(주모델) 검토를 기다리는 상태입니다. 손절·강제 청산은 이 대기를 거치지 않습니다.
+type PendingSell struct {
+	ID         string  `json:"id"`
+	Symbol     string  `json:"symbol"`
+	Name       string  `json:"name"`
+	Price      float64 `json:"price"`       // 매도 신호 가격
+	EntryPrice float64 `json:"entry_price"` // 진입가
+	HighPrice  float64 `json:"high_price"`  // 진입 후 최고가
+	Qty        int64   `json:"qty"`         // 매도 예정 수량
+	Reason     string  `json:"reason"`      // 트레일링 매도 | 익절 | 부분 익절
+	Detail     string  `json:"detail,omitempty"`
+	Mode       string  `json:"mode"`
+	CreatedAt  int64   `json:"created_at"`
+	ExpiresAt  int64   `json:"expires_at"`            // 기한 내 Muse 검토가 없으면 기계적으로 매도
+	MuseAction string  `json:"muse_action,omitempty"` // sell | hold
+	MuseReason string  `json:"muse_reason,omitempty"`
 }
 
 type PendingOrder struct {
@@ -252,6 +274,7 @@ type State struct {
 	HaltedDate      string            `json:"halted_date"`
 	AlertedDate     string            `json:"alerted_date"`
 	PendingDecision *PendingDecision  `json:"pending_decision"`
+	PendingSell     *PendingSell      `json:"pending_sell,omitempty"`
 	Approved        *ApprovedDecision `json:"approved_decision"`
 	LastDecisionID  string            `json:"last_decision_id"`
 	LastTickResult  string            `json:"last_tick_result,omitempty"`
@@ -331,33 +354,40 @@ type DecisionData struct {
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
 type SignalRecord struct {
-	ID           string  `json:"id"`
-	Date         string  `json:"date"`
-	Symbol       string  `json:"symbol"`
-	Name         string  `json:"name"`
-	Side         string  `json:"side"` // "BUY" | "SELL"
-	SignalPrice  float64 `json:"signal_price"`
-	Momentum     float64 `json:"momentum,omitempty"`
-	Avg30        float64 `json:"avg30,omitempty"`
-	CreatedAt    int64   `json:"created_at"`
-	Outcome      string  `json:"outcome"` // "PENDING" | "TP" | "SL" | "EOD"
-	OutcomePrice float64 `json:"outcome_price,omitempty"`
-	OutcomeTime  int64   `json:"outcome_time,omitempty"`
-	OutcomeRate  float64 `json:"outcome_rate,omitempty"`
-	MaxFavRate   float64 `json:"max_fav_rate,omitempty"`
-	MaxAdvRate   float64 `json:"max_adv_rate,omitempty"`
+	ID            string  `json:"id"`
+	Date          string  `json:"date"`
+	Symbol        string  `json:"symbol"`
+	Name          string  `json:"name"`
+	Side          string  `json:"side"` // "BUY" | "SELL"
+	SignalPrice   float64 `json:"signal_price"`
+	Momentum      float64 `json:"momentum,omitempty"`
+	Avg30         float64 `json:"avg30,omitempty"`
+	CreatedAt     int64   `json:"created_at"`
+	Outcome       string  `json:"outcome"` // "PENDING" | "TP" | "SL" | "EOD"
+	OutcomePrice  float64 `json:"outcome_price,omitempty"`
+	OutcomeTime   int64   `json:"outcome_time,omitempty"`
+	OutcomeRate   float64 `json:"outcome_rate,omitempty"`
+	MaxFavRate    float64 `json:"max_fav_rate,omitempty"`
+	MaxAdvRate    float64 `json:"max_adv_rate,omitempty"`
+	QtyEst        int64   `json:"qty_est,omitempty"`        // 시그널 기준 추정 수량(금액 환산용)
+	FinalDecision string  `json:"final_decision,omitempty"` // approve | reject | sell | hold | expired | mechanical
+	ResultPnL     float64 `json:"result_pnl,omitempty"`     // 실제 체결 기준 실현손익(원)
+	HasResult     bool    `json:"has_result,omitempty"`
 }
 
 // ModelJudgment는 각 AI 모델(muse, gpt, luna, terra 등)이 특정 신호에 대해 내린 판정 기록입니다.
 type ModelJudgment struct {
-	ID         string `json:"id"`
-	DecisionID string `json:"decisionId"`
-	Model      string `json:"model"`
-	Action     string `json:"action"` // "approve" | "reject" | "hold" | "sell"
-	Reason     string `json:"reason,omitempty"`
-	Symbol     string `json:"symbol,omitempty"`
-	Applied    bool   `json:"applied"`
-	ReceivedAt int64  `json:"received_at"`
+	ID          string  `json:"id"`
+	DecisionID  string  `json:"decisionId"`
+	Model       string  `json:"model"`
+	Action      string  `json:"action"` // "approve" | "reject" | "hold" | "sell"
+	Reason      string  `json:"reason,omitempty"`
+	Symbol      string  `json:"symbol,omitempty"`
+	Applied     bool    `json:"applied"`
+	ReceivedAt  int64   `json:"received_at"`
+	Side        string  `json:"side,omitempty"`         // BUY | SELL
+	SignalPrice float64 `json:"signal_price,omitempty"` // 판단 시점 시그널 금액
+	Qty         int64   `json:"qty,omitempty"`
 }
 
 // TradeRecord는 매수부터 매도(또는 보유 중)까지의 개별 거래 이력입니다.

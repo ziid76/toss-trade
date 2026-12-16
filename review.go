@@ -3,24 +3,16 @@ package main
 import "time"
 
 func (s *store) signalProgress(p *PendingDecision) string {
-	if !p.TwoStage {
-		return "Muse 판단 대기"
-	}
+	// GPT 모델들이 1차 판단을 기록하고, 최종 결정은 Muse(주모델) 검토가 내립니다.
 	r := s.comparisons().find(p.ID)
 	if r == nil {
-		return "1차 기록 확인 중"
+		return "GPT 1차 판단·Muse 검토 대기"
 	}
 	if r.Muse == "" {
-		return "Muse 검토 대기"
+		return "GPT 1차 판단 완료·Muse 검토 대기"
 	}
-	if r.Final == nil || r.Final.Verdict == "pending" {
-		return "GPT 최종 검토 중"
-	}
-	if r.Muse != "approve" || r.Final.Verdict != "approve" {
+	if r.Muse != "approve" {
 		return "진입 보류"
-	}
-	if p.Mode == "live" && r.Human != "approve" {
-		return "관리자 승인 대기"
 	}
 	return "주문 조건 재검증 대기"
 }
@@ -54,7 +46,7 @@ func (c gptSettings) finalModel() string {
 }
 
 func (c gptSettings) matches(p *PendingDecision, r *comparison) bool {
-	return p != nil && p.TwoStage && c.twoStage() && c.Key != "" && r != nil && p.ReviewRevision == c.Revision && r.Revision == c.Revision && r.ID == p.ID && r.Symbol == p.Symbol && r.Mode == p.Mode && r.FinalModel == c.finalModel()
+	return p != nil && p.TwoStage && c.Key != "" && r != nil && p.ReviewRevision == c.Revision && r.Revision == c.Revision && r.ID == p.ID && r.Symbol == p.Symbol && r.Mode == p.Mode
 }
 
 // Caller holds store.mu. Muse delivery and the last initial response can arrive in either order.
@@ -68,11 +60,13 @@ func (s *store) receiveReview(p PendingDecision, d DecisionData) bool {
 		return r.Muse == d.Action
 	}
 	r.Muse, r.MuseReason, r.MuseAt = d.Action, d.Reason, d.ReceivedAt
-	// A prior manual backup approval never authorizes the final review.
-	r.Human = ""
+	r.FinalDecision = d.Action
 	if !s.saveComparisons(rows) {
 		return false
 	}
+	s.syncJudgmentsFromComparison(r)
+	s.updateSignalResult(p.ID, d.Action, 0, false)
+	// GPT 최종 검토는 성과 기록용으로만 병행합니다(결정을 막지 않음).
 	s.triggerFinal(p)
 	return true
 }
@@ -120,7 +114,9 @@ func (s *store) triggerFinal(p PendingDecision) {
 			verdict = opinion{"error", "만료 또는 설정 변경"}
 		}
 		row.Final.opinion, row.Final.Usage = verdict, usage
-		s.saveComparisons(history)
+		if s.saveComparisons(history) {
+			s.syncJudgmentsFromComparison(row)
+		}
 	}(*r)
 }
 
@@ -128,39 +124,37 @@ func (c gptSettings) manualFinal(p *PendingDecision, r *comparison, now int64) b
 	return c.matches(p, r) && p.Mode == "live" && now < p.ExpiresAt && r.Used == "" && r.Muse == "approve" && r.Final != nil && r.Final.Verdict == "approve"
 }
 
-// Resolve only a recorded decision. A model response cannot place an order.
+// 매수 최종 결정은 Muse(주모델) 검토 결과입니다. GPT 1차·최종 판단은
+// 기록과 비교용이며 결정을 막지 않습니다. Muse 판단이 없으면 기존 백업
+// 모드 규칙(설정 시)만 적용되고, 그 외에는 만료까지 대기합니다.
 func (s *store) reviewAction(p *PendingDecision, now int64) string {
 	c := s.gptSettings()
 	rows := s.comparisons()
 	r := rows.find(p.ID)
-	if !c.matches(p, r) || now >= p.ExpiresAt || r.Used != "" {
-		return "cancel"
+	if r == nil || r.ID != p.ID || r.Symbol != p.Symbol || now >= p.ExpiresAt || r.Used != "" {
+		if r != nil && r.Used != "" {
+			return "cancel"
+		}
+		if now >= p.ExpiresAt {
+			return "cancel"
+		}
+		// GPT 기록이 아직 없어도 Muse 판단 경로는 막지 않습니다.
+		return s.backupAction(p, now)
 	}
 	if r.Muse == "" {
 		return s.backupAction(p, now)
 	}
-	if r.Final == nil {
-		s.triggerFinal(*p)
-		return ""
-	}
-	if r.Final.Verdict == "pending" {
-		if now-r.FinalStarted < 90 {
-			return ""
-		}
-		r.Final.opinion = opinion{"error", "최종 응답 시간 초과"}
-	}
 	action := "reject"
-	if r.Muse == "approve" && r.Final.Verdict == "approve" {
-		if p.Mode == "live" && r.Human != "approve" {
-			return ""
-		}
-		if p.Mode == "paper" || p.Mode == "live" {
-			action = "approve"
-		}
+	if r.Muse == "approve" && (p.Mode == "paper" || p.Mode == "live") {
+		action = "approve"
 	}
-	r.Used = "최종 " + verdictLabel(action)
+	r.Used = "주모델 " + verdictLabel(action)
+	r.FinalDecision = action
 	if !s.saveComparisons(rows) {
 		return "cancel"
 	}
+	s.syncJudgmentsFromComparison(r)
+	s.updateSignalResult(p.ID, action, 0, false)
+	_ = c
 	return action
 }

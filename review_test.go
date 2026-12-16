@@ -63,7 +63,8 @@ func TestReviewCompletion(t *testing.T) {
 			d := DecisionData{DecisionID: p.ID, Action: muse, Reason: "검토 근거", ReceivedAt: now}
 			s.mu.Lock()
 			s.startReview(p, now)
-			if !s.receiveReview(p, d) || !s.receiveReview(p, d) || s.reviewAction(&p, now) != "" {
+			// Muse(주모델) 검토가 최종 결정이라 GPT 1차 결과 전에도 결정됩니다.
+			if !s.receiveReview(p, d) || !s.receiveReview(p, d) {
 				t.Error("delivery before first result")
 			}
 			s.mu.Unlock()
@@ -81,12 +82,6 @@ func TestReviewCompletion(t *testing.T) {
 			if !s.receiveReview(p, d) || initial.Load() != 1 || final.Load() != 1 || s.reviewAction(&p, now) != muse || s.reviewAction(&p, now) == "approve" {
 				t.Fatal("review replay or veto")
 			}
-			panel := s.gptPanel("", nil)
-			for _, part := range []string{"현대모비스 (012330)", "600,000원", "검토 근거", "review-grid", "gpt-6.1-terra"} {
-				if !strings.Contains(panel, part) {
-					t.Error(part)
-				}
-			}
 		})
 	}
 }
@@ -100,20 +95,17 @@ func TestLiveReviewGate(t *testing.T) {
 	if err := writeJSONAtomic(s.path("gpt.json"), c); err != nil {
 		t.Fatal(err)
 	}
-	p := PendingDecision{ID: "a", Mode: "live", TwoStage: true, ReviewRevision: "r", ExpiresAt: 2000}
-	r := comparison{ID: "a", Mode: "live", Revision: "r", FinalModel: "primary", Muse: "approve", Final: &modelReview{opinion: opinion{"approve", "yes"}}}
+	p := PendingDecision{ID: "a", Symbol: "005930", Mode: "live", TwoStage: true, ReviewRevision: "r", ExpiresAt: 2000}
+	r := comparison{ID: "a", Symbol: "005930", Mode: "live", Revision: "r", FinalModel: "primary", Muse: "approve", Final: &modelReview{opinion: opinion{"reject", "no"}}}
 	s.saveComparisons(comparisons{r})
-	if s.reviewAction(&p, 1000) != "" {
-		t.Fatal("missing human")
-	}
-	r.Human = "approve"
-	s.saveComparisons(comparisons{r})
+	// GPT 최종 판단이 reject여도 Muse(주모델) 승인이 최종 결정입니다.
 	if s.reviewAction(&p, 2000) == "approve" || s.reviewAction(&p, 1000) != "approve" || s.reviewAction(&p, 1001) == "approve" {
 		t.Fatal("expiry or replay")
 	}
-	r.Final.Verdict = "error"
+	r.Used = ""
+	r.Muse = "reject"
 	s.saveComparisons(comparisons{r})
 	if s.reviewAction(&p, 1000) != "reject" {
-		t.Fatal("failed final")
+		t.Fatal("muse reject")
 	}
 }

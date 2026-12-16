@@ -47,6 +47,7 @@ func (e *engine) processDecisionFile(st *State) {
 			return
 		}
 		e.store.recordMuse(pending.ID, d.Action)
+		e.store.updateSignalResult(pending.ID, d.Action, 0, false)
 	}
 	switch d.Action {
 	case "approve":
@@ -79,7 +80,12 @@ func (e *engine) processDecisionFile(st *State) {
 			e.log("Muse 거절 명령을 무시합니다(대기 중인 신호와 일치하지 않음, id=" + d.DecisionID + ").")
 		}
 	case "sell":
-		if pos := st.positions(); len(pos) > 0 {
+		if ps := st.PendingSell; ps != nil && d.DecisionID == ps.ID {
+			ps.MuseAction, ps.MuseReason = "sell", d.Reason
+			e.store.upsertModelJudgment(ps.ID, "muse", "sell", d.Reason, ps.Symbol, "SELL", ps.Price, ps.Qty, true)
+			e.store.updateSignalResult(ps.ID, "sell", 0, false)
+			e.log("Muse 매도 검토 수신: 매도 " + e.label(ps.Symbol) + " - " + d.Reason)
+		} else if pos := st.positions(); len(pos) > 0 {
 			st.ForceClose = true
 			labels := make([]string, 0, len(pos))
 			for _, p := range pos {
@@ -94,6 +100,12 @@ func (e *engine) processDecisionFile(st *State) {
 			e.log("Muse 조기 청산 명령을 무시합니다(보유 포지션 없음).")
 		}
 	case "hold":
+		if ps := st.PendingSell; ps != nil && d.DecisionID == ps.ID {
+			ps.MuseAction, ps.MuseReason = "hold", d.Reason
+			e.store.upsertModelJudgment(ps.ID, "muse", "hold", d.Reason, ps.Symbol, "SELL", ps.Price, ps.Qty, true)
+			e.store.updateSignalResult(ps.ID, "hold", 0, false)
+			e.log("Muse 매도 검토 수신: 추가 보유 " + e.label(ps.Symbol) + " - " + d.Reason)
+		}
 		msg := "Muse 판단 수신: 보유 유지"
 		if d.Reason != "" {
 			msg += " - " + d.Reason
@@ -121,7 +133,7 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 		existing.EntryPrice = (existing.EntryPrice*float64(existing.Qty) + avgPrice*float64(filledQty)) / float64(totalQty)
 		existing.Qty = totalQty
 	} else {
-		st.Positions = append(st.positions(), &Position{
+		pos := &Position{
 			Symbol:     symbol,
 			Qty:        filledQty,
 			EntryPrice: avgPrice,
@@ -129,7 +141,16 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 			Date:       today,
 			Mode:       mode,
 			BuyOrderID: orderID,
-		})
+		}
+		// 가장 최근의 같은 종목 매수 시그널과 연결해 성과 금액을 남깁니다.
+		signals := e.store.loadSignals()
+		for i := len(signals) - 1; i >= 0; i-- {
+			if signals[i].Symbol == symbol && signals[i].Side == "BUY" && signals[i].Date == today {
+				pos.SignalID = signals[i].ID
+				break
+			}
+		}
+		st.Positions = append(st.positions(), pos)
 	}
 	st.TradesToday++
 
@@ -239,6 +260,13 @@ func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64,
 	}
 	pnl := (avgPrice-pos.EntryPrice)*float64(filledQty) - commission - tax
 	st.RealizedToday += pnl
+	if pos.SignalID != "" {
+		e.store.updateSignalResult(pos.SignalID, "", pnl, true)
+	}
+	if ps := st.PendingSell; ps != nil && ps.Symbol == symbol {
+		e.store.updateSignalResult(ps.ID, "", pnl, true)
+		st.PendingSell = nil
+	}
 	// 부분 익절이 체결되면 잔여분은 본전 손절선으로 보호합니다(sell_mode.go).
 	if strings.HasPrefix(reason, "부분 익절") {
 		pos.PartialSold = true
@@ -554,7 +582,7 @@ func (e *engine) tickLocked(source string) string {
 				}
 				reason, qty, detail = dec.Reason, dec.Qty, dec.Detail
 			}
-			if reason != "" && qty > 0 {
+			if reason != "" && qty > 0 && e.gateSell(st, pos, price, qty, reason, detail, set, nowUnix) {
 				closePos, closePrice, closeRate, closeReason = pos, price, rate, reason
 				closeQty, closeDetail = qty, detail
 				break
@@ -899,12 +927,14 @@ func (e *engine) tickLocked(source string) string {
 		Avg30:       best.avg30,
 		CreatedAt:   nowUnix,
 		Outcome:     "PENDING",
+		QtyEst:      qtyEst,
 	})
 
 	if set.RequireMuse {
 		reviewCfg := e.store.gptSettings()
 		st.PendingDecision = &PendingDecision{
-			TwoStage: reviewCfg.twoStage(), ReviewRevision: reviewCfg.Revision,
+			// GPT가 설정돼 있으면 1차 판단을 기록하고 Muse 검토를 최종 결정으로 받습니다.
+			TwoStage: reviewCfg.Key != "" && len(reviewCfg.reviewModels()) > 0, ReviewRevision: reviewCfg.Revision,
 			Market: index.Symbol, IndexChangeRate: index.ChangeRate, IndexRecoveryPP: index.RecoveryPP,
 			IndexTrend15m: index.Trend15mRate, IndexFetchedAt: index.FetchedAt,
 			ID:        sigID,

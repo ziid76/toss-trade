@@ -1,0 +1,363 @@
+package main
+
+// 매도 신호 판단 흐름과 모델별 판단 기록 통합.
+//
+// 흐름: 매도 신호(트레일링·익절·부분 익절) 발생 → GPT 모델들이 추가 보유/매도를
+// 1차 판단 → Muse(주모델)가 5분 점검에서 검토해 sell/hold 결정 → 그 결과대로 매도.
+// 손절·본전 손절·15:15 강제 청산·전일 청산은 판단 대기를 거치지 않고 기계적으로
+// 실행되며, GPT 판단은 기록용으로만 병행 호출됩니다.
+// GPT 호출이 실패·지연돼도 Muse 판단 경로와 기계적 안전 규칙은 막히지 않습니다.
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// Muse 매도 검토 대기 시간. 기한 내 검토가 없으면 트레일링 등 매도 신호를
+// 기계적으로 실행해 이익 보호가 늦어지지 않게 합니다.
+const sellReviewWaitSeconds = 600
+
+// 모델 판단을 model_judgments.json에 upsert합니다. 같은 시그널·모델·구분의
+// 기록은 최신 판단으로 갱신해 모델별 성과 트래킹에 사용합니다.
+// 호출자는 store.mu를 보유해야 합니다.
+func (s *store) upsertModelJudgment(decisionID, model, action, reason, symbol, side string, signalPrice float64, qty int64, applied bool) {
+	if decisionID == "" || model == "" || action == "" {
+		return
+	}
+	rows := s.loadModelJudgments()
+	for _, r := range rows {
+		if r.DecisionID == decisionID && r.Model == model && r.Side == side {
+			r.Action, r.Reason, r.Symbol = action, reason, symbol
+			r.SignalPrice, r.Qty, r.Applied = signalPrice, qty, applied
+			r.ReceivedAt = time.Now().Unix()
+			s.saveModelJudgments(rows)
+			return
+		}
+	}
+	rows = append(rows, &ModelJudgment{
+		ID:          "mj" + time.Now().In(kst).Format("060102150405") + randomHex(3),
+		DecisionID:  decisionID,
+		Model:       model,
+		Action:      action,
+		Reason:      reason,
+		Symbol:      symbol,
+		Applied:     applied,
+		ReceivedAt:  time.Now().Unix(),
+		Side:        side,
+		SignalPrice: signalPrice,
+		Qty:         qty,
+	})
+	s.saveModelJudgments(rows)
+}
+
+// comparison 행의 모든 모델 판단(GPT 1차·최종·Muse)을 판단 기록에 반영합니다.
+func (s *store) syncJudgmentsFromComparison(r *comparison) {
+	if r == nil {
+		return
+	}
+	side := r.Side
+	if side == "" {
+		side = "BUY"
+	}
+	for _, v := range r.reviews() {
+		if v.Verdict == "pending" || v.Verdict == "error" || v.Verdict == "" {
+			continue
+		}
+		s.upsertModelJudgment(r.ID, v.Model, v.Verdict, v.Reason, r.Symbol, side, r.SignalPrice, r.QtyEst, false)
+	}
+	if r.Final != nil && r.Final.Verdict != "pending" && r.Final.Verdict != "error" && r.Final.Verdict != "" {
+		s.upsertModelJudgment(r.ID, r.Final.Model+"(최종)", r.Final.Verdict, r.Final.Reason, r.Symbol, side, r.SignalPrice, r.QtyEst, false)
+	}
+	if r.Muse != "" {
+		s.upsertModelJudgment(r.ID, "muse", r.Muse, r.MuseReason, r.Symbol, side, r.SignalPrice, r.QtyEst, true)
+	}
+}
+
+// 시그널 기록의 최종 결정·실현손익을 갱신합니다.
+func (s *store) updateSignalResult(id, finalDecision string, pnl float64, hasResult bool) {
+	if id == "" {
+		return
+	}
+	signals := s.loadSignals()
+	changed := false
+	for _, sig := range signals {
+		if sig.ID != id {
+			continue
+		}
+		if finalDecision != "" {
+			sig.FinalDecision = finalDecision
+			changed = true
+		}
+		if hasResult {
+			sig.ResultPnL += pnl
+			sig.HasResult = true
+			changed = true
+		}
+	}
+	if changed {
+		s.saveSignals(signals)
+	}
+	rows := s.comparisons()
+	if r := rows.find(id); r != nil {
+		if finalDecision != "" {
+			r.FinalDecision = finalDecision
+		}
+		if hasResult {
+			r.ResultPnL += pnl
+			r.HasResult = true
+			if r.SignalPrice > 0 && r.QtyEst > 0 {
+				r.ResultRate = r.ResultPnL / (r.SignalPrice * float64(r.QtyEst))
+			}
+		}
+		s.saveComparisons(rows)
+	}
+}
+
+// GPT 모델에 매도 여부(추가 보유/매도)를 묻습니다. verdict: sell | hold | abstain.
+func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opinion, *tokenUsage) {
+	fail := opinion{"error", "응답 검증 실패"}
+	if ps.Price <= 0 || ps.EntryPrice <= 0 {
+		return opinion{"error", "시세 데이터 오류"}, nil
+	}
+	pct := func(ratio float64) float64 { return math.Round(ratio*100000) / 1000 }
+	values := map[string]any{
+		"reason":        ps.Reason,
+		"return_pct":    pct(ps.Price/ps.EntryPrice - 1),
+		"from_high_pct": pct(ps.Price/math.Max(ps.HighPrice, ps.Price) - 1),
+	}
+	input, err := json.Marshal(values)
+	if err != nil {
+		return fail, nil
+	}
+	schema := json.RawMessage(`{"type":"object","properties":{"verdict":{"type":"string","enum":["sell","hold","abstain"]},"reason":{"type":"string"}},"required":["verdict","reason"],"additionalProperties":false}`)
+	payload := map[string]any{
+		"model": c.Model, "store": false, "max_output_tokens": 400,
+		"instructions": "보유 종목 매도 신호 검토. 수익률·최고가 대비 하락폭·매도 사유를 평가하라. 이익 보호가 우선이면 sell, 추가 상승 근거가 충분하면 hold, 근거 부족이면 abstain. 누락값은 추측하지 않는다. 이유는 한국어 한 문장.",
+		"input":        string(input), "text": map[string]any{"format": map[string]any{"name": "sell_review", "type": "json_schema", "strict": true, "schema": schema}},
+	}
+	switch c.Model {
+	case "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol":
+		payload["reasoning"] = map[string]string{"effort": "low"}
+		payload["max_output_tokens"] = 1024
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fail, nil
+	}
+	req, err := http.NewRequest("POST", "https://api.openai.com/v1/responses", bytes.NewReader(body))
+	if err != nil {
+		return fail, nil
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return opinion{"error", "연결 실패 또는 시간 초과"}, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return opinion{"error", fmt.Sprintf("HTTP %d", resp.StatusCode)}, nil
+	}
+	var out struct {
+		Usage  *tokenUsage
+		Status string
+		Output []struct {
+			Type    string
+			Content []struct{ Type, Text string }
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || json.Unmarshal(data, &out) != nil || out.Status != "completed" {
+		return fail, out.Usage
+	}
+	var result opinion
+	for _, item := range out.Output {
+		if item.Type == "reasoning" {
+			continue
+		}
+		if item.Type != "message" || len(item.Content) != 1 || item.Content[0].Type != "output_text" || result.Verdict != "" {
+			return fail, out.Usage
+		}
+		if json.Unmarshal([]byte(item.Content[0].Text), &result) != nil {
+			return fail, out.Usage
+		}
+	}
+	if strings.TrimSpace(result.Reason) == "" || (result.Verdict != "sell" && result.Verdict != "hold" && result.Verdict != "abstain") {
+		return fail, out.Usage
+	}
+	result.Reason = truncateRunes(result.Reason, 250)
+	return result, out.Usage
+}
+
+// 매도 신호에 대해 GPT 모델들의 1차 판단을 시작합니다. 호출자는 store.mu 보유.
+// GPT 설정이 꺼져 있거나 키가 없으면 아무것도 하지 않으며, Muse 판단만으로 진행됩니다.
+func (s *store) startSellReview(ps PendingSell) {
+	c := s.gptSettings()
+	if c.Key == "" {
+		return
+	}
+	models := c.reviewModels()
+	if len(models) == 0 {
+		return
+	}
+	rows := s.comparisons()
+	if rows.find(ps.ID) != nil {
+		return
+	}
+	pending := opinion{"pending", "분석 중"}
+	entry := comparison{
+		ID: ps.ID, Symbol: ps.Symbol, Name: ps.Name, QtyEst: ps.Qty,
+		SignalPrice: ps.Price, Created: ps.CreatedAt, Mode: ps.Mode,
+		Model: models[0], Revision: c.Revision, Side: "SELL",
+		EntryPrice: ps.EntryPrice, opinion: pending,
+	}
+	for _, id := range models[1:] {
+		entry.Observers = append(entry.Observers, modelReview{Model: id, opinion: pending})
+	}
+	rows = append(rows, entry)
+	if !s.saveComparisons(rows) {
+		return
+	}
+	for _, id := range models {
+		request := c
+		request.Model = id
+		go s.runSellReview(gptHTTP, request, ps)
+	}
+}
+
+func (s *store) runSellReview(client *http.Client, c gptSettings, ps PendingSell) {
+	result, usage := requestSellOpinion(client, c, ps)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows := s.comparisons()
+	row := rows.find(ps.ID)
+	if row == nil || row.Revision != c.Revision {
+		return
+	}
+	if s.gptSettings().Revision != c.Revision {
+		result = opinion{"error", "설정 변경으로 취소"}
+	}
+	if row.Model == c.Model {
+		row.opinion = result
+		row.Usage = usage
+	} else {
+		for i := range row.Observers {
+			if row.Observers[i].Model == c.Model {
+				row.Observers[i].opinion = result
+				row.Observers[i].Usage = usage
+				break
+			}
+		}
+	}
+	if s.saveComparisons(rows) {
+		s.syncJudgmentsFromComparison(row)
+		if result.Verdict == "sell" || result.Verdict == "hold" {
+			s.engineLog(fmt.Sprintf("GPT 매도 1차 판단(%s): %s %s - %s", c.Model, s.symbolLabel(ps.Symbol), result.Verdict, result.Reason))
+		}
+	}
+}
+
+// 매도 신호의 GPT 1차 판단 목록(상태 조회·Muse 검토용).
+func (s *store) sellOpinions(id string) []map[string]any {
+	r := s.comparisons().find(id)
+	if r == nil {
+		return nil
+	}
+	out := []map[string]any{}
+	for _, v := range r.reviews() {
+		out = append(out, map[string]any{"model": v.Model, "verdict": v.Verdict, "reason": v.Reason})
+	}
+	return out
+}
+
+// 기계적 매도(판단 대기 없음)인지 여부. 손절·강제 청산은 Muse 검토를 기다리지 않습니다.
+func mechanicalSellReason(reason string) bool {
+	switch reason {
+	case "손절", "본전 손절", "수동 강제 청산", "전일 포지션 청산", "장 마감 전 강제 청산":
+		return true
+	}
+	return false
+}
+
+// 매도 신호를 기록하고 GPT 1차 판단을 시작합니다(중복 방지).
+func (e *engine) recordSellSignal(st *State, pos *Position, price float64, qty int64, reason, detail, finalDecision string, nowUnix int64) string {
+	today := time.Unix(nowUnix, 0).In(kst).Format("2006-01-02")
+	id := "sell" + time.Unix(nowUnix, 0).In(kst).Format("060102150405") + randomHex(3)
+	names := e.store.candidateNames()
+	e.recordSignal(&SignalRecord{
+		ID: id, Date: today, Symbol: pos.Symbol, Name: names[pos.Symbol],
+		Side: "SELL", SignalPrice: price, CreatedAt: nowUnix,
+		Outcome: "PENDING", QtyEst: qty, FinalDecision: finalDecision,
+	})
+	ps := PendingSell{
+		ID: id, Symbol: pos.Symbol, Name: names[pos.Symbol], Price: price,
+		EntryPrice: pos.EntryPrice, HighPrice: pos.HighPrice, Qty: qty,
+		Reason: reason, Detail: detail, Mode: pos.Mode,
+		CreatedAt: nowUnix, ExpiresAt: nowUnix + sellReviewWaitSeconds,
+	}
+	e.store.startSellReview(ps)
+	e.log(fmt.Sprintf("매도 신호: %s %s %d주 @ %s원 (진입가 %s원, 최고가 %s원) - GPT 1차 판단 시작, Muse 검토 대기",
+		reason, e.label(pos.Symbol), qty, fmtNum(price), fmtNum(pos.EntryPrice), fmtNum(pos.HighPrice)))
+	return id
+}
+
+// 매도 실행 여부를 판단합니다. true면 이번 틱에 매도 주문을 진행합니다.
+// 트레일링·익절 등 이익 구간 매도는 GPT 1차 판단 후 Muse 검토(sell/hold)를
+// 기다리며, 기한(10분) 내 검토가 없으면 기계적으로 실행합니다.
+func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, reason, detail string, set TradingSettings, nowUnix int64) bool {
+	if mechanicalSellReason(reason) {
+		// 손절·강제 청산은 지연 없이 실행하고, GPT 판단은 기록용으로 병행합니다.
+		if st.PendingSell == nil || st.PendingSell.Symbol != pos.Symbol {
+			id := e.recordSellSignal(st, pos, price, qty, reason, detail, "mechanical", nowUnix)
+			st.PendingSell = &PendingSell{
+				ID: id, Symbol: pos.Symbol, Price: price, EntryPrice: pos.EntryPrice,
+				HighPrice: pos.HighPrice, Qty: qty, Reason: reason, Detail: detail,
+				Mode: pos.Mode, CreatedAt: nowUnix, ExpiresAt: nowUnix,
+			}
+		}
+		return true
+	}
+	if !set.RequireMuse {
+		e.recordSellSignal(st, pos, price, qty, reason, detail, "mechanical", nowUnix)
+		return true
+	}
+	// Muse 보유 판단 후에는 새 고점을 찍거나 억제 기한이 지날 때까지 재신호하지 않습니다.
+	if pos.SellHoldUntil > nowUnix && pos.HighPrice <= pos.SellHoldHigh {
+		return false
+	}
+	if ps := st.PendingSell; ps != nil && ps.Symbol == pos.Symbol {
+		switch {
+		case ps.MuseAction == "sell":
+			e.log("Muse 매도 검토 승인으로 매도 실행: " + e.label(pos.Symbol))
+			return true
+		case ps.MuseAction == "hold":
+			pos.SellHoldUntil = nowUnix + 1800
+			pos.SellHoldHigh = pos.HighPrice
+			st.PendingSell = nil
+			e.log(fmt.Sprintf("Muse 보유 판단으로 매도 보류: %s (새 고점 또는 30분 후 재검토)", e.label(pos.Symbol)))
+			return false
+		case nowUnix >= ps.ExpiresAt:
+			e.log("Muse 매도 검토 기한 초과로 기계적 매도 실행: " + e.label(pos.Symbol))
+			e.store.updateSignalResult(ps.ID, "expired", 0, false)
+			return true
+		default:
+			return false // GPT 1차 판단·Muse 검토 대기 중
+		}
+	}
+	// 새 매도 신호: 기록 + GPT 호출 후 Muse 검토를 기다립니다.
+	id := e.recordSellSignal(st, pos, price, qty, reason, detail, "", nowUnix)
+	names := e.store.candidateNames()
+	st.PendingSell = &PendingSell{
+		ID: id, Symbol: pos.Symbol, Name: names[pos.Symbol], Price: price,
+		EntryPrice: pos.EntryPrice, HighPrice: pos.HighPrice, Qty: qty,
+		Reason: reason, Detail: detail, Mode: pos.Mode,
+		CreatedAt: nowUnix, ExpiresAt: nowUnix + sellReviewWaitSeconds,
+	}
+	return false
+}

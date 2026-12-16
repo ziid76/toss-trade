@@ -371,22 +371,12 @@ button.warn-btn{background:var(--warn-soft);color:var(--warn);border-color:#fde6
 
 /* GPT settings and side-by-side evaluations */
 .ai{overflow-wrap:anywhere}
-.review-scroll{overflow-x:auto;margin-bottom:16px;border:1px solid var(--line);border-radius:12px}
-.review-grid{border-collapse:collapse;width:100%;text-align:center;font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
-.review-grid td,.review-grid th{padding:10px 12px;border-bottom:1px solid var(--line)}
-.review-grid th{background:var(--slate-soft);color:#475569;font-size:12px}
-.review-grid small{color:var(--muted)}
-.review-grid tr:last-child td{border-bottom:0}
-.review-grid tr:hover td{background:#f8fafc}
-.ai .ai-badge[data-v=abstain]{background:#fef3c7;color:#92400e}
-.review-grid .ai-badge[data-v=error]{background:#ede9fe;color:#6d28d9}
-.review-grid .ai-badge[data-v=pending]{background:#f1f5f9;color:#475569}
-.ai-grid,.ai-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:end}
+.ai-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:end}
 .ai label.field{margin:0;min-width:0}
 .ai select,.ai input[type=number],.ai input[type=password]{display:block;width:100%;min-width:0;height:44px;padding:0 12px;margin-top:6px;border:1px solid #d1d5db;border-radius:12px;background:white;color:var(--text);font-family:inherit;font-size:14px;font-weight:400}
 .ai select:focus,.ai input:focus{outline:2px solid var(--primary);outline-offset:1px}
-.ai-block,.ai-result{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
-.ai-tip,.ai-note,.ai-stats>div{border-radius:12px;background:var(--slate-soft);color:#475569;font-size:13px;padding:12px 14px}
+.ai-block{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
+.ai-note{border-radius:12px;background:var(--slate-soft);color:#475569;font-size:13px;padding:12px 14px}
 .ai-note{background:var(--primary-soft);margin:14px 0 0}
 .ai fieldset{border:0;padding:0;margin:18px 0 0;min-width:0}
 .ai legend,.ai summary{font-size:13px;font-weight:700;padding:0}
@@ -403,11 +393,9 @@ button.warn-btn{background:var(--warn-soft);color:var(--warn);border-color:#fde6
 .ai-badge{padding:4px 10px;font-size:12px;font-weight:700;cursor:default;border:0;background:var(--primary-soft);color:var(--primary);width:fit-content}
 .ai-badge[data-v=approve]{color:#047857;background:var(--pos-soft)}
 .ai-badge[data-v=reject],.ai-badge[data-v=error]{color:#be123c;background:var(--neg-soft)}
-.ai-stats{grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr))}
 .ai summary{cursor:pointer}
 .ai summary span{margin-left:8px;font-weight:400}
-.ai-row{display:grid;grid-template-columns:190px 76px 1fr;align-items:start;gap:10px;font-size:13px;padding:12px 0 0}
-@media(max-width:760px){.ai-grid{grid-template-columns:1fr}.ai-row{grid-template-columns:1fr auto}.ai-row>div{grid-column:1/-1}.ai-tools label{flex-basis:100%}.ai-tools .danger{margin-left:0}.ai summary span{display:block;margin:4px 0}.ai-actions{align-items:flex-start;flex-direction:column}}
+@media(max-width:760px){.ai-grid{grid-template-columns:1fr}.ai-tools label{flex-basis:100%}.ai-tools .danger{margin-left:0}.ai summary span{display:block;margin:4px 0}.ai-actions{align-items:flex-start;flex-direction:column}}
 
 /* Status items */
 .stat-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:14px}
@@ -418,6 +406,19 @@ button.warn-btn{background:var(--warn-soft);color:var(--warn);border-color:#fde6
 .list-clean li{margin-bottom:4px}
 .sub-title{font-size:13px;font-weight:800;margin:14px 0 6px;color:#334155}
 pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:11.5px;line-height:1.5;overflow:auto;max-height:320px}
+.empty{padding:24px 12px;text-align:center;color:var(--muted);font-size:13px;background:#fafbfd;border:1px dashed var(--line);border-radius:14px}
+.log-scroll{overflow:auto;max-height:440px;border:1px solid var(--line);border-radius:12px;-webkit-overflow-scrolling:touch}
+.log-table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:560px}
+.log-table th{position:sticky;top:0;background:var(--slate-soft);text-align:left;font-size:12px;font-weight:700;color:var(--muted);padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap;z-index:1}
+.log-table td{padding:8px 10px;border-bottom:1px solid var(--line-soft);vertical-align:top}
+.log-table tr:last-child td{border-bottom:none}
+.log-time{white-space:nowrap;color:var(--muted)}
+.log-msg{word-break:break-word;line-height:1.45}
+.log-badge{display:inline-flex;align-items:center;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;background:var(--slate-soft);color:var(--muted)}
+.log-badge.log-buy{background:var(--primary-soft);color:var(--primary)}
+.log-badge.log-sell{background:var(--neg-soft);color:var(--neg)}
+.log-badge.log-pos{background:var(--pos-soft);color:var(--pos)}
+.log-badge.log-warn{background:var(--warn-soft);color:var(--warn)}
 </style>
 </head>
 <body>
@@ -712,13 +713,10 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
   <section class="card">
     <div class="card-head">
       <h2 class="card-title">최근 로그</h2>
-      <span class="card-sub">최근 50줄</span>
+      <span class="card-sub">최근 50줄 · 최신순</span>
     </div>
-    <pre class="logbox">`)
-		for _, line := range s.store.recentLogLines(50) {
-			b.WriteString(h(line) + "\n")
-		}
-		b.WriteString(`</pre>
+    ` + renderLogTable(s.store.recentLogLines(50), true) + `
+    <p class="card-sub" style="margin-top:10px">날짜별 로그는 <a href="today">퀀트 대시보드</a>에서 날짜를 골라 표로 볼 수 있습니다.</p>
   </section>
 </div>`)
 	}

@@ -293,19 +293,33 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 
 	st := s.store.loadState()
 	sym := strings.ToUpper(strings.TrimSpace(toString(input["symbol"])))
-	if sym == "" && st.PendingDecision != nil && st.PendingDecision.ID == decisionID {
-		sym = st.PendingDecision.Symbol
+	side, signalPrice, qty := "BUY", 0.0, int64(0)
+	if st.PendingDecision != nil && st.PendingDecision.ID == decisionID {
+		if sym == "" {
+			sym = st.PendingDecision.Symbol
+		}
+		signalPrice, qty = st.PendingDecision.Price, st.PendingDecision.QtyEst
+	}
+	if st.PendingSell != nil && st.PendingSell.ID == decisionID {
+		side = "SELL"
+		if sym == "" {
+			sym = st.PendingSell.Symbol
+		}
+		signalPrice, qty = st.PendingSell.Price, st.PendingSell.Qty
 	}
 	judgments := s.store.loadModelJudgments()
 	judgments = append(judgments, &ModelJudgment{
-		ID:         "mj" + time.Now().In(kst).Format("060102150405") + randomHex(3),
-		DecisionID: decisionID,
-		Model:      model,
-		Action:     action,
-		Reason:     reason,
-		Symbol:     sym,
-		Applied:    applied,
-		ReceivedAt: nowUnix,
+		ID:          "mj" + time.Now().In(kst).Format("060102150405") + randomHex(3),
+		DecisionID:  decisionID,
+		Model:       model,
+		Action:      action,
+		Reason:      reason,
+		Symbol:      sym,
+		Applied:     applied,
+		ReceivedAt:  nowUnix,
+		Side:        side,
+		SignalPrice: signalPrice,
+		Qty:         qty,
 	})
 	s.store.saveModelJudgments(judgments)
 
@@ -420,13 +434,17 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 			"expiresAt": time.Unix(pd.ExpiresAt, 0).In(kst).Format(time.RFC3339),
 			"approved":  st.Approved != nil && st.Approved.ID == pd.ID,
 		}
-		if pd.TwoStage {
-			if r := s.store.comparisons().find(pd.ID); r != nil {
-				info := pendingDecision.(map[string]interface{})
-				info["museReviewed"] = r.Muse != ""
-				if r.Final != nil {
-					info["finalVerdict"] = r.Final.Verdict
-				}
+		// GPT 1차 판단 결과를 Muse 검토에 함께 제공합니다.
+		if r := s.store.comparisons().find(pd.ID); r != nil {
+			info := pendingDecision.(map[string]interface{})
+			info["museReviewed"] = r.Muse != ""
+			opinions := []map[string]any{}
+			for _, v := range r.reviews() {
+				opinions = append(opinions, map[string]any{"model": v.Model, "verdict": v.Verdict, "reason": v.Reason})
+			}
+			info["gptOpinions"] = opinions
+			if r.Final != nil {
+				info["finalVerdict"] = r.Final.Verdict
 			}
 		}
 	}
@@ -468,7 +486,21 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 		lastRunAt = time.Unix(st.LastRun, 0).In(kst).Format(time.RFC3339)
 	}
 
+	var pendingSell interface{}
+	if ps := st.PendingSell; ps != nil {
+		pendingSell = map[string]interface{}{
+			"id": ps.ID, "symbol": ps.Symbol, "name": names[ps.Symbol],
+			"price": ps.Price, "entryPrice": ps.EntryPrice, "highPrice": ps.HighPrice,
+			"qty": ps.Qty, "reason": ps.Reason, "detail": ps.Detail, "mode": ps.Mode,
+			"createdAt":   time.Unix(ps.CreatedAt, 0).In(kst).Format(time.RFC3339),
+			"expiresAt":   time.Unix(ps.ExpiresAt, 0).In(kst).Format(time.RFC3339),
+			"museAction":  ps.MuseAction,
+			"gptOpinions": s.store.sellOpinions(ps.ID),
+		}
+	}
+
 	writeJSON(w, 200, map[string]interface{}{
+		"pendingSell":         pendingSell,
 		"ok":                  true,
 		"mode":                set.Mode,
 		"requireMuseApproval": set.RequireMuse,

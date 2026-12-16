@@ -3,6 +3,8 @@ package main
 // 퀀트 자동매매 대시보드 (/toss-proxy/today.php).
 // 보유 상황, 누적 수익률, 후보 목록, 매수/매도 신호 생성 여부, 매수·매도 체결 및 보유 이력을
 // 모바일과 데스크톱 모두에서 직관적으로 확인할 수 있습니다.
+// ?date=YYYY-MM-DD로 날짜를 골라 그날의 거래 현황·거래 목록·시스템 로그(표)를 볼 수 있고,
+// 기본값은 오늘입니다. 보유·후보·신호 카드는 날짜와 무관하게 현재 상태를 보여줍니다.
 
 import (
 	"crypto/subtle"
@@ -62,9 +64,120 @@ type todayTradeView struct {
 	IsToday      bool    `json:"isToday"`
 }
 
+// 선택한 날짜의 거래 현황 요약.
+type todayDaySummary struct {
+	Date        string  `json:"date"`
+	BuyCount    int     `json:"buyCount"`
+	BuyAmount   float64 `json:"buyAmount"`
+	SellCount   int     `json:"sellCount"`
+	SellAmount  float64 `json:"sellAmount"`
+	RealizedPnL float64 `json:"realizedPnL"`
+	ReturnRate  float64 `json:"returnRate"` // 실현손익 / 매도 원금(%)
+	WinCount    int     `json:"winCount"`
+	LossCount   int     `json:"lossCount"`
+	OpenCount   int     `json:"openCount"` // 그날 매수해 아직 보유 중
+	BuySignals  int     `json:"buySignals"`
+	SellSignals int     `json:"sellSignals"`
+	TradeCount  int     `json:"tradeCount"` // 표에 표시되는 거래 건수
+}
+
+// 시스템 로그 한 줄을 표(시각 | 구분 | 내용)로 보여주기 위한 뷰.
+type logRowView struct {
+	Date     string `json:"date"`
+	Time     string `json:"time"`
+	Category string `json:"category"`
+	Tone     string `json:"tone"` // buy | sell | pos | warn | idle
+	Message  string `json:"message"`
+}
+
+// "[2026-12-16 13:06:02] 메시지" 형식에서 시각과 내용을 분리하고
+// 키워드로 구분을 붙입니다. 형식이 다르면 전체를 내용으로 취급합니다.
+func parseLogLine(line string) logRowView {
+	row := logRowView{Time: "-", Message: strings.TrimSpace(line)}
+	if len(line) > 21 && line[0] == '[' && line[20] == ']' {
+		stamp := line[1:20]
+		if _, err := time.ParseInLocation("2006-01-02 15:04:05", stamp, kst); err == nil {
+			row.Date = stamp[:10]
+			row.Time = stamp[11:]
+			row.Message = strings.TrimSpace(line[21:])
+		}
+	}
+	row.Category, row.Tone = logCategory(row.Message)
+	return row
+}
+
+func logCategory(msg string) (string, string) {
+	contains := func(words ...string) bool {
+		for _, w := range words {
+			if strings.Contains(msg, w) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case contains("오류", "실패", "경고", "불명", "수동 확인", "error", "Error"):
+		return "오류·경고", "warn"
+	case contains("거절", "보류", "쿨다운", "억제", "진입하지 않", "차단"):
+		return "거절·보류", "sell"
+	case contains("승인"):
+		return "승인", "pos"
+	case contains("설정", "킬스위치", "주모델", "토큰", "비밀번호"):
+		return "설정", "idle"
+	case contains("매도", "청산", "익절", "손절", "트레일링", "부분 익절"):
+		return "매도", "sell"
+	case contains("매수", "진입 체결"):
+		return "매수", "buy"
+	case contains("지수"):
+		return "지수", "idle"
+	case contains("신호", "시그널", "판단 대기", "후보", "만료", "재신호"):
+		return "신호", "buy"
+	default:
+		return "기타", "idle"
+	}
+}
+
+// 로그 줄들을 시각 | 구분 | 내용 표 HTML로 렌더링합니다(관리 화면용).
+// newestFirst가 true면 최신 줄이 맨 위에 옵니다.
+func renderLogTable(lines []string, newestFirst bool) string {
+	if len(lines) == 0 {
+		return `<div class="empty">표시할 로그가 없습니다.</div>`
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="log-scroll" tabindex="0"><table class="log-table"><thead><tr><th>시각</th><th>구분</th><th>내용</th></tr></thead><tbody>`)
+	writeRow := func(line string) {
+		row := parseLogLine(line)
+		when := row.Time
+		if row.Date != "" {
+			when = row.Date[5:] + " " + row.Time
+		}
+		b.WriteString(`<tr><td class="num log-time">` + h(when) + `</td><td><span class="log-badge log-` +
+			h(row.Tone) + `">` + h(row.Category) + `</span></td><td class="log-msg">` + h(row.Message) + `</td></tr>`)
+	}
+	if newestFirst {
+		for i := len(lines) - 1; i >= 0; i-- {
+			writeRow(lines[i])
+		}
+	} else {
+		for _, line := range lines {
+			writeRow(line)
+		}
+	}
+	b.WriteString(`</tbody></table></div>`)
+	return b.String()
+}
+
 type todayDashboardData struct {
 	GeneratedAt      string               `json:"generatedAt"`
 	Today            string               `json:"today"`
+	SelectedDate     string               `json:"selectedDate"`
+	PrevDate         string               `json:"prevDate"`
+	NextDate         string               `json:"nextDate"`
+	IsTodaySelected  bool                 `json:"isTodaySelected"`
+	DaySummary       todayDaySummary      `json:"daySummary"`
+	DayTrades        []todayTradeView     `json:"dayTrades"`
+	LogRows          []logRowView         `json:"logRows"`
+	LogTotal         int                  `json:"logTotal"`
 	Mode             string               `json:"mode"`
 	RequireMuse      bool                 `json:"requireMuse"`
 	Budget           int64                `json:"budget"`
@@ -103,6 +216,11 @@ type todayDashboardData struct {
 }
 
 func (s *server) buildTodayData() todayDashboardData {
+	return s.buildTodayDataForDate("")
+}
+
+// selectedDate가 비었거나 형식이 잘못되면 오늘을 선택한 것으로 봅니다.
+func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 	cfg := s.store.loadConfig()
 	if cfg == nil {
 		cfg = &Config{Trading: defaultTrading()}
@@ -112,6 +230,13 @@ func (s *server) buildTodayData() todayDashboardData {
 	now := time.Now().In(kst)
 	nowUnix := now.Unix()
 	today := now.Format("2006-01-02")
+	selTime, err := time.ParseInLocation("2006-01-02", selectedDate, kst)
+	if err != nil {
+		selTime = now
+		selectedDate = today
+	}
+	prevDate := selTime.AddDate(0, 0, -1).Format("2006-01-02")
+	nextDate := selTime.AddDate(0, 0, 1).Format("2006-01-02")
 	names := s.store.candidateNames()
 
 	latestSnap := func(sym string) (float64, bool) {
@@ -175,6 +300,9 @@ func (s *server) buildTodayData() todayDashboardData {
 	// 2) 매수/매도 거래 이력 및 누적 수익률
 	rawTrades := s.store.loadTrades()
 	tradeViews := make([]todayTradeView, 0, len(rawTrades)+len(positions))
+	dayTrades := make([]todayTradeView, 0)
+	day := todayDaySummary{Date: selectedDate}
+	soldCost := 0.0 // 선택일에 매도한 거래의 매수 원금 합계(수익률 분모)
 	openSymbolsInTrades := map[string]bool{}
 	cumRealized := 0.0
 	closedCount := 0
@@ -224,12 +352,54 @@ func (s *server) buildTodayData() todayDashboardData {
 			}
 		}
 		tradeViews = append(tradeViews, tv)
+
+		// 선택한 날짜의 거래 현황 집계: 매수는 매수일, 매도·실현손익은 매도일 기준
+		sellDate := ""
+		if tr.SellTime > 0 {
+			sellDate = time.Unix(tr.SellTime, 0).In(kst).Format("2006-01-02")
+		} else if tr.Status == "CLOSED" {
+			sellDate = tr.Date
+		}
+		if tr.Date == selectedDate {
+			day.BuyCount++
+			day.BuyAmount += tr.BuyPrice * float64(tr.Qty)
+			if tr.Status != "CLOSED" {
+				day.OpenCount++
+			}
+		}
+		if tr.Status == "CLOSED" && sellDate == selectedDate {
+			day.SellCount++
+			day.SellAmount += tr.SellPrice * float64(tr.Qty)
+			day.RealizedPnL += tr.PnL
+			soldCost += tr.BuyPrice * float64(tr.Qty)
+			if tr.PnL > 0 {
+				day.WinCount++
+			} else if tr.PnL < 0 {
+				day.LossCount++
+			}
+		}
+		if tr.Date == selectedDate || sellDate == selectedDate {
+			dayTrades = append(dayTrades, tv)
+		}
+	}
+	if soldCost > 0 {
+		day.ReturnRate = day.RealizedPnL / soldCost * 100
+	}
+	for _, sig := range s.store.loadSignals() {
+		if sig.Date != selectedDate {
+			continue
+		}
+		if sig.Side == "SELL" {
+			day.SellSignals++
+		} else {
+			day.BuySignals++
+		}
 	}
 
 	// trades.json 도입 이전부터 보유 중인 포지션이 있으면 내역에 함께 표시
 	for _, p := range positions {
 		if !openSymbolsInTrades[p.Symbol] {
-			tradeViews = append(tradeViews, todayTradeView{
+			synthetic := todayTradeView{
 				ID:           "pos-" + p.Symbol,
 				Date:         p.EntryDate,
 				Symbol:       p.Symbol,
@@ -245,9 +415,20 @@ func (s *server) buildTodayData() todayDashboardData {
 				PnL:          p.UnrealizedPnL,
 				ReturnRate:   p.UnrealizedRate,
 				IsToday:      p.EntryDate == today,
-			})
+			}
+			tradeViews = append(tradeViews, synthetic)
+			if p.EntryDate == selectedDate {
+				dayTrades = append(dayTrades, synthetic)
+				day.BuyCount++
+				day.BuyAmount += p.EntryPrice * float64(p.Qty)
+				day.OpenCount++
+			}
 		}
 	}
+	day.TradeCount = len(dayTrades)
+	sort.SliceStable(dayTrades, func(i, j int) bool {
+		return dayTrades[i].BuyTimeUnix > dayTrades[j].BuyTimeUnix
+	})
 
 	sort.SliceStable(tradeViews, func(i, j int) bool {
 		if tradeViews[i].Status != tradeViews[j].Status {
@@ -415,9 +596,39 @@ func (s *server) buildTodayData() todayDashboardData {
 		lastSignalAt = time.Unix(st.LastSignalAt, 0).In(kst).Format("01-02 15:04")
 	}
 
+	// 선택한 날짜의 시스템 로그를 표 행으로 변환 (오래된 로그는 파일 회전으로 사라질 수 있음)
+	logRows := []logRowView{}
+	dayLogLines := []string{}
+	for _, line := range s.store.recentLogLines(3000) {
+		row := parseLogLine(line)
+		if row.Date == selectedDate {
+			logRows = append(logRows, row)
+			dayLogLines = append(dayLogLines, line)
+		}
+	}
+	logTotal := len(logRows)
+	if len(logRows) > 200 {
+		logRows = logRows[len(logRows)-200:]
+	}
+	recentLog := dayLogLines
+	if len(recentLog) > 20 {
+		recentLog = recentLog[len(recentLog)-20:]
+	}
+	if recentLog == nil {
+		recentLog = []string{}
+	}
+
 	return todayDashboardData{
 		GeneratedAt:      now.Format("2006-01-02 15:04:05"),
 		Today:            today,
+		SelectedDate:     selectedDate,
+		PrevDate:         prevDate,
+		NextDate:         nextDate,
+		IsTodaySelected:  selectedDate == today,
+		DaySummary:       day,
+		DayTrades:        dayTrades,
+		LogRows:          logRows,
+		LogTotal:         logTotal,
 		Mode:             set.Mode,
 		RequireMuse:      set.RequireMuse,
 		Budget:           set.Budget,
@@ -452,7 +663,7 @@ func (s *server) buildTodayData() todayDashboardData {
 		Positions:        positions,
 		Candidates:       candViews,
 		Trades:           tradeViews,
-		RecentLog:        s.store.recentLogLines(20),
+		RecentLog:        recentLog,
 	}
 }
 
@@ -483,6 +694,7 @@ func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
 		proxyAuth = subtle.ConstantTimeCompare([]byte(cfg.ProxyToken), []byte(given)) == 1
 	}
 
+	selectedDate := r.URL.Query().Get("date")
 	loginErr := ""
 	if r.Method == http.MethodPost && cfg.AdminPasswordHash != "" {
 		r.ParseForm()
@@ -499,7 +711,11 @@ func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
 					Secure:   secure,
 					MaxAge:   12 * 3600,
 				})
-				http.Redirect(w, r, r.URL.Path, http.StatusFound)
+				target := r.URL.Path
+				if _, err := time.ParseInLocation("2006-01-02", selectedDate, kst); err == nil {
+					target += "?date=" + selectedDate
+				}
+				http.Redirect(w, r, target, http.StatusFound)
 				return
 			}
 			loginErr = "비밀번호가 올바르지 않습니다."
@@ -511,7 +727,7 @@ func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 401, "인증이 필요합니다.")
 			return
 		}
-		writeJSON(w, 200, s.buildTodayData())
+		writeJSON(w, 200, s.buildTodayDataForDate(selectedDate))
 		return
 	}
 
@@ -520,7 +736,7 @@ func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(renderTodayLogin(cfg.AdminPasswordHash == "", loginErr)))
 		return
 	}
-	data := s.buildTodayData()
+	data := s.buildTodayDataForDate(selectedDate)
 	dataJSON, _ := json.Marshal(data)
 	w.Write([]byte(renderTodayHTML(string(dataJSON))))
 }
@@ -708,6 +924,36 @@ tr:last-child td{border-bottom:none}
 details summary{cursor:pointer;font-size:14px;font-weight:700;color:var(--text);list-style:none;display:flex;align-items:center;justify-content:space-between}
 details summary::-webkit-details-marker{display:none}
 pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-radius:12px;font-size:11.5px;line-height:1.5;overflow:auto;max-height:260px}
+
+/* Date navigation */
+.date-nav{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.date-nav form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.date-nav input[type=date]{padding:7px 10px;border:1px solid var(--line);border-radius:999px;font-size:13px;font-weight:700;background:var(--card);color:var(--text);font-family:inherit}
+.date-nav .pill[aria-disabled=true]{opacity:.45;pointer-events:none}
+
+/* Scrollable tables (mobile: horizontal scroll) */
+.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table-scroll table{min-width:760px}
+.day-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:14px}
+@media(min-width:860px){.day-summary{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.day-box{background:#fafbfd;border:1px solid var(--line-soft);border-radius:12px;padding:10px 12px}
+.day-box span{display:block;font-size:11px;color:var(--muted);font-weight:600}
+.day-box strong{display:block;font-size:15px;margin-top:2px}
+.day-box small{display:block;font-size:11px;color:var(--muted);margin-top:2px}
+
+/* Log table */
+.log-scroll{overflow:auto;max-height:440px;border:1px solid var(--line);border-radius:12px;-webkit-overflow-scrolling:touch}
+.log-table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:560px}
+.log-table th{position:sticky;top:0;background:var(--slate-soft);text-align:left;font-size:12px;font-weight:700;color:var(--muted);padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap;z-index:1}
+.log-table td{padding:8px 10px;border-bottom:1px solid var(--line-soft);vertical-align:top}
+.log-table tr:last-child td{border-bottom:none}
+.log-time{white-space:nowrap;color:var(--muted)}
+.log-msg{word-break:break-word;line-height:1.45}
+.log-badge{display:inline-flex;align-items:center;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;background:var(--slate-soft);color:var(--muted)}
+.log-badge.log-buy{background:var(--primary-soft);color:var(--primary)}
+.log-badge.log-sell{background:var(--neg-soft);color:var(--neg)}
+.log-badge.log-pos{background:var(--pos-soft);color:var(--pos)}
+.log-badge.log-warn{background:var(--warn-soft);color:var(--warn)}
 </style>
 </head>
 <body>
@@ -729,9 +975,34 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     </div>
   </header>
 
+  <section class="card" style="padding:14px 18px">
+    <div class="date-nav">
+      <a class="pill" id="prevDateLink" href="today">← 이전 날</a>
+      <form method="get" action="today">
+        <input type="date" name="date" id="dateInput" aria-label="조회 날짜">
+        <button class="pill" type="submit">날짜 조회</button>
+      </form>
+      <a class="pill" id="nextDateLink" href="today">다음 날 →</a>
+      <a class="pill" href="today">오늘</a>
+      <span class="card-sub" id="selectedDateLabel"></span>
+    </div>
+  </section>
+
   <section class="kpi-grid" id="kpiGrid"></section>
 
   <section class="signal-card" id="signalCard"></section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title" id="dayTitle">선택 날짜 거래 현황</h2>
+        <div class="card-sub">매수는 매수일, 매도·실현손익은 매도일 기준입니다. 표는 좌우로 스크롤할 수 있습니다.</div>
+      </div>
+      <span class="card-sub num" id="dayMeta"></span>
+    </div>
+    <div class="day-summary" id="daySummary"></div>
+    <div id="dayTradeContainer"></div>
+  </section>
 
   <div class="grid-2">
     <section class="card">
@@ -768,13 +1039,14 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
   </section>
 
   <section class="card">
-    <details>
-      <summary>
-        <span>최근 엔진 로그</span>
-        <span class="card-sub" id="lastRunMeta"></span>
-      </summary>
-      <pre class="logbox" id="logBox"></pre>
-    </details>
+    <div class="card-head">
+      <div>
+        <h2 class="card-title" id="logTitle">시스템 로그</h2>
+        <div class="card-sub">선택한 날짜의 엔진 로그입니다. 오래된 로그는 파일 회전으로 사라질 수 있습니다.</div>
+      </div>
+      <span class="card-sub" id="lastRunMeta"></span>
+    </div>
+    <div id="logContainer"></div>
   </section>
 </div>
 
@@ -798,7 +1070,14 @@ const modeLabel = (m) => m === 'live' ? '실거래' : (m === 'paper' ? '모의�
 
 function render(d) {
   currentData = d;
-  document.getElementById('subtitle').textContent = '기준일 ' + d.today + ' · 업데이트 ' + d.generatedAt;
+  document.getElementById('subtitle').textContent = '오늘 ' + d.today + ' · 조회 날짜 ' + d.selectedDate + (d.isTodaySelected ? ' (오늘)' : '') + ' · 업데이트 ' + d.generatedAt;
+  document.getElementById('prevDateLink').href = 'today?date=' + encodeURIComponent(d.prevDate);
+  const nextLink = document.getElementById('nextDateLink');
+  nextLink.href = 'today?date=' + encodeURIComponent(d.nextDate);
+  nextLink.setAttribute('aria-disabled', d.isTodaySelected ? 'true' : 'false');
+  document.getElementById('dateInput').value = d.selectedDate;
+  document.getElementById('dateInput').max = d.today;
+  document.getElementById('selectedDateLabel').textContent = d.selectedDate + (d.isTodaySelected ? ' · 오늘 거래를 보고 있습니다' : ' · 지난 날짜 거래를 보고 있습니다 (보유·후보·신호는 현재 상태)');
   const dot = document.getElementById('modeDot');
   dot.className = 'brand-dot ' + (d.mode === 'live' ? 'live' : (d.mode === 'paper' ? 'paper' : ''));
   const badge = document.getElementById('modeBadge');
@@ -908,10 +1187,73 @@ function render(d) {
     }).join('') + '</div>';
   }
 
+  renderDay(d);
   renderTrades();
+  renderLog(d);
+}
 
-  document.getElementById('lastRunMeta').textContent = '마지막 실행: ' + d.lastRunAt;
-  document.getElementById('logBox').textContent = (d.recentLog && d.recentLog.length) ? d.recentLog.join('\n') : '로그 없음';
+function renderDay(d) {
+  const s = d.daySummary || {};
+  document.getElementById('dayTitle').textContent = d.selectedDate + ' 거래 현황';
+  document.getElementById('dayMeta').textContent = '거래 ' + (s.tradeCount || 0) + '건 · 매수 신호 ' + (s.buySignals || 0) + '건 · 매도 신호 ' + (s.sellSignals || 0) + '건';
+  const boxes = [
+    ['매수', (s.buyCount || 0) + '건 · ' + fmtNum(s.buyAmount) + '원', '그날 매수해 보유 중 ' + (s.openCount || 0) + '건'],
+    ['매도', (s.sellCount || 0) + '건 · ' + fmtNum(s.sellAmount) + '원', (s.winCount || 0) + '승 ' + (s.lossCount || 0) + '패'],
+    ['실현손익 합계', fmtSignedNum(s.realizedPnL) + '원', '매도 원금 대비 ' + fmtPct(s.returnRate)],
+    ['신호', '매수 ' + (s.buySignals || 0) + '건 · 매도 ' + (s.sellSignals || 0) + '건', '트레일링 등 매도 신호 포함']
+  ];
+  document.getElementById('daySummary').innerHTML = boxes.map(function(b) {
+    const cls = b[0] === '실현손익 합계' ? pnlClass(s.realizedPnL) : '';
+    return '<div class="day-box"><span>' + esc(b[0]) + '</span><strong class="num ' + cls + '">' + esc(b[1]) + '</strong><small>' + esc(b[2]) + '</small></div>';
+  }).join('');
+
+  const list = d.dayTrades || [];
+  if (!list.length) {
+    document.getElementById('dayTradeContainer').innerHTML = '<div class="empty">이 날짜에 매수하거나 매도한 거래가 없습니다.</div>';
+    return;
+  }
+  const rows = list.map(function(t) {
+    const isOpen = t.status === 'OPEN';
+    const status = isOpen ? '<span class="badge buy">보유 중</span>'
+      : '<span class="badge ' + (t.pnl >= 0 ? 'pos' : 'sell') + '">' + esc(t.sellReason || '매도 완료') + '</span>';
+    const sellCell = isOpen
+      ? (t.hasLivePrice ? '<span class="num">' + fmtNum(t.currentPrice) + '원</span> <span class="card-sub">(현재가)</span>' : '<span class="card-sub">보유 중</span>')
+      : '<span class="num">' + fmtNum(t.sellPrice) + '원</span>';
+    const pnlCell = (isOpen && !t.hasLivePrice) ? '-'
+      : '<span class="num ' + pnlClass(t.pnl) + '" style="font-weight:700">' + fmtSignedNum(t.pnl) + '원 (' + fmtPct(t.returnRate) + ')</span>';
+    return '<tr>' +
+      '<td><strong>' + esc(t.name) + '</strong> <span class="sym-code">' + esc(t.symbol) + '</span><div class="card-sub">' + esc(modeLabel(t.mode)) + '</div></td>' +
+      '<td>' + status + '</td>' +
+      '<td class="num">' + esc(t.buyTime) + '</td>' +
+      '<td class="td-right num">' + fmtNum(t.buyPrice) + '원 · ' + t.qty + '주<div class="card-sub">' + fmtNum(t.buyPrice * t.qty) + '원</div></td>' +
+      '<td class="num">' + esc(isOpen ? '-' : (t.sellTime || '-')) + '</td>' +
+      '<td class="td-right">' + sellCell + '</td>' +
+      '<td class="td-right">' + pnlCell + '</td></tr>';
+  }).join('');
+  document.getElementById('dayTradeContainer').innerHTML =
+    '<div class="table-scroll" tabindex="0"><table><thead><tr>' +
+    '<th>종목</th><th>상태</th><th>매수 일시</th><th class="td-right">매수가 · 수량 · 금액</th>' +
+    '<th>매도 일시</th><th class="td-right">매도가 / 현재가</th><th class="td-right">손익 (수익률)</th>' +
+    '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
+function renderLog(d) {
+  document.getElementById('logTitle').textContent = d.selectedDate + ' 시스템 로그';
+  const rowsData = d.logRows || [];
+  const shownNote = d.logTotal > rowsData.length ? ' · 최근 ' + rowsData.length + '줄 표시' : '';
+  document.getElementById('lastRunMeta').textContent = '총 ' + (d.logTotal || 0) + '줄' + shownNote + ' · 마지막 실행: ' + d.lastRunAt;
+  if (!rowsData.length) {
+    document.getElementById('logContainer').innerHTML = '<div class="empty">이 날짜의 로그가 없습니다. (오래된 로그는 파일 회전으로 사라졌을 수 있습니다)</div>';
+    return;
+  }
+  const rows = rowsData.map(function(r) {
+    return '<tr><td class="num log-time">' + esc(r.time) + '</td>' +
+      '<td><span class="log-badge log-' + esc(r.tone) + '">' + esc(r.category) + '</span></td>' +
+      '<td class="log-msg">' + esc(r.message) + '</td></tr>';
+  }).join('');
+  document.getElementById('logContainer').innerHTML =
+    '<div class="log-scroll" tabindex="0"><table class="log-table"><thead><tr><th>시각</th><th>구분</th><th>내용</th></tr></thead><tbody>' +
+    rows + '</tbody></table></div>';
 }
 
 function renderTrades() {
@@ -1022,7 +1364,8 @@ async function refreshData() {
   const btn = document.getElementById('refreshBtn');
   btn.textContent = '갱신 중...';
   try {
-    const res = await fetch('today?format=json', {cache: 'no-store'});
+    const dateParam = currentData && currentData.selectedDate ? '&date=' + encodeURIComponent(currentData.selectedDate) : '';
+    const res = await fetch('today?format=json' + dateParam, {cache: 'no-store'});
     if (res.status === 401) {
       location.reload();
       return;

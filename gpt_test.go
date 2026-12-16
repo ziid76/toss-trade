@@ -100,7 +100,8 @@ func TestMultiModelReview(t *testing.T) {
 		t.Fatal(cfg.reviewModels())
 	}
 	cfg.Mode = "backup"
-	if strings.Join(cfg.reviewModels(), ",") != b {
+	// 백업 모드에서도 설정된 GPT 모델들을 1차 판단에 모두 호출합니다.
+	if strings.Join(cfg.reviewModels(), ",") != b+","+a+","+c {
 		t.Fatal("backup selection")
 	}
 	form.Set("backup_model", "invalid")
@@ -147,7 +148,7 @@ func TestMultiModelReview(t *testing.T) {
 	}
 	early := wait("pending") && s.backupAction(&p, 100) == ""
 	close(release)
-	if !wait("reject") || !early || s.backupAction(&p, 360)!="" || s.backupAction(&p, 361) != "reject" {
+	if !wait("reject") || !early || s.backupAction(&p, 360) != "" || s.backupAction(&p, 361) != "reject" {
 		t.Fatal("observer overrode backup or results lost")
 	}
 }
@@ -192,11 +193,16 @@ func TestGPTUsagePanel(t *testing.T) {
 	if !s.saveComparisons(comparisons{{ID: "old"}, {ID: "a", Usage: u}, {ID: "b", Usage: u}}) {
 		t.Fatal("save")
 	}
-	panel := s.gptPanel("", nil)
-	for _, want := range []string{"토큰 정보 없음", "사용량 확인 2건 합계", "입력 270 · 출력 94 토큰 (추론 24 포함)", "입력 135 · 출력 47 토큰"} {
-		if !strings.Contains(panel, want) {
-			t.Fatal(want)
+	// 사용량 상세는 관리 화면에서 모델 백테스트로 이동했습니다.
+	srv := &server{store: s}
+	report := srv.runBacktestSimulation(2, -1.2)
+	for _, want := range []string{"사용량 확인 2건 합계", "입력 270 · 출력 94 토큰 (추론 24 포함)"} {
+		if !strings.Contains(report.UsageSummary, want) {
+			t.Fatal(want, report.UsageSummary)
 		}
+	}
+	if strings.Contains(s.gptPanel("", nil), "sk-") {
+		t.Fatal("key exposed")
 	}
 	if got, u := askGPT(nil, gptSettings{}, PendingDecision{Price: 100}); got.Verdict != "error" || u != nil {
 		t.Fatal("invalid average")
@@ -216,7 +222,7 @@ func TestGPTBackup(t *testing.T) {
 	f := url.Values{"gpt_action": {"save"}, "gpt_mode": {"backup"}, "gpt_model": {"gpt-6-luna"}, "gpt_key": {"sk-private"}, "gpt_wait": {"120"}}
 	s.gptAdmin(f)
 	c := s.gptSettings()
-	if c.due(p, now-1) || !c.due(p, now) || strings.Contains(s.gptPanel("", nil), c.Key) {
+	if !c.due(p, now-1) || !c.due(p, now) || strings.Contains(s.gptPanel("", nil), c.Key) {
 		t.Fatal("key or timing")
 	}
 	r := comparison{ID: p.ID, Symbol: p.Symbol, Mode: p.Mode, Revision: c.Revision, opinion: opinion{"approve", "<script>untrusted()</script>"}}
