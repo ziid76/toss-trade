@@ -176,8 +176,6 @@ type todayDashboardData struct {
 	IsTodaySelected  bool                 `json:"isTodaySelected"`
 	DaySummary       todayDaySummary      `json:"daySummary"`
 	DayTrades        []todayTradeView     `json:"dayTrades"`
-	LogRows          []logRowView         `json:"logRows"`
-	LogTotal         int                  `json:"logTotal"`
 	Mode             string               `json:"mode"`
 	RequireMuse      bool                 `json:"requireMuse"`
 	Budget           int64                `json:"budget"`
@@ -212,7 +210,6 @@ type todayDashboardData struct {
 	Positions        []todayPositionView  `json:"positions"`
 	Candidates       []todayCandidateView `json:"candidates"`
 	Trades           []todayTradeView     `json:"trades"`
-	RecentLog        []string             `json:"recentLog"`
 }
 
 func (s *server) buildTodayData() todayDashboardData {
@@ -596,28 +593,6 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		lastSignalAt = time.Unix(st.LastSignalAt, 0).In(kst).Format("01-02 15:04")
 	}
 
-	// 선택한 날짜의 시스템 로그를 표 행으로 변환 (오래된 로그는 파일 회전으로 사라질 수 있음)
-	logRows := []logRowView{}
-	dayLogLines := []string{}
-	for _, line := range s.store.recentLogLines(3000) {
-		row := parseLogLine(line)
-		if row.Date == selectedDate {
-			logRows = append(logRows, row)
-			dayLogLines = append(dayLogLines, line)
-		}
-	}
-	logTotal := len(logRows)
-	if len(logRows) > 200 {
-		logRows = logRows[len(logRows)-200:]
-	}
-	recentLog := dayLogLines
-	if len(recentLog) > 20 {
-		recentLog = recentLog[len(recentLog)-20:]
-	}
-	if recentLog == nil {
-		recentLog = []string{}
-	}
-
 	return todayDashboardData{
 		GeneratedAt:      now.Format("2006-01-02 15:04:05"),
 		Today:            today,
@@ -627,8 +602,6 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		IsTodaySelected:  selectedDate == today,
 		DaySummary:       day,
 		DayTrades:        dayTrades,
-		LogRows:          logRows,
-		LogTotal:         logTotal,
 		Mode:             set.Mode,
 		RequireMuse:      set.RequireMuse,
 		Budget:           set.Budget,
@@ -663,8 +636,35 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		Positions:        positions,
 		Candidates:       candViews,
 		Trades:           tradeViews,
-		RecentLog:        recentLog,
 	}
+}
+
+func (s *server) todayLogs(w http.ResponseWriter, date string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if date == "" {
+		date = time.Now().In(kst).Format("2006-01-02")
+	}
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		writeError(w, 400, "날짜를 확인하세요.")
+		return
+	}
+	lines := s.store.recentLogLines(3000)
+	rows := make([]logRowView, 0, 200)
+	total := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		if !strings.HasPrefix(lines[i], "["+date+" ") {
+			continue
+		}
+		row := parseLogLine(lines[i])
+		if row.Date != date {
+			continue
+		}
+		total++
+		if len(rows) < 200 {
+			rows = append(rows, row)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"selectedDate": date, "logRows": rows, "logTotal": total})
 }
 
 func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
@@ -722,6 +722,14 @@ func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if r.URL.Query().Get("format") == "logs" {
+		if !loggedIn && !proxyAuth {
+			writeError(w, 401, "인증이 필요합니다.")
+			return
+		}
+		s.todayLogs(w, selectedDate)
+		return
+	}
 	if r.URL.Query().Get("format") == "json" {
 		if !loggedIn && !proxyAuth {
 			writeError(w, 401, "인증이 필요합니다.")
@@ -942,6 +950,10 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
 .day-box small{display:block;font-size:11px;color:var(--muted);margin-top:2px}
 
 /* Log table */
+#logDialog{width:min(960px,94vw);max-height:90dvh;padding:20px;border:0;border-radius:18px;color:inherit;background:var(--card,#fff);box-shadow:0 20px 80px #0f172a33}
+#logDialog::backdrop{background:#0f172a80}
+#logDialog .log-scroll{max-height:60dvh}
+#logDialog .card-head{flex-wrap:wrap;gap:10px}
 .log-scroll{overflow:auto;max-height:440px;border:1px solid var(--line);border-radius:12px;-webkit-overflow-scrolling:touch}
 .log-table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:560px}
 .log-table th{position:sticky;top:0;background:var(--slate-soft);text-align:left;font-size:12px;font-weight:700;color:var(--muted);padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap;z-index:1}
@@ -969,6 +981,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     <div class="actions">
       <span id="modeBadge" class="pill mode-off">-</span>
       <button id="refreshBtn" class="pill" type="button">새로고침</button>
+      <button id="logsBtn" class="pill" type="button" aria-haspopup="dialog">서버 로그</button>
       <a class="pill" href="backtest">모델 백테스트</a>
       <a class="pill" href="admin">관리 설정</a>
       <a class="pill" href="?logout=1">로그아웃</a>
@@ -1038,16 +1051,15 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     <div id="tradeContainer"></div>
   </section>
 
-  <section class="card">
+  <dialog id="logDialog" aria-labelledby="logTitle">
     <div class="card-head">
-      <div>
-        <h2 class="card-title" id="logTitle">시스템 로그</h2>
-        <div class="card-sub">선택한 날짜의 엔진 로그입니다. 오래된 로그는 파일 회전으로 사라질 수 있습니다.</div>
-      </div>
-      <span class="card-sub" id="lastRunMeta"></span>
+      <div><h2 class="card-title" id="logTitle">서버 로그</h2>
+      <div class="card-sub" id="lastRunMeta"></div></div>
+      <div class="actions"><button class="pill" id="reloadLogs" type="button">로그 갱신</button>
+      <form method="dialog"><button class="pill" autofocus>닫기</button></form></div>
     </div>
-    <div id="logContainer"></div>
-  </section>
+    <div id="logContainer" aria-live="polite"></div>
+  </dialog>
 </div>
 
 <script>
@@ -1189,7 +1201,6 @@ function render(d) {
 
   renderDay(d);
   renderTrades();
-  renderLog(d);
 }
 
 function renderDay(d) {
@@ -1237,11 +1248,32 @@ function renderDay(d) {
     '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
+const logDialog=document.getElementById('logDialog');
+let logRequest;
+async function loadLogs(){
+  if(logRequest)logRequest.abort();
+  const request=logRequest=new AbortController();
+  const date=currentData.selectedDate;
+  const box=document.getElementById('logContainer');
+  document.getElementById('logTitle').textContent=date+' 서버 로그';
+  document.getElementById('lastRunMeta').textContent='';
+  box.textContent='로그를 불러오는 중입니다…';
+  logDialog.scrollTop=0;
+  try{
+    const res=await fetch('today?format=logs&date='+encodeURIComponent(date),{cache:'no-store',signal:request.signal});
+    if(res.status===401){location.reload();return;}
+    if(!res.ok)throw Error();
+    const data=await res.json();
+    if(!request.signal.aborted)renderLog(data);
+  }catch(err){if(!request.signal.aborted)box.textContent='로그 조회 실패 · 로그 갱신을 눌러 다시 시도하세요.';}
+}
+document.getElementById('logsBtn').addEventListener('click',()=>{logDialog.showModal();loadLogs();});
+document.getElementById('reloadLogs').addEventListener('click',loadLogs);
+logDialog.addEventListener('close',()=>{if(logRequest)logRequest.abort();});
 function renderLog(d) {
-  document.getElementById('logTitle').textContent = d.selectedDate + ' 시스템 로그';
   const rowsData = d.logRows || [];
   const shownNote = d.logTotal > rowsData.length ? ' · 최근 ' + rowsData.length + '줄 표시' : '';
-  document.getElementById('lastRunMeta').textContent = '총 ' + (d.logTotal || 0) + '줄' + shownNote + ' · 마지막 실행: ' + d.lastRunAt;
+  document.getElementById('lastRunMeta').textContent = '최신순 · 최근 3,000줄 중 ' + (d.logTotal || 0) + '줄' + shownNote;
   if (!rowsData.length) {
     document.getElementById('logContainer').innerHTML = '<div class="empty">이 날짜의 로그가 없습니다. (오래된 로그는 파일 회전으로 사라졌을 수 있습니다)</div>';
     return;

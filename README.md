@@ -1,5 +1,20 @@
 # 토스 프록시 + 자동매매 엔진 (Go, AWS용)
 
+## 서버 로그와 OpenAI 비용 조회
+
+퀀트 거래 대시보드 상단 **서버 로그**를 누르면 선택한 날짜의 로그가 팝업에 열립니다. 현재 로그 파일의 마지막 3,000줄 중 해당 날짜의 최신 200줄을 최신순으로 표시합니다. 로그는 팝업을 열거나 **로그 갱신**을 누를 때만 조회합니다.
+
+관리 설정의 GPT 연결 테스트 옆에 이번 달 조직 전체 사용액(UTC 기준), 기준 이후 사용액, 추정 선불 잔액(USD)을 표시합니다. [OpenAI Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs)는 일반 GPT 키와 별도의 조직 관리자 키가 필요합니다. 서버 프로세스 환경 변수 `OPENAI_ADMIN_KEY`에 설정하세요. 거래용 키 입력란에는 조직 관리자 키를 넣지 마세요.
+
+systemd 배포에서는 서버 관리자가 권한 0600인 별도 파일 `/etc/toss-openai.env`에 `OPENAI_ADMIN_KEY=발급받은값` 한 줄을 저장하고 `sudo systemctl edit toss-aws-server`로 아래 설정을 추가한 다음 서비스 재시작 시 적용합니다. 키를 저장소에 커밋하지 마세요.
+
+```ini
+[Service]
+EnvironmentFile=/etc/toss-openai.env
+```
+
+설정에서 **OpenAI 실제 잔액 확인**을 눌러 같은 조직의 [결제 화면](https://platform.openai.com/settings/organization/billing/overview)을 열고, **선불 기준 잔액 설정**에 현재 잔액을 입력합니다. 기준 시각 이후 조직 비용 증가분을 차감하여 추정합니다. 충전·환불·만료·무료 크레딧·집계 지연은 자동 보정되지 않습니다. 금액이 바뀌거나 관리자 키가 변경되면 기준 잔액을 다시 저장하세요. 조직 비용에는 다른 프로젝트 사용액도 포함됩니다.
+
 NAS PHP 패키지를 Go 단일 바이너리로 재작성한 버전입니다.
 표준 라이브러리만 사용하므로 외부 모듈 다운로드 없이 빌드됩니다.
 경로와 동작은 확장자 없는 경로(`/toss-proxy/proxy`, `candidates`, `state`, `decision`, `admin`, `today`)와

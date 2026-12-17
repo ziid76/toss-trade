@@ -217,11 +217,49 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 	fmt.Fprintf(&b, `<form method="post" class="ai-block ai-tools">%s
  <label class="field">연결 테스트 모델<select name="test_model">%s</select></label>
  <button name="gpt_action" value="test">저장된 키 테스트 · 유료</button>
+ <div class="billing" aria-live="polite">
+   <span>이번 달 조직 사용액<strong id="monthCost">—</strong></span>
+   <span>기준 이후 사용액<strong id="creditUsed">—</strong></span>
+   <span>추정 선불 잔액<strong id="creditLeft">—</strong></span>
+   <button type="button" id="refreshCost">비용 갱신</button>
+ </div>
  <button class="danger" name="gpt_action" value="delete" onclick="return confirm('GPT 키를 삭제하고 기능을 끌까요?')">키 삭제</button></form>
+ <div class="ai-block">
+ <div class="billing-meta" id="costStatus" role="status">조직 비용 조회 중…</div>
+ <a href="https://platform.openai.com/settings/organization/billing/overview" rel="noopener noreferrer" target="_blank">OpenAI 실제 잔액 확인 ↗</a>
+ <details><summary>선불 기준 잔액 설정 · 충전 후 갱신</summary>
+ <p class="card-sub">해당 조직의 현재 잔액을 입력하면 이후 조직 전체 사용액을 차감해 추정합니다. 무료 크레딧, 자동 충전, 만료, 환불, 비용 집계 지연으로 실제 잔액과 다를 수 있습니다. 충전 후 다시 입력하세요.</p>
+ <form class="ai-tools" id="creditForm"><label>현재 잔액 (USD)<input type="number" name="balance" step="any" required></label>
+ <button type="submit">기준 잔액 저장</button></form></details></div>
  <p class="ai-note">기계적 진입을 끄세요. 내부 GPT 모드는 매수·매도·정기 검토에 적용합니다. 오류·판단 유보 시 백업을 바로 사용하고 무응답 시 설정 시간까지 기다립니다. 실거래 GPT 매수·매도는 새로고침 후 직접 승인하세요. 손절과 강제 청산은 유지됩니다.</p>
  <script>
  (()=>{
  const f=document.getElementById('ai-settings'), field=n=>f.elements.namedItem(n).value;
+ const credit=document.getElementById('creditForm'),reload=document.getElementById('refreshCost'),costStatus=document.getElementById('costStatus');
+ const usd=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:4});
+ async function billing(save){
+   if(reload.disabled)return;
+   reload.disabled=credit.querySelector('button').disabled=true;
+   costStatus.textContent='조직 비용 조회 중…';
+   const params=new URLSearchParams({csrf:field('csrf')});
+   if(save)params.set('balance',credit.elements.balance.value);
+   try{
+     const response=await fetch('admin?format=billing',{method:'POST',body:params,cache:'no-store'});
+     const data=await response.json();
+     if(!response.ok)throw Error(data.error||'비용 조회 실패');
+     for(const [id,key] of [['monthCost','month'],['creditUsed','used'],['creditLeft','estimate']]){
+       document.getElementById(id).textContent=data[key]==null?'—':usd.format(data[key]);
+     }
+     costStatus.textContent='월 집계 UTC · 조회 '+data.updated+' KST · '+(data.since?'잔액 기준 '+data.since+' KST':'실제 잔액을 한 번 입력하면 추정 잔액을 표시합니다.');
+     if(save)credit.reset();
+   }catch(err){
+     for(const id of ['monthCost','creditUsed','creditLeft'])document.getElementById(id).textContent='—';
+     costStatus.textContent=err.message;
+   }finally{reload.disabled=credit.querySelector('button').disabled=false;}
+ }
+ credit.addEventListener('submit',event=>{event.preventDefault();billing(true);});
+ reload.addEventListener('click',()=>billing(false));
+ billing(false);
  function update(){
  const mode=field('gpt_mode'),main=field('gpt_model'),backup=field('backup_model')||main;
  const internal=mode==='internal',staged=mode==='both'||mode==='staged',comparison=internal||staged||mode==='compare';

@@ -85,6 +85,14 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		sessionToken = cookie.Value
 	}
 	loggedIn := adminSessions.valid(sessionToken)
+	if r.URL.Query().Get("format") == "billing" {
+		if !loggedIn {
+			writeError(w, 401, "관리자 로그인이 필요합니다.")
+			return
+		}
+		s.handleBilling(w, r, sessionToken)
+		return
+	}
 
 	setSessionCookie := func(token string) {
 		secure := r.Header.Get("X-Forwarded-Proto") == "https" || r.TLS != nil
@@ -427,6 +435,9 @@ button.warn-btn{background:var(--warn-soft);color:var(--warn);border-color:#fde6
 .ai-tools label{flex:0 1 330px}
 .ai-tools button{height:44px}
 .ai-tools .danger{margin-left:auto}
+.billing{display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;padding:10px 14px;border:1px solid var(--line);border-radius:12px;font-size:12px}
+.billing strong{display:block;font-size:16px;font-variant-numeric:tabular-nums}
+.billing-meta{flex-basis:100%;font-size:12px;overflow-wrap:anywhere}
 .ai-badge{padding:4px 10px;font-size:12px;font-weight:700;cursor:default;border:0;background:var(--primary-soft);color:var(--primary);width:fit-content}
 .ai-badge[data-v=approve]{color:#047857;background:var(--pos-soft)}
 .ai-badge[data-v=reject],.ai-badge[data-v=error]{color:#be123c;background:var(--neg-soft)}
