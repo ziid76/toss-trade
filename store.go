@@ -56,13 +56,15 @@ func universeNames() map[string]string {
 }
 
 type TradingSettings struct {
-	Mode           string   `json:"mode"`
-	Budget         int64    `json:"budget"`
-	MaxTrades      int      `json:"max_trades"`
-	DailyLossLimit int64    `json:"daily_loss_limit"`
-	Universe       []string `json:"universe"`
-	RequireMuse    bool     `json:"require_muse"`
-	PrimaryModel   string   `json:"primary_model,omitempty"`
+	PeriodicMinutes *int     `json:"periodic_minutes,omitempty"`
+	PeriodicLive    bool     `json:"periodic_live,omitempty"`
+	Mode            string   `json:"mode"`
+	Budget          int64    `json:"budget"`
+	MaxTrades       int      `json:"max_trades"`
+	DailyLossLimit  int64    `json:"daily_loss_limit"`
+	Universe        []string `json:"universe"`
+	RequireMuse     bool     `json:"require_muse"`
+	PrimaryModel    string   `json:"primary_model,omitempty"`
 	// 매도 방식: full(전량거래, 기본) | partial(부분거래) | trailing(트레일링). sell_mode.go 참조.
 	SellMode string `json:"sell_mode,omitempty"`
 	// 매도 파라미터(% 단위). 비어 있으면 기본값(부분 익절 1, 트레일링 활성화 2, 추적 폭 1).
@@ -167,13 +169,14 @@ func (c *Config) settings() TradingSettings {
 }
 
 type Position struct {
-	Symbol     string  `json:"symbol"`
-	Qty        int64   `json:"qty"`
-	EntryPrice float64 `json:"entry_price"`
-	EntryTime  int64   `json:"entry_time"`
-	Date       string  `json:"date"`
-	Mode       string  `json:"mode"`
-	BuyOrderID string  `json:"buy_order_id,omitempty"`
+	LastPeriodicAt int64   `json:"last_periodic_at,omitempty"`
+	Symbol         string  `json:"symbol"`
+	Qty            int64   `json:"qty"`
+	EntryPrice     float64 `json:"entry_price"`
+	EntryTime      int64   `json:"entry_time"`
+	Date           string  `json:"date"`
+	Mode           string  `json:"mode"`
+	BuyOrderID     string  `json:"buy_order_id,omitempty"`
 	// 매도 방식용 상태(sell_mode.go). 구버전 상태 파일에는 없어도 됩니다.
 	HighPrice      float64 `json:"high_price,omitempty"`      // 진입 후 최고가(트레일링 기준)
 	PartialSold    bool    `json:"partial_sold,omitempty"`    // 부분 익절 완료 여부
@@ -191,20 +194,21 @@ type Position struct {
 // PendingSell은 매도 신호(트레일링·익절 등)에 대한 GPT 1차 판단과
 // Muse(주모델) 검토를 기다리는 상태입니다. 손절·강제 청산은 이 대기를 거치지 않습니다.
 type PendingSell struct {
-	ID         string  `json:"id"`
-	Symbol     string  `json:"symbol"`
-	Name       string  `json:"name"`
-	Price      float64 `json:"price"`       // 매도 신호 가격
-	EntryPrice float64 `json:"entry_price"` // 진입가
-	HighPrice  float64 `json:"high_price"`  // 진입 후 최고가
-	Qty        int64   `json:"qty"`         // 매도 예정 수량
-	Reason     string  `json:"reason"`      // 트레일링 매도 | 익절 | 부분 익절
-	Detail     string  `json:"detail,omitempty"`
-	Mode       string  `json:"mode"`
-	CreatedAt  int64   `json:"created_at"`
-	ExpiresAt  int64   `json:"expires_at"`            // 기한 내 Muse 검토가 없으면 기계적으로 매도
-	MuseAction string  `json:"muse_action,omitempty"` // sell | hold
-	MuseReason string  `json:"muse_reason,omitempty"`
+	Indicators *Indicators `json:"indicators,omitempty"`
+	ID         string      `json:"id"`
+	Symbol     string      `json:"symbol"`
+	Name       string      `json:"name"`
+	Price      float64     `json:"price"`       // 매도 신호 가격
+	EntryPrice float64     `json:"entry_price"` // 진입가
+	HighPrice  float64     `json:"high_price"`  // 진입 후 최고가
+	Qty        int64       `json:"qty"`         // 매도 예정 수량
+	Reason     string      `json:"reason"`      // 트레일링 매도 | 익절 | 부분 익절
+	Detail     string      `json:"detail,omitempty"`
+	Mode       string      `json:"mode"`
+	CreatedAt  int64       `json:"created_at"`
+	ExpiresAt  int64       `json:"expires_at"`            // 기한 내 Muse 검토가 없으면 기계적으로 매도
+	MuseAction string      `json:"muse_action,omitempty"` // sell | hold
+	MuseReason string      `json:"muse_reason,omitempty"`
 }
 
 type PendingOrder struct {
@@ -230,24 +234,25 @@ type UnknownOrder struct {
 }
 
 type PendingDecision struct {
-	TwoStage        bool     `json:"two_stage,omitempty"`
-	ReviewRevision  string   `json:"review_revision,omitempty"`
-	Market          string   `json:"market,omitempty"`
-	IndexChangeRate float64  `json:"index_change_rate"`
-	IndexRecoveryPP float64  `json:"index_recovery_pp"`
-	IndexTrend15m   *float64 `json:"index_trend_15m,omitempty"`
-	IndexFetchedAt  int64    `json:"index_fetched_at,omitempty"`
-	ID              string   `json:"id"`
-	Symbol          string   `json:"symbol"`
-	Name            string   `json:"name"`
-	Price           float64  `json:"price"`
-	Momentum        float64  `json:"momentum"`
-	Avg30           float64  `json:"avg30"`
-	Avg30Deviation  float64  `json:"avg30_deviation,omitempty"` // 30분 평균 대비 이격(비율, 0.01=+1%)
-	QtyEst          int64    `json:"qty_est"`
-	Mode            string   `json:"mode"`
-	CreatedAt       int64    `json:"created_at"`
-	ExpiresAt       int64    `json:"expires_at"`
+	Indicators      *Indicators `json:"indicators,omitempty"`
+	TwoStage        bool        `json:"two_stage,omitempty"`
+	ReviewRevision  string      `json:"review_revision,omitempty"`
+	Market          string      `json:"market,omitempty"`
+	IndexChangeRate float64     `json:"index_change_rate"`
+	IndexRecoveryPP float64     `json:"index_recovery_pp"`
+	IndexTrend15m   *float64    `json:"index_trend_15m,omitempty"`
+	IndexFetchedAt  int64       `json:"index_fetched_at,omitempty"`
+	ID              string      `json:"id"`
+	Symbol          string      `json:"symbol"`
+	Name            string      `json:"name"`
+	Price           float64     `json:"price"`
+	Momentum        float64     `json:"momentum"`
+	Avg30           float64     `json:"avg30"`
+	Avg30Deviation  float64     `json:"avg30_deviation,omitempty"` // 30분 평균 대비 이격(비율, 0.01=+1%)
+	QtyEst          int64       `json:"qty_est"`
+	Mode            string      `json:"mode"`
+	CreatedAt       int64       `json:"created_at"`
+	ExpiresAt       int64       `json:"expires_at"`
 }
 
 type ApprovedDecision struct {
@@ -369,45 +374,53 @@ type DecisionData struct {
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
 type SignalRecord struct {
-	ID             string  `json:"id"`
-	Date           string  `json:"date"`
-	Symbol         string  `json:"symbol"`
-	Name           string  `json:"name"`
-	Side           string  `json:"side"` // "BUY" | "SELL"
-	SignalPrice    float64 `json:"signal_price"`
-	Momentum       float64 `json:"momentum,omitempty"`
-	Avg30          float64 `json:"avg30,omitempty"`
-	Avg30Deviation float64 `json:"avg30_deviation,omitempty"`
-	CreatedAt      int64   `json:"created_at"`
-	Outcome        string  `json:"outcome"` // "PENDING" | "TP" | "SL" | "EOD"
-	OutcomePrice   float64 `json:"outcome_price,omitempty"`
-	OutcomeTime    int64   `json:"outcome_time,omitempty"`
-	OutcomeRate    float64 `json:"outcome_rate,omitempty"`
-	MaxFavRate     float64 `json:"max_fav_rate,omitempty"`
-	MaxAdvRate     float64 `json:"max_adv_rate,omitempty"`
-	QtyEst         int64   `json:"qty_est,omitempty"`        // 시그널 기준 추정 수량(금액 환산용)
-	FinalDecision  string  `json:"final_decision,omitempty"` // approve | reject | sell | hold | expired | mechanical
-	ResultPnL      float64 `json:"result_pnl,omitempty"`     // 실제 체결 기준 실현손익(원)
-	HasResult      bool    `json:"has_result,omitempty"`
+	Indicators     *Indicators `json:"indicators,omitempty"`
+	EntryID        string      `json:"entry_id,omitempty"`
+	Mode           string      `json:"mode,omitempty"`
+	ID             string      `json:"id"`
+	Date           string      `json:"date"`
+	Symbol         string      `json:"symbol"`
+	Name           string      `json:"name"`
+	Side           string      `json:"side"` // "BUY" | "SELL"
+	SignalPrice    float64     `json:"signal_price"`
+	Momentum       float64     `json:"momentum,omitempty"`
+	Avg30          float64     `json:"avg30,omitempty"`
+	Avg30Deviation float64     `json:"avg30_deviation,omitempty"`
+	CreatedAt      int64       `json:"created_at"`
+	Outcome        string      `json:"outcome"` // "PENDING" | "TP" | "SL" | "EOD"
+	OutcomePrice   float64     `json:"outcome_price,omitempty"`
+	OutcomeTime    int64       `json:"outcome_time,omitempty"`
+	OutcomeRate    float64     `json:"outcome_rate,omitempty"`
+	MaxFavRate     float64     `json:"max_fav_rate,omitempty"`
+	MaxAdvRate     float64     `json:"max_adv_rate,omitempty"`
+	QtyEst         int64       `json:"qty_est,omitempty"`        // 시그널 기준 추정 수량(금액 환산용)
+	FinalDecision  string      `json:"final_decision,omitempty"` // approve | reject | sell | hold | expired | mechanical
+	ResultPnL      float64     `json:"result_pnl,omitempty"`     // 실제 체결 기준 실현손익(원)
+	HasResult      bool        `json:"has_result,omitempty"`
 }
 
 // ModelJudgment는 각 AI 모델(muse, gpt, luna, terra 등)이 특정 신호에 대해 내린 판정 기록입니다.
 type ModelJudgment struct {
-	ID          string  `json:"id"`
-	DecisionID  string  `json:"decisionId"`
-	Model       string  `json:"model"`
-	Action      string  `json:"action"` // "approve" | "reject" | "hold" | "sell"
-	Reason      string  `json:"reason,omitempty"`
-	Symbol      string  `json:"symbol,omitempty"`
-	Applied     bool    `json:"applied"`
-	ReceivedAt  int64   `json:"received_at"`
-	Side        string  `json:"side,omitempty"`         // BUY | SELL
-	SignalPrice float64 `json:"signal_price,omitempty"` // 판단 시점 시그널 금액
-	Qty         int64   `json:"qty,omitempty"`
+	Indicators  *Indicators `json:"indicators,omitempty"`
+	ID          string      `json:"id"`
+	DecisionID  string      `json:"decisionId"`
+	Model       string      `json:"model"`
+	Action      string      `json:"action"` // "approve" | "reject" | "hold" | "sell"
+	Reason      string      `json:"reason,omitempty"`
+	Symbol      string      `json:"symbol,omitempty"`
+	Applied     bool        `json:"applied"`
+	ReceivedAt  int64       `json:"received_at"`
+	Side        string      `json:"side,omitempty"`         // BUY | SELL
+	SignalPrice float64     `json:"signal_price,omitempty"` // 판단 시점 시그널 금액
+	Qty         int64       `json:"qty,omitempty"`
 }
 
 // TradeRecord는 매수부터 매도(또는 보유 중)까지의 개별 거래 이력입니다.
 type TradeRecord struct {
+	EntryID    string  `json:"entry_id,omitempty"`
+	MFE        float64 `json:"mfe"`
+	MAE        float64 `json:"mae"`
+	Tracked    bool    `json:"tracked,omitempty"`
 	ID         string  `json:"id"`
 	Date       string  `json:"date"`
 	Symbol     string  `json:"symbol"`
@@ -434,8 +447,9 @@ type tokenCache struct {
 
 // store는 데이터 파일 접근을 직렬화합니다.
 type store struct {
-	dir string
-	mu  sync.Mutex
+	quant sync.Map
+	dir   string
+	mu    sync.Mutex
 }
 
 func newStore(dir string) (*store, error) {

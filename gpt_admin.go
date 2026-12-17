@@ -46,6 +46,9 @@ func (s *store) gptAdmin(f url.Values) string {
 	c := s.gptSettings()
 	switch action {
 	case "save":
+		if c.internal() && f.Get("gpt_mode") != "internal" && f.Get("gpt_mode") != "paused" {
+			return "이전 설정 화면입니다. 새로고침 후 다시 저장하세요."
+		}
 		if key := strings.TrimSpace(f.Get("gpt_key")); key != "" {
 			if !strings.HasPrefix(key, "sk-") || len(key) > 1024 || strings.ContainsAny(key, " \t\r\n") {
 				return "API 키 형식을 확인하세요."
@@ -53,6 +56,10 @@ func (s *store) gptAdmin(f url.Values) string {
 			c.Key = key
 		}
 		options := c.choices()
+		c.MorningModel = f.Get("morning_model")
+		if c.MorningModel != "" && (!slices.Contains(modelPresets, c.MorningModel) || c.Key == "") {
+			return "오전 검토에 사용할 등록된 모델과 키를 확인하세요."
+		}
 		c.Model = f.Get("gpt_model")
 		c.BackupModel = f.Get("backup_model")
 		c.FinalModel = f.Get("final_model")
@@ -76,10 +83,19 @@ func (s *store) gptAdmin(f url.Values) string {
 		}
 		c.Mode = f.Get("gpt_mode")
 		wait, err := strconv.Atoi(f.Get("gpt_wait"))
-		if err != nil || wait < 60 || wait > 900 || (!c.backup() && !c.twoStage() && c.Mode != "compare" && c.Mode != "off") {
+		if err != nil || wait < 60 || wait > 900 || (!c.internal() && !c.backup() && !c.twoStage() && c.Mode != "compare" && c.Mode != "off") {
 			return "모델, 작동 방식과 대기 시간(60~900초)을 확인하세요."
 		}
-		if c.Mode != "off" && c.Key == "" {
+		if c.internal() {
+			if c.Model == "muse" || c.BackupModel == "muse" || c.Model == c.BackupModel {
+				return "주도 모델과 백업 모델은 서로 다른 GPT로 지정하세요."
+			}
+			c.CompareModels = slices.DeleteFunc(c.CompareModels, func(id string) bool { return id == c.BackupModel })
+			if c.BackupModel != "" && wait > 480 {
+				return "매도 검토 만료 전 백업 적용을 위해 480초 이하로 설정하세요."
+			}
+		}
+		if c.Mode != "off" && c.Mode != "paused" && c.Key == "" {
 			return "GPT 키가 필요합니다."
 		}
 		c.Wait = wait
@@ -87,9 +103,17 @@ func (s *store) gptAdmin(f url.Values) string {
 			c.Wait = max(360, c.Wait)
 		}
 	case "delete":
+		c.MorningModel = ""
 		c.Key = ""
-		c.Mode = "off"
+		if c.internal() {
+			c.Mode = "paused"
+		} else {
+			c.Mode = "off"
+		}
 	case "approve", "reject":
+		if c.internal() {
+			return s.confirmRole(c, f)
+		}
 		st := s.loadState()
 		p := st.PendingDecision
 		cfg := s.loadConfig()
@@ -152,28 +176,32 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 	ids := c.choices()
 	var b strings.Builder
 	fmt.Fprintf(&b, `<section class="card ai">
- <div class="card-head"><h2 class="card-title">GPT 비교 및 백업</h2><span class="ai-badge">%s</span></div>
+ <div class="card-head"><h2 class="card-title">장중 주도 · 백업 · 참고 모델</h2><span class="ai-badge">%s</span></div>
  <form method="post" id="ai-settings">%s
  <div class="ai-grid">
  <label class="field">OpenAI API 키<input type="password" name="gpt_key" autocomplete="new-password" placeholder="변경할 때만 입력"></label>
  <label class="field">작동 방식<select name="gpt_mode">`, status, csrf)
-	for _, opt := range [][2]string{{"off", "꺼짐 · Muse만"}, {"staged", "2단계 판단 · Muse 필수"}, {"both", "2단계 판단 + 무응답 백업"}, {"compare", "1차 비교만 · Muse 결정"}, {"backup", "Muse 무응답 시 백업만"}} {
+	opts := [][2]string{{"internal", "내부 GPT 주도 · Muse 참고 전용"}, {"paused", "AI 판단 중지 · Muse 참고 전용"}}
+	if !c.internal() {
+		opts = append(opts, [2]string{c.Mode, "기존 Muse 설정 유지 (" + c.Mode + ")"})
+	}
+	for _, opt := range opts {
 		selected := ""
 		if opt[0] == c.Mode {
 			selected = " selected"
 		}
-		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, opt[0], selected, opt[1])
+		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, h(opt[0]), selected, h(opt[1]))
 	}
 	fmt.Fprintf(&b, `</select></label>
- <label class="field">Muse 대기 시간 (초)<input type="number" required min="60" max="900" name="gpt_wait" value="%d"></label>
+ <label class="field">주도 모델 무응답 대기 · 백업 시 60~480 (초)<input type="number" required min="60" max="900" name="gpt_wait" value="%d"></label>
  </div>
  <div class="ai-block">
  <div class="ai-grid">
- <label class="field">장중 시그널 평가<select name="gpt_model">%s</select></label>
- <label class="field">Muse 무응답 백업<select name="backup_model"><option value="">장중 평가 모델과 동일</option>%s</select></label>
- <label class="field">Muse 검토 후 최종 판단<select name="final_model"><option value="">장중 평가 모델과 동일</option>%s</select></label>
+ <label class="field">주도 모델<select name="gpt_model">%s</select></label>
+ <label class="field">백업 모델<select name="backup_model"><option value="">사용 안 함</option>%s</select></label>
+ <label class="field" id="legacy-final">기존 Muse 검토 후 최종 판단<select name="final_model"><option value="">장중 평가 모델과 동일</option>%s</select></label>
  </div>
- <fieldset><legend>장중 추가 비교 모델 · 최대 2개</legend><div class="ai-picks">`, c.Wait, modelOptions(ids, c.Model), modelOptions(ids, c.BackupModel), modelOptions(ids, c.FinalModel))
+ <fieldset><legend>참고 모델 · Muse 고정 + GPT 최대 2개</legend><div class="ai-picks">`, c.Wait, modelOptions(ids, c.Model), modelOptions(ids, c.BackupModel), modelOptions(ids, c.FinalModel))
 	for _, id := range ids {
 		checked := ""
 		if slices.Contains(c.CompareModels, id) {
@@ -181,38 +209,43 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 		}
 		fmt.Fprintf(&b, `<label><input type="checkbox" name="compare_model" value="%s"%s>%s</label>`, h(id), checked, h(id))
 	}
-	b.WriteString(`</div></fieldset>
+	fmt.Fprintf(&b, `</div></fieldset><label class="field">평일 오전 8시 후보 보고서 · 별도 유료 웹 검색<select name="morning_model"><option value="">사용 안 함</option>%s</select></label>
+ <p class="card-sub">장중 GPT 설정·거래 모드와 별도로 동작합니다. 유효한 Muse 후보와 관심종목의 코드·이름을 전송합니다. 휴장일도 평일이면 실행하며 매수 후보를 자동 변경하지 않습니다.</p>`, modelOptions(modelPresets, c.MorningModel))
+	b.WriteString(`
  <p id="ai-count" class="card-sub" aria-live="polite">모델별로 API 요금이 발생하며 같은 모델은 한 번만 호출합니다.</p>
  </div><div class="ai-actions"><button class="primary" name="gpt_action" value="save">GPT 설정 저장</button><span class="card-sub">저장하면 이전 신호의 GPT 의견은 백업에 사용할 수 없습니다.</span></div></form>`)
 	fmt.Fprintf(&b, `<form method="post" class="ai-block ai-tools">%s
  <label class="field">연결 테스트 모델<select name="test_model">%s</select></label>
  <button name="gpt_action" value="test">저장된 키 테스트 · 유료</button>
  <button class="danger" name="gpt_action" value="delete" onclick="return confirm('GPT 키를 삭제하고 기능을 끌까요?')">키 삭제</button></form>
- <p class="ai-note">기계적 진입을 끄세요. 2단계 판단은 신호 발생 시 1차 평가 후 Muse 검토가 오면 최종 모델을 호출합니다. Muse 거절은 진입을 차단합니다. 실거래는 관리자 승인도 필요합니다. 2단계 무응답 백업은 최소 360초 후 적용합니다.</p>
+ <p class="ai-note">기계적 진입을 끄세요. 내부 GPT 모드는 매수·매도·정기 검토에 적용합니다. 오류·판단 유보 시 백업을 바로 사용하고 무응답 시 설정 시간까지 기다립니다. 실거래 GPT 매수·매도는 새로고침 후 직접 승인하세요. 손절과 강제 청산은 유지됩니다.</p>
  <script>
  (()=>{
  const f=document.getElementById('ai-settings'), field=n=>f.elements.namedItem(n).value;
  function update(){
  const mode=field('gpt_mode'),main=field('gpt_model'),backup=field('backup_model')||main;
- const staged=mode==='both'||mode==='staged',comparison=staged||mode==='compare';
+ const internal=mode==='internal',staged=mode==='both'||mode==='staged',comparison=internal||staged||mode==='compare';
  const models=new Set(comparison?[main]:[]);
  const boxes=Array.from(f.querySelectorAll('[name=compare_model]'));
  for(const box of boxes){
- if(box.value===main)box.checked=false;
- box.disabled=box.value===main;
+ box.disabled=box.value===main||(internal&&box.value===backup);
+ if(box.disabled)box.checked=false;
  if(comparison&&box.checked)models.add(box.value);
  }
- if(mode==='both'||mode==='backup')models.add(backup);
+ if(internal||mode==='both'||mode==='backup')models.add(backup);
  const count=boxes.filter(x=>x.checked).length;
  const msg=count>2?'추가 모델을 2개까지만 선택하세요.':mode==='off'?'GPT 호출이 꺼져 있습니다.':(mode==='backup'?'Muse 무응답 시 ':'신호 발생 즉시 ')+models.size+'개 모델 호출 · 같은 모델은 한 번만 호출합니다.';
- document.getElementById('ai-count').textContent=staged&&count<=2?'신호당 1차 '+models.size+'회 + Muse 응답 후 최종 1회 · 각 호출에 요금이 발생합니다.':msg;
+ document.getElementById('legacy-final').style.display=internal||mode==='paused'?'none':'';
+ document.getElementById('ai-count').textContent=mode==='paused'?'장중 GPT 호출 중지':internal?'신호당 '+models.size+'개 GPT 병렬 호출 · 백업과 참고 모델도 과금됩니다.':msg;
  f.querySelector('button').disabled=count>2;
  }
  f.addEventListener('change',update);update();
  })();
  </script>`, csrf, modelOptions(ids, c.Model))
 	rows := s.comparisons()
-	if p != nil {
+	if c.internal() {
+		b.WriteString(s.roleForms(csrf, c, rows))
+	} else if p != nil {
 		r := rows.find(p.ID)
 		if c.manualFinal(p, r, time.Now().Unix()) && r.Human == "" {
 			fmt.Fprintf(&b, `<form class="warn" method="post">%s<input type="hidden" name="review_stage" value="final"><input type="hidden" name="signal" value="%s"><strong>최종 검토 · %s · 신호가 %s원 · 예상 %d주</strong><p>Muse 승인 · %s</p><p>%s 승인 · %s</p><div class="btn-row"><button name="gpt_action" value="approve" onclick="return confirm('실거래 진입을 승인할까요?')">실거래 매수 승인</button><button name="gpt_action" value="reject">진입 거절</button></div></form>`, csrf, h(p.ID), h(s.symbolLabel(p.Symbol)), fmtNum(p.Price), p.QtyEst, h(r.MuseReason), h(r.Final.Model), h(r.Final.Reason))

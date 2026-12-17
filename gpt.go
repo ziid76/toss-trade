@@ -13,6 +13,7 @@ import (
 )
 
 type gptSettings struct {
+	MorningModel               string
 	FinalModel                 string
 	Key, Model, Mode, Revision string
 	BackupModel                string
@@ -34,16 +35,18 @@ func (c gptSettings) backupModel() string {
 	return c.Model
 }
 
-// The first result is the only one eligible for backup. No voting or failover
-// between models, even if an observer finishes earlier.
-// 매수·매도 신호가 발생하면 설정된 GPT 모델들을 1차 판단에 모두 호출합니다.
-// 최종 결정은 Muse(주모델) 검토가 내리고, GPT 결과는 기록·비교용입니다.
-// (백업 모드에서 Muse 판단이 없을 때만 기존 백업 규칙이 적용됩니다.)
+// Internal mode runs the primary first in the list. All requests run concurrently.
 func (c gptSettings) reviewModels() []string {
-	if c.Mode == "off" || c.Mode == "" {
+	if c.Mode == "off" || c.Mode == "" || c.Mode == "paused" {
 		return nil
 	}
 	var ids []string
+	if c.internal() {
+		ids = append(ids, c.Model)
+		if c.BackupModel != "" && c.BackupModel != c.Model {
+			ids = append(ids, c.BackupModel)
+		}
+	}
 	if c.backup() {
 		ids = append(ids, c.backupModel())
 	}
@@ -70,6 +73,8 @@ type modelReview struct {
 	opinion
 }
 type comparison struct {
+	Leader                                        string `json:",omitempty"`
+	PrimaryAt                                     int64  `json:",omitempty"`
 	Name, MuseReason, FinalModel                  string
 	QtyEst, MuseAt, FinalStarted, FinalAt         int64
 	Final                                         *modelReview  `json:",omitempty"`
@@ -136,6 +141,12 @@ func (u *tokenUsage) label() string {
 	return label
 }
 
+// pctString은 비율(0.0241)을 퍼센트 문자열("+2.41%")로 바꿉니다.
+func pctString(ratio float64) string { return fmt.Sprintf("%+.2f%%", ratio*100) }
+
+// pctValueString은 이미 퍼센트 단위인 값(2.41)을 "+2.41%"로 표기합니다.
+func pctValueString(pct float64) string { return fmt.Sprintf("%+.2f%%", pct) }
+
 func askGPT(client *http.Client, c gptSettings, p PendingDecision) (opinion, *tokenUsage) {
 	return requestOpinion(client, c, p, nil)
 }
@@ -145,15 +156,17 @@ func requestOpinion(client *http.Client, c gptSettings, p PendingDecision, revie
 	if p.Price <= 0 || p.Avg30 <= 0 || math.IsInf(p.Avg30, 0) {
 		return opinion{"error", "시세 데이터 오류"}, nil
 	}
-	// Round only the model input. Order checks continue using the original quotes.
-	pct := func(ratio float64) float64 { return math.Round(ratio*100000) / 1000 }
-	values := map[string]float64{"momentum_pct": pct(p.Momentum), "vs_avg30_pct": pct(p.Price/p.Avg30 - 1)}
+	// 모델 입력은 단위를 붙인 문자열로 보냅니다. 숫자만 보내면 모델이
+	// 2.92를 29.2%로 잘못 읽는 사례가 있었습니다(2026-12-17).
+	values := map[string]string{"momentum_pct": pctString(p.Momentum), "vs_avg30_pct": pctString(p.Price/p.Avg30 - 1)}
+	if p.Indicators != nil {
+		p.Indicators.addRatios(values)
+	}
 	if p.IndexFetchedAt > 0 {
-		round := func(x float64) float64 { return math.Round(x*1000) / 1000 }
-		values["index_pct"] = round(p.IndexChangeRate)
-		values["index_recovery_pp"] = round(p.IndexRecoveryPP)
+		values["index_pct"] = pctValueString(p.IndexChangeRate)
+		values["index_recovery_pp"] = fmt.Sprintf("%+.2f%%p", p.IndexRecoveryPP)
 		if p.IndexTrend15m != nil {
-			values["index_15m_pct"] = round(*p.IndexTrend15m)
+			values["index_15m_pct"] = pctValueString(*p.IndexTrend15m)
 		}
 	}
 	input, err := json.Marshal(values)
@@ -163,7 +176,7 @@ func requestOpinion(client *http.Client, c gptSettings, p PendingDecision, revie
 	schema := json.RawMessage(`{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","reject","abstain"]},"reason":{"type":"string"}},"required":["verdict","reason"],"additionalProperties":false}`)
 	payload := map[string]any{
 		"model": c.Model, "store": false, "max_output_tokens": 400,
-		"instructions": "종목 모멘텀·30분 평균 대비 등락률과 제공된 지수 등락률·저점 회복폭(%p)·15분 변화율을 함께 평가. 누락값은 추측하지 않는다. 추세 지속 우세 approve, 위험 우세 reject, 근거 부족 abstain. 이유는 한국어 한 문장.",
+		"instructions": "종목 모멘텀·30분 평균 대비 등락률과 제공된 지수 등락률·저점 회복폭(%p)·15분 변화율을 함께 평가. 모든 수치는 표기된 % 단위 그대로다. 예를 들어 +2.92%는 2.92%이며 29.2%가 아니다. 누락값은 추측하지 않는다. 추세 지속 우세 approve, 위험 우세 reject, 근거 부족 abstain. 이유는 한국어 한 문장.",
 		"input":        string(input), "text": map[string]any{"format": map[string]any{"name": "review", "type": "json_schema", "strict": true, "schema": schema}},
 	}
 	if review != nil {
@@ -251,7 +264,9 @@ func (s *store) startReview(p PendingDecision, now int64) {
 	}
 	pending := opinion{"pending", "분석 중"}
 	entry := comparison{ID: p.ID, Symbol: p.Symbol, Name: p.Name, QtyEst: p.QtyEst, SignalPrice: p.Price, Created: p.CreatedAt, Mode: p.Mode, Model: models[0], Revision: c.Revision, Side: "BUY", opinion: pending}
-	if p.TwoStage {
+	if c.internal() {
+		entry.BackupModel = c.BackupModel
+	} else if p.TwoStage {
 		entry.FinalModel = c.finalModel()
 	}
 	if c.backup() {
@@ -274,6 +289,7 @@ func (s *store) startReview(p PendingDecision, now int64) {
 
 func (s *store) runReview(client *http.Client, c gptSettings, p PendingDecision) {
 	result, usage := askGPT(client, c, p)
+	stamp := s.stamp(c.Model, p.Symbol)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows := s.comparisons()
@@ -282,6 +298,7 @@ func (s *store) runReview(client *http.Client, c gptSettings, p PendingDecision)
 			result = opinion{"error", "설정 변경으로 취소"}
 		}
 		if row.Model == c.Model {
+			row.PrimaryAt = stamp.at
 			row.opinion = result
 			row.Usage = usage
 		} else {
@@ -294,8 +311,8 @@ func (s *store) runReview(client *http.Client, c gptSettings, p PendingDecision)
 			}
 		}
 		if s.saveComparisons(rows) {
-			s.syncJudgmentsFromComparison(row)
-			if p.TwoStage && row.Muse != "" {
+			s.syncJudgmentsFromComparison(row, stamp)
+			if !c.internal() && p.TwoStage && row.Muse != "" {
 				s.triggerFinal(p)
 			}
 		}

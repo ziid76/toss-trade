@@ -191,6 +191,11 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			partialPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("partial_take_profit_pct")), 64)
 			trailActPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("trailing_activation_pct")), 64)
 			trailDropPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("trailing_drop_pct")), 64)
+			period, err := strconv.Atoi(form.Get("periodic_minutes"))
+			if err != nil || period != 0 && (period < 5 || period > 120) {
+				message = "정기 검토는 0 또는 5~120분을 입력하세요."
+				break
+			}
 			stopCoolMin, _ := strconv.Atoi(strings.TrimSpace(form.Get("stop_loss_cooldown_min")))
 			stopReentry, _ := strconv.Atoi(strings.TrimSpace(form.Get("stop_loss_reentry_limit")))
 			devCapPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("avg30_deviation_cap_pct")), 64)
@@ -204,7 +209,8 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				RequireMuse:  !form.Has("mechanical_entry"),
 				PrimaryModel: cfg.settings().PrimaryModel,
 				// 매도 방식(전량거래/부분거래/트레일링)과 파라미터. sell_mode.go 참조.
-				SellMode:              form.Get("sell_mode"),
+				SellMode:        form.Get("sell_mode"),
+				PeriodicMinutes: &period, PeriodicLive: form.Has("periodic_live"),
 				PartialTakeProfitPct:  partialPct,
 				TrailingActivationPct: trailActPct,
 				TrailingDropPct:       trailDropPct,
@@ -490,6 +496,12 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 		set := cfg.settings()
 		st := s.store.loadState()
 		modeText := "꺼짐"
+		if roles := s.store.gptSettings(); roles.internal() {
+			set.PrimaryModel = roles.Model
+			if roles.Mode == "paused" {
+				set.PrimaryModel = "중지"
+			}
+		}
 		if set.Mode == "paper" {
 			modeText = "모의투자"
 		} else if set.Mode == "live" {
@@ -660,6 +672,9 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
     신호가 ` + fmtNum(pd.Price) + `원,
     ` + time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05") + ` 만료</div>`)
 		}
+		if ps := st.PendingSell; ps != nil && ps.Reason == periodicReason {
+			fmt.Fprintf(&b, `<div class="ai-note">정기 보유 검토 · %s<br>%s<br>%s 만료 · 무응답 시 보유 유지</div>`, h(s.store.symbolLabel(ps.Symbol)), h(ps.Detail), time.Unix(ps.ExpiresAt, 0).In(kst).Format("15:04:05"))
+		}
 		if st.Pending != nil {
 			b.WriteString(`<div class="msg" style="margin-top:12px;margin-bottom:0">진행 중 주문: ` + h(st.Pending.Side) + ` ` +
 				h(s.store.symbolLabel(st.Pending.Symbol)) + ` ` +
@@ -669,6 +684,8 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
   </div>
 
   ` + s.store.gptPanel(csrf, st.PendingDecision) + `
+  ` + s.store.quantPanel() + `
+  ` + s.store.morningPanel() + `
   <section class="card">
     <div class="card-head">
       <h2 class="card-title">자동매매 엔진 설정</h2>
@@ -703,8 +720,11 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
       </div>
 
       <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
-        Muse 판단 없이 기계적 진입 (체크하지 않으면 진입 신호 시 Muse 승인을 최대 20분 기다리고, 승인 없으면 진입하지 않습니다)</label>
+        AI 판단 없이 기계적 진입 (주도 모델을 사용하려면 체크 해제)</label>
 
+      <label class="field">정기 보유 검토 간격 (분)<input type="text" inputmode="numeric" name="periodic_minutes" value="` + strconv.Itoa(set.reviewMinutes()) + `"></label>
+      <label class="check"><input type="checkbox" name="periodic_live"` + checked(set.PeriodicLive) + `>실거래에도 정기 검토 적용 · 내부 GPT 매도 의견은 관리자 승인 후 전량 매도</label>
+      <p class="card-sub">0은 끄기, 5~120분 설정 가능. 기본 모의투자 15분. 기계적 진입을 끄면 가격과 무관하게 보유를 검토합니다. GPT 사용 시 모델별 비용이 발생합니다. 10분 무응답 시 보유를 유지합니다.</p>
       <label class="field">매도 방식 (현재 적용 중: ` + h(sellModeLabel(set.SellMode)) + `)</label>
       <div class="radio-row">
         <label class="radio-pill"><input type="radio" name="sell_mode" value="full"` + checked(set.SellMode == sellModeFull) + `> 전량거래</label>
@@ -752,7 +772,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
         </div>
       </div>
 
-      <label class="field">참고용 종목 코드 (진입 후보는 Muse 후보 목록만 사용)</label>
+      <label class="field">오전 보고서 관심종목 코드 (진입 후보는 Muse 후보 목록만 사용)</label>
       <textarea name="universe" rows="2">` + h(strings.Join(set.Universe, ", ")) + `</textarea>
 
       <div class="btn-row">

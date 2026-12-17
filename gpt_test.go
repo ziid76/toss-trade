@@ -114,7 +114,7 @@ func TestMultiModelReview(t *testing.T) {
 	defer func() { gptHTTP = old }()
 	gptHTTP = &http.Client{Transport: mockGPT(func(req *http.Request) (*http.Response, error) {
 		var data struct{ Model, Input string }
-		if json.NewDecoder(req.Body).Decode(&data) != nil || data.Input != `{"momentum_pct":1,"vs_avg30_pct":1}` {
+		if json.NewDecoder(req.Body).Decode(&data) != nil || data.Input != `{"momentum_pct":"+1.00%","vs_avg30_pct":"+1.00%"}` {
 			t.Error("unexpected input")
 		}
 		verdict := "approve"
@@ -167,7 +167,7 @@ func TestGPTResponses(t *testing.T) {
 				t.Fatal("request")
 			}
 			var body struct{ Input string }
-			if json.Unmarshal(data, &body) != nil || body.Input != `{"momentum_pct":1.429,"vs_avg30_pct":1.424}` {
+			if json.Unmarshal(data, &body) != nil || body.Input != `{"momentum_pct":"+1.43%","vs_avg30_pct":"+1.42%"}` {
 				t.Fatal(body.Input)
 			}
 			value, _ := json.Marshal(opinion{tc.verdict, "근거"})

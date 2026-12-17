@@ -151,7 +151,7 @@ func TestIndexSignalInterfaces(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := asMap(decodeJSON(t, body.Input))
-		if toString(m["index_15m_pct"]) != "0.326" || toString(m["index_pct"]) != "-3.4" || toString(m["index_recovery_pp"]) != "1.1" || len(m) != 5 {
+		if toString(m["index_15m_pct"]) != "+0.33%" || toString(m["index_pct"]) != "-3.40%" || toString(m["index_recovery_pp"]) != "+1.10%p" || len(m) != 5 {
 			t.Fatal(m)
 		}
 		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(""))}, nil

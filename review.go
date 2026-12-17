@@ -5,6 +5,12 @@ import "time"
 func (s *store) signalProgress(p *PendingDecision) string {
 	// GPT 모델들이 1차 판단을 기록하고, 최종 결정은 Muse(주모델) 검토가 내립니다.
 	r := s.comparisons().find(p.ID)
+	if c := s.gptSettings(); c.internal() {
+		if r != nil && p.Mode == "live" && r.Human == "" && c.pick(r, time.Now().Unix()).Verdict == "approve" {
+			return "GPT 매수 의견 · 관리자 승인 대기"
+		}
+		return "GPT 주도 모델 판단 대기"
+	}
 	if r == nil {
 		return "GPT 1차 판단·Muse 검토 대기"
 	}
@@ -99,9 +105,11 @@ func (s *store) triggerFinal(p PendingDecision) {
 		return
 	}
 	c.Model = r.FinalModel
+	p.Indicators = s.latestIndicators(p.Symbol, now)
 	client := gptHTTP
 	go func(snapshot comparison) {
 		verdict, usage := requestOpinion(client, c, p, &snapshot)
+		stamp := s.stamp(c.Model+"(최종)", p.Symbol)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		history := s.comparisons()
@@ -115,7 +123,7 @@ func (s *store) triggerFinal(p PendingDecision) {
 		}
 		row.Final.opinion, row.Final.Usage = verdict, usage
 		if s.saveComparisons(history) {
-			s.syncJudgmentsFromComparison(row)
+			s.syncJudgmentsFromComparison(row, stamp)
 		}
 	}(*r)
 }
@@ -129,6 +137,9 @@ func (c gptSettings) manualFinal(p *PendingDecision, r *comparison, now int64) b
 // 모드 규칙(설정 시)만 적용되고, 그 외에는 만료까지 대기합니다.
 func (s *store) reviewAction(p *PendingDecision, now int64) string {
 	c := s.gptSettings()
+	if c.internal() {
+		return s.internalBuy(c, p, now)
+	}
 	rows := s.comparisons()
 	r := rows.find(p.ID)
 	if r == nil || r.ID != p.ID || r.Symbol != p.Symbol || now >= p.ExpiresAt || r.Used != "" {

@@ -207,6 +207,9 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 	if cfg != nil {
 		primaryModel = cfg.settings().PrimaryModel
 	}
+	if c := s.store.gptSettings(); c.internal() {
+		primaryModel = c.Model
+	}
 	names := s.store.candidateNames()
 	// 거래 기록의 종목명도 이름 보완에 사용합니다(구버전 비교 기록 대응).
 	for _, tr := range s.store.loadTrades() {
@@ -729,16 +732,7 @@ func (s *server) handleBacktest(w http.ResponseWriter, r *http.Request) {
 			message = "요청이 만료됐습니다. 페이지를 새로고침한 뒤 다시 시도하세요."
 		} else if (loggedIn || proxyAuth) && r.PostForm.Has("set_primary") {
 			model := normalizeModelName(r.PostForm.Get("primary_model"))
-			set := cfg.settings()
-			set.PrimaryModel = model
-			cfg.Trading = normalizeTrading(set)
-			cfg.TradingSet = true
-			if s.store.saveConfig(cfg) == nil {
-				s.store.engineLog("주모델 변경: " + cfg.Trading.PrimaryModel)
-				message = "주모델을 '" + cfg.Trading.PrimaryModel + "'(으)로 지정했습니다. 이제 이 모델의 판정이 실거래/모의거래를 주도합니다."
-			} else {
-				message = "설정을 저장하지 못했습니다."
-			}
+			message = s.store.changePrimary(model, loggedIn && s.validCSRF(r, sessionToken))
 		}
 		if v, err := strconv.ParseFloat(r.PostForm.Get("tp"), 64); err == nil && v > 0 && v <= 20 {
 			tpPct = v
@@ -936,6 +930,7 @@ document.getElementById('simMeta').textContent = '시그널 ' + REPORT.signalsCo
 document.getElementById('usageMeta').textContent = REPORT.usageSummary || '';
 
 function selectForm(model) {
+  if(model==='muse'||model.startsWith('external/')) return '<span class="card-sub">참고 모델</span>';
   return '<form method="post" style="display:inline">' +
     '<input type="hidden" name="csrf" value="' + esc(CSRF) + '">' +
     '<input type="hidden" name="primary_model" value="' + esc(model) + '">' +

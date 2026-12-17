@@ -16,8 +16,10 @@ import (
 )
 
 type engine struct {
-	store *store
-	toss  *tossClient
+	quantMu sync.Mutex
+	volumes sync.Map
+	store   *store
+	toss    *tossClient
 	// 틱 중복 실행 방지 (PHP flock 대응)
 	tickMu sync.Mutex
 }
@@ -31,6 +33,10 @@ func (e *engine) label(symbol string) string {
 func (e *engine) processDecisionFile(st *State) {
 	d := e.store.loadDecision()
 	if d == nil {
+		return
+	}
+	if e.store.gptSettings().internal() {
+		e.store.clearDecision()
 		return
 	}
 	if d.DecisionID != "" && d.DecisionID == st.LastDecisionID {
@@ -81,10 +87,15 @@ func (e *engine) processDecisionFile(st *State) {
 		}
 	case "sell":
 		if ps := st.PendingSell; ps != nil && d.DecisionID == ps.ID {
+			if ps.Reason == periodicReason && time.Now().Unix() >= ps.ExpiresAt {
+				break
+			}
 			ps.MuseAction, ps.MuseReason = "sell", d.Reason
 			e.store.upsertModelJudgment(ps.ID, "muse", "sell", d.Reason, ps.Symbol, "SELL", ps.Price, ps.Qty, true)
 			e.store.updateSignalResult(ps.ID, "sell", 0, false)
 			e.log("Muse 매도 검토 수신: 매도 " + e.label(ps.Symbol) + " - " + d.Reason)
+		} else if strings.HasPrefix(d.DecisionID, "sell") {
+			e.log("종료된 매도 검토 응답 무시: " + d.DecisionID)
 		} else if pos := st.positions(); len(pos) > 0 {
 			st.ForceClose = true
 			labels := make([]string, 0, len(pos))
@@ -158,6 +169,7 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 	trades := e.store.loadTrades()
 	names := e.store.candidateNames()
 	trades = append(trades, &TradeRecord{
+		EntryID: st.findPosition(symbol).SignalID, Tracked: true,
 		ID:         "tr" + now.In(kst).Format("060102150405") + randomHex(3),
 		Date:       today,
 		Symbol:     symbol,
@@ -187,6 +199,7 @@ func (e *engine) closeOpenTrades(symbol, reason string, filledQty int64, avgPric
 			continue
 		}
 		changed = true
+		tr.observe(avgPrice)
 		if remain >= tr.Qty {
 			sellQty := tr.Qty
 			ratio := float64(sellQty) / float64(filledQty)
@@ -220,6 +233,7 @@ func (e *engine) closeOpenTrades(symbol, reason string, filledQty int64, avgPric
 				retRate = pnl / cost
 			}
 			closed := &TradeRecord{
+				EntryID: tr.EntryID, MFE: tr.MFE, MAE: tr.MAE, Tracked: tr.Tracked,
 				ID:         tr.ID + "-p" + randomHex(2),
 				Date:       tr.Date,
 				Symbol:     tr.Symbol,
@@ -417,6 +431,7 @@ func (e *engine) tick(source string) string {
 	res := e.tickLocked(source)
 	if cfg := e.store.loadConfig(); cfg != nil && cfg.ClientID != "" && cfg.ClientSecret != "" {
 		st := e.store.loadState()
+		e.refreshSamples(cfg, st)
 		if st.LastTickResult != res {
 			st.LastTickResult = res
 			e.store.saveState(st)
@@ -427,6 +442,9 @@ func (e *engine) tick(source string) string {
 
 func (e *engine) tickLocked(source string) string {
 	cfg := e.store.loadConfig()
+	if cfg != nil && source == "scheduler" {
+		e.store.scheduleMorning(cfg.settings(), time.Now().In(kst))
+	}
 	if cfg == nil || cfg.ClientID == "" || cfg.ClientSecret == "" {
 		return "키가 등록되지 않았습니다."
 	}
@@ -528,6 +546,9 @@ func (e *engine) tickLocked(source string) string {
 		addSymbol(st.PendingDecision.Symbol)
 	}
 	prices, times := e.fetchPrices(cfg, symbols)
+	if len(st.positions()) > 0 {
+		e.store.observeTrades(prices)
+	}
 	e.store.markReviews(prices, nowUnix)
 	e.updatePendingSignals(prices, today, hm, nowUnix)
 	if len(symbols) > 0 && len(prices) == 0 {
@@ -567,6 +588,10 @@ func (e *engine) tickLocked(source string) string {
 		var closePrice, closeRate float64
 		var closeQty int64
 		closeReason, closeDetail := "", ""
+		if ps := st.PendingSell; ps != nil && ps.Reason != periodicReason && nowUnix >= ps.ExpiresAt && e.store.gptSettings().internal() {
+			e.store.updateSignalResult(ps.ID, "expired", 0, false)
+			st.PendingSell = nil
+		}
 		for _, pos := range st.positions() {
 			price, ok := prices[pos.Symbol]
 			if !ok || price <= 0 {
@@ -595,6 +620,14 @@ func (e *engine) tickLocked(source string) string {
 				closePos, closePrice, closeRate, closeReason = pos, price, rate, reason
 				closeQty, closeDetail = qty, detail
 				break
+			}
+		}
+		if closePos == nil {
+			if p := e.periodicExit(st, set, prices, now); p != nil {
+				closePos, closeQty, closeReason = p, p.Qty, periodicReason
+				closePrice = prices[p.Symbol]
+				closeRate = closePrice/p.EntryPrice - 1
+				closeDetail = st.PendingSell.Detail
 			}
 		}
 		if closePos != nil {
@@ -627,6 +660,9 @@ func (e *engine) tickLocked(source string) string {
 			}
 			heldQty := int64(holdings[pos.Symbol].Qty)
 			if heldQty <= 0 {
+				if ps := st.PendingSell; ps != nil && ps.Symbol == pos.Symbol {
+					e.endPeriodic(st, "cancelled")
+				}
 				e.closeOpenTrades(pos.Symbol, "수동 매도 추정", pos.Qty, price, 0, 0)
 				st.removePosition(pos.Symbol)
 				if len(st.positions()) == 0 {
@@ -762,7 +798,7 @@ func (e *engine) tickLocked(source string) string {
 			return "모드 변경으로 대기 신호 취소"
 		}
 		approved := st.Approved != nil && st.Approved.ID == pd.ID
-		if pd.TwoStage {
+		if pd.TwoStage || e.store.gptSettings().internal() {
 			approved = false
 			switch e.store.reviewAction(pd, nowUnix) {
 			case "approve":
@@ -774,10 +810,10 @@ func (e *engine) tickLocked(source string) string {
 					markIndexWatch(st, pd.Symbol, pd.Market, time.Now())
 				}
 				e.store.saveState(st)
-				return "2단계 검토 종료 · 진입 보류"
+				return "주도 모델 검토 종료 · 진입 보류"
 			default:
 				e.store.saveState(st)
-				return "Muse 또는 GPT 최종 검토·관리자 승인 대기"
+				return e.store.signalProgress(pd)
 			}
 		} else if !approved && set.RequireMuse {
 			e.store.startReview(*pd, nowUnix)
@@ -818,7 +854,7 @@ func (e *engine) tickLocked(source string) string {
 			}
 			drift := (price - pd.Price) / pd.Price
 			if math.Abs(drift) > 0.015 || price < avg30*0.998 {
-				e.log(fmt.Sprintf("Muse 승인 후 재검증 실패로 진입하지 않습니다: %s 신호가 %s원, 현재가 %s원 (%+.2f%%), 30분 평균 %s원",
+				e.log(fmt.Sprintf("승인 후 재검증 실패로 진입하지 않습니다: %s 신호가 %s원, 현재가 %s원 (%+.2f%%), 30분 평균 %s원",
 					e.label(pd.Symbol), fmtNum(pd.Price), fmtNum(price), drift*100, fmtNum(avg30)))
 				st.Cooldown[pd.Symbol] = nowUnix + 600
 				e.store.saveState(st)
@@ -936,7 +972,17 @@ func (e *engine) tickLocked(source string) string {
 
 	names := e.store.candidateNames()
 	sigID := "dec" + now.Format("060102150405") + randomHex(3)
+	metrics := e.store.latestIndicators(best.symbol, time.Now().Unix())
+	if set.RequireMuse && e.quantMu.TryLock() {
+		func() {
+			defer e.quantMu.Unlock()
+			if q := e.sample(cfg, best.symbol); q != nil {
+				metrics = q
+			}
+		}()
+	}
 	e.recordSignal(&SignalRecord{
+		Indicators: metrics, Mode: mode, EntryID: sigID,
 		ID:             sigID,
 		Date:           today,
 		Symbol:         best.symbol,
@@ -954,7 +1000,8 @@ func (e *engine) tickLocked(source string) string {
 	if set.RequireMuse {
 		reviewCfg := e.store.gptSettings()
 		st.PendingDecision = &PendingDecision{
-			// GPT가 설정돼 있으면 1차 판단을 기록하고 Muse 검토를 최종 결정으로 받습니다.
+			Indicators: metrics,
+			// The review revision binds a signal to the model roles in force at creation.
 			TwoStage: reviewCfg.Key != "" && len(reviewCfg.reviewModels()) > 0, ReviewRevision: reviewCfg.Revision,
 			Market: index.Symbol, IndexChangeRate: index.ChangeRate, IndexRecoveryPP: index.RecoveryPP,
 			IndexTrend15m: index.Trend15mRate, IndexFetchedAt: index.FetchedAt,
@@ -970,11 +1017,11 @@ func (e *engine) tickLocked(source string) string {
 			CreatedAt:      nowUnix,
 			ExpiresAt:      nowUnix + decisionWaitSeconds,
 		}
-		e.log("Muse 판단 대기 시작: " + e.label(best.symbol) + " (최대 20분, 승인 없으면 진입하지 않음)")
+		e.log("주도 모델 판단 대기 시작: " + e.label(best.symbol) + " (최대 20분, 승인 없으면 진입하지 않음)")
 		if e.store.saveState(st) == nil {
 			e.store.startReview(*st.PendingDecision, nowUnix)
 		}
-		return "Muse 판단 대기 시작: " + e.label(best.symbol)
+		return "주도 모델 판단 대기 시작: " + e.label(best.symbol)
 	}
 
 	result := e.executeEntry(cfg, st, set, accountSeq, universe, best.symbol, best.price, mode, nowUnix)
@@ -1079,13 +1126,14 @@ func (e *engine) updatePendingSignals(prices map[string]float64, today, hm strin
 		if sig.Outcome != "PENDING" || sig.SignalPrice <= 0 {
 			continue
 		}
+		if sig.Date != today {
+			sig.Outcome = "EOD"
+			sig.OutcomeTime = nowUnix
+			changed = true
+			continue
+		}
 		price, ok := prices[sig.Symbol]
 		if !ok || price <= 0 {
-			if sig.Date != today {
-				sig.Outcome = "EOD"
-				sig.OutcomeTime = nowUnix
-				changed = true
-			}
 			continue
 		}
 		rate := (price - sig.SignalPrice) / sig.SignalPrice
@@ -1110,7 +1158,7 @@ func (e *engine) updatePendingSignals(prices map[string]float64, today, hm strin
 			sig.OutcomeTime = nowUnix
 			sig.OutcomeRate = rate
 			changed = true
-		case sig.Date != today || hm >= forceCloseTime:
+		case hm >= forceCloseTime:
 			sig.Outcome = "EOD"
 			sig.OutcomePrice = price
 			sig.OutcomeTime = nowUnix

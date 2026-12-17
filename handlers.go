@@ -289,7 +289,15 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	if cfg != nil {
 		primaryModel = cfg.settings().PrimaryModel
 	}
-	applied := model == primaryModel
+	roles := s.store.gptSettings()
+	if roles.internal() {
+		primaryModel = roles.Model
+	}
+	applied := !roles.internal() && model == primaryModel
+	if roles.internal() && model != "muse" {
+		// Never allow a proxy submission to replace an internal API model's history.
+		model = "external/" + model
+	}
 
 	st := s.store.loadState()
 	sym := strings.ToUpper(strings.TrimSpace(toString(input["symbol"])))
@@ -307,8 +315,18 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		}
 		signalPrice, qty = st.PendingSell.Price, st.PendingSell.Qty
 	}
+	if roles.internal() {
+		// An observer can reply after the engine has already consumed the signal.
+		for _, sig := range s.store.loadSignals() {
+			if sig.ID == decisionID {
+				sym, side, signalPrice, qty = sig.Symbol, sig.Side, sig.SignalPrice, sig.QtyEst
+				break
+			}
+		}
+	}
 	judgments := s.store.loadModelJudgments()
 	judgments = append(judgments, &ModelJudgment{
+		Indicators:  s.store.latestIndicators(sym, nowUnix),
 		ID:          "mj" + time.Now().In(kst).Format("060102150405") + randomHex(3),
 		DecisionID:  decisionID,
 		Model:       model,
@@ -419,8 +437,10 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	if st.PendingDecision != nil {
 		pd := st.PendingDecision
 		pendingDecision = map[string]interface{}{
-			"twoStage": pd.TwoStage,
-			"market":   pd.Market, "indexChangeRate": pd.IndexChangeRate, "indexRecoveryPP": pd.IndexRecoveryPP,
+			"indicators":       s.store.latestIndicators(pd.Symbol, time.Now().Unix()),
+			"signalIndicators": pd.Indicators,
+			"twoStage":         pd.TwoStage,
+			"market":           pd.Market, "indexChangeRate": pd.IndexChangeRate, "indexRecoveryPP": pd.IndexRecoveryPP,
 			"indexTrend15m": pd.IndexTrend15m, "indexFetchedAt": indexFetchedAtJSON(pd.IndexFetchedAt),
 			"id":       pd.ID,
 			"symbol":   pd.Symbol,
@@ -489,7 +509,8 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	var pendingSell interface{}
 	if ps := st.PendingSell; ps != nil {
 		pendingSell = map[string]interface{}{
-			"id": ps.ID, "symbol": ps.Symbol, "name": names[ps.Symbol],
+			"indicators": s.store.latestIndicators(ps.Symbol, time.Now().Unix()),
+			"id":         ps.ID, "symbol": ps.Symbol, "name": names[ps.Symbol],
 			"price": ps.Price, "entryPrice": ps.EntryPrice, "highPrice": ps.HighPrice,
 			"qty": ps.Qty, "reason": ps.Reason, "detail": ps.Detail, "mode": ps.Mode,
 			"createdAt":   time.Unix(ps.CreatedAt, 0).In(kst).Format(time.RFC3339),
