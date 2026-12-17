@@ -276,8 +276,16 @@ func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64,
 	e.log(fmt.Sprintf("매도 체결(%s): %s %d주 @ %s원, 실현손익 %s원, 오늘 누적 %s원",
 		reason, e.label(pos.Symbol), filledQty, fmtNum(avgPrice), fmtNum(pnl), fmtNum(st.RealizedToday)))
 	if filledQty >= pos.Qty {
-		st.removePosition(pos.Symbol)
-		st.Cooldown[pos.Symbol] = time.Now().Unix() + 600
+		sym := pos.Symbol
+		st.removePosition(sym)
+		st.Cooldown[sym] = time.Now().Unix() + 600
+		if isStopLossReason(reason) {
+			set := defaultTrading()
+			if cfg := e.store.loadConfig(); cfg != nil {
+				set = cfg.settings()
+			}
+			applyStopLossReentryRule(st, sym, set, time.Now().Unix(), e.log, e.label(sym))
+		}
 	} else {
 		pos.Qty -= filledQty
 	}
@@ -437,6 +445,7 @@ func (e *engine) tickLocked(source string) string {
 		st.Date = today
 		st.Snapshots = map[string][][2]float64{}
 		st.TradesToday = 0
+		st.StopLossCount = nil
 		st.RealizedToday = 0
 		st.LastBlock = ""
 		for _, p := range st.positions() {
@@ -838,10 +847,11 @@ func (e *engine) tickLocked(source string) string {
 
 	// 4-2) 신호 계산: 최근 15분 모멘텀 + 30분 평균 위
 	type signal struct {
-		symbol   string
-		price    float64
-		momentum float64
-		avg30    float64
+		symbol    string
+		price     float64
+		momentum  float64
+		avg30     float64
+		deviation float64
 	}
 	var best *signal
 	for _, sym := range universe {
@@ -854,6 +864,9 @@ func (e *engine) tickLocked(source string) string {
 		}
 		if until, exists := st.Cooldown[sym]; exists && until > nowUnix {
 			continue
+		}
+		if stopLossReentryBlocked(st, sym, set) {
+			continue // 손절 후 당일 재진입 한도 초과
 		}
 		var past float64
 		hasPast := false
@@ -880,8 +893,15 @@ func (e *engine) tickLocked(source string) string {
 		if price <= avg30 {
 			continue
 		}
+		deviation := (price - avg30) / avg30
+		if deviation > set.avg30DeviationCap() {
+			// 이격 상한 초과: 고점 추격 진입 억제. 같은 종목 반복 로그는 blockLog로 1회만.
+			e.blockLog(st, fmt.Sprintf("진입 신호 억제: %s 30분 평균 이격 %+.2f%%가 상한 %.2f%%를 초과해 신호를 내지 않습니다",
+				e.label(sym), deviation*100, set.avg30DeviationCap()*100))
+			continue
+		}
 		if best == nil || momentum > best.momentum {
-			best = &signal{symbol: sym, price: price, momentum: momentum, avg30: avg30}
+			best = &signal{symbol: sym, price: price, momentum: momentum, avg30: avg30, deviation: deviation}
 		}
 	}
 	if best == nil {
@@ -895,8 +915,8 @@ func (e *engine) tickLocked(source string) string {
 		e.store.saveState(st)
 		return "잔여 한도 초과 종목"
 	}
-	sigMsg := fmt.Sprintf("진입 신호: %s 현재가 %s원, 15분 모멘텀 %+.2f%%, 30분 평균 %s원 (보유 %d종목, 잔여 한도 %s원)",
-		e.label(best.symbol), fmtNum(best.price), best.momentum*100, fmtNum(best.avg30),
+	sigMsg := fmt.Sprintf("진입 신호: %s 현재가 %s원, 15분 모멘텀 %+.2f%%, 30분 평균 %s원 (이격 %+.2f%%, 보유 %d종목, 잔여 한도 %s원)",
+		e.label(best.symbol), fmtNum(best.price), best.momentum*100, fmtNum(best.avg30), best.deviation*100,
 		len(st.positions()), fmtNum(remainingBudget))
 	index, ok := e.checkIndex(cfg, st, best.symbol, "", 0)
 	if !ok {
@@ -917,17 +937,18 @@ func (e *engine) tickLocked(source string) string {
 	names := e.store.candidateNames()
 	sigID := "dec" + now.Format("060102150405") + randomHex(3)
 	e.recordSignal(&SignalRecord{
-		ID:          sigID,
-		Date:        today,
-		Symbol:      best.symbol,
-		Name:        names[best.symbol],
-		Side:        "BUY",
-		SignalPrice: best.price,
-		Momentum:    best.momentum,
-		Avg30:       best.avg30,
-		CreatedAt:   nowUnix,
-		Outcome:     "PENDING",
-		QtyEst:      qtyEst,
+		ID:             sigID,
+		Date:           today,
+		Symbol:         best.symbol,
+		Name:           names[best.symbol],
+		Side:           "BUY",
+		SignalPrice:    best.price,
+		Momentum:       best.momentum,
+		Avg30:          best.avg30,
+		Avg30Deviation: best.deviation,
+		CreatedAt:      nowUnix,
+		Outcome:        "PENDING",
+		QtyEst:         qtyEst,
 	})
 
 	if set.RequireMuse {
@@ -937,16 +958,17 @@ func (e *engine) tickLocked(source string) string {
 			TwoStage: reviewCfg.Key != "" && len(reviewCfg.reviewModels()) > 0, ReviewRevision: reviewCfg.Revision,
 			Market: index.Symbol, IndexChangeRate: index.ChangeRate, IndexRecoveryPP: index.RecoveryPP,
 			IndexTrend15m: index.Trend15mRate, IndexFetchedAt: index.FetchedAt,
-			ID:        sigID,
-			Symbol:    best.symbol,
-			Name:      names[best.symbol],
-			Price:     best.price,
-			Momentum:  best.momentum,
-			Avg30:     best.avg30,
-			QtyEst:    qtyEst,
-			Mode:      mode,
-			CreatedAt: nowUnix,
-			ExpiresAt: nowUnix + decisionWaitSeconds,
+			ID:             sigID,
+			Symbol:         best.symbol,
+			Name:           names[best.symbol],
+			Price:          best.price,
+			Momentum:       best.momentum,
+			Avg30:          best.avg30,
+			Avg30Deviation: best.deviation,
+			QtyEst:         qtyEst,
+			Mode:           mode,
+			CreatedAt:      nowUnix,
+			ExpiresAt:      nowUnix + decisionWaitSeconds,
 		}
 		e.log("Muse 판단 대기 시작: " + e.label(best.symbol) + " (최대 20분, 승인 없으면 진입하지 않음)")
 		if e.store.saveState(st) == nil {

@@ -69,6 +69,10 @@ type TradingSettings struct {
 	PartialTakeProfitPct  float64 `json:"partial_take_profit_pct,omitempty"`
 	TrailingActivationPct float64 `json:"trailing_activation_pct,omitempty"`
 	TrailingDropPct       float64 `json:"trailing_drop_pct,omitempty"`
+	// 진입 규칙(entry_rules.go). 포인터라 구버전 설정(없음)과 0 설정을 구분합니다.
+	StopLossCooldownMin  *int    `json:"stop_loss_cooldown_min,omitempty"`  // 손절 후 쿨다운(분, 기본 60)
+	StopLossReentryLimit *int    `json:"stop_loss_reentry_limit,omitempty"` // 손절 후 당일 재진입 허용 횟수(기본 1)
+	Avg30DeviationCapPct float64 `json:"avg30_deviation_cap_pct,omitempty"` // 30분 평균 이격 상한(%, 기본 1.0)
 }
 
 func defaultTrading() TradingSettings {
@@ -85,6 +89,9 @@ func defaultTrading() TradingSettings {
 		PartialTakeProfitPct:  defaultPartialTakeProfitPct,
 		TrailingActivationPct: defaultTrailingActivationPct,
 		TrailingDropPct:       defaultTrailingDropPct,
+		StopLossCooldownMin:   intPtr(defaultStopLossCooldownMin),
+		StopLossReentryLimit:  intPtr(defaultStopLossReentryLimit),
+		Avg30DeviationCapPct:  defaultAvg30DeviationCapPct,
 	}
 }
 
@@ -129,6 +136,9 @@ func normalizeTrading(t TradingSettings) TradingSettings {
 	t.PartialTakeProfitPct = normalizeSellPct(t.PartialTakeProfitPct, defaultPartialTakeProfitPct, 0.1, 5)
 	t.TrailingActivationPct = normalizeSellPct(t.TrailingActivationPct, defaultTrailingActivationPct, 0.5, 10)
 	t.TrailingDropPct = normalizeSellPct(t.TrailingDropPct, defaultTrailingDropPct, 0.1, 5)
+	t.StopLossCooldownMin = normalizeEntryInt(t.StopLossCooldownMin, defaultStopLossCooldownMin, 0, 480)
+	t.StopLossReentryLimit = normalizeEntryInt(t.StopLossReentryLimit, defaultStopLossReentryLimit, 0, 10)
+	t.Avg30DeviationCapPct = normalizeSellPct(t.Avg30DeviationCapPct, defaultAvg30DeviationCapPct, 0.1, 10)
 	return t
 }
 
@@ -230,6 +240,7 @@ type PendingDecision struct {
 	Price           float64  `json:"price"`
 	Momentum        float64  `json:"momentum"`
 	Avg30           float64  `json:"avg30"`
+	Avg30Deviation  float64  `json:"avg30_deviation,omitempty"` // 30분 평균 대비 이격(비율, 0.01=+1%)
 	QtyEst          int64    `json:"qty_est"`
 	Mode            string   `json:"mode"`
 	CreatedAt       int64    `json:"created_at"`
@@ -268,6 +279,7 @@ type State struct {
 	RealizedToday   float64           `json:"realized_today"`
 	ForceClose      bool              `json:"force_close"`
 	Cooldown        map[string]int64  `json:"cooldown"`
+	StopLossCount   map[string]int    `json:"stop_loss_count,omitempty"` // 오늘 종목별 손절 청산 횟수(날짜 바뀌면 리셋)
 	AccountSeq      string            `json:"account_seq"`
 	LastRun         int64             `json:"last_run"`
 	LastBlock       string            `json:"last_block"`
@@ -354,25 +366,26 @@ type DecisionData struct {
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
 type SignalRecord struct {
-	ID            string  `json:"id"`
-	Date          string  `json:"date"`
-	Symbol        string  `json:"symbol"`
-	Name          string  `json:"name"`
-	Side          string  `json:"side"` // "BUY" | "SELL"
-	SignalPrice   float64 `json:"signal_price"`
-	Momentum      float64 `json:"momentum,omitempty"`
-	Avg30         float64 `json:"avg30,omitempty"`
-	CreatedAt     int64   `json:"created_at"`
-	Outcome       string  `json:"outcome"` // "PENDING" | "TP" | "SL" | "EOD"
-	OutcomePrice  float64 `json:"outcome_price,omitempty"`
-	OutcomeTime   int64   `json:"outcome_time,omitempty"`
-	OutcomeRate   float64 `json:"outcome_rate,omitempty"`
-	MaxFavRate    float64 `json:"max_fav_rate,omitempty"`
-	MaxAdvRate    float64 `json:"max_adv_rate,omitempty"`
-	QtyEst        int64   `json:"qty_est,omitempty"`        // 시그널 기준 추정 수량(금액 환산용)
-	FinalDecision string  `json:"final_decision,omitempty"` // approve | reject | sell | hold | expired | mechanical
-	ResultPnL     float64 `json:"result_pnl,omitempty"`     // 실제 체결 기준 실현손익(원)
-	HasResult     bool    `json:"has_result,omitempty"`
+	ID             string  `json:"id"`
+	Date           string  `json:"date"`
+	Symbol         string  `json:"symbol"`
+	Name           string  `json:"name"`
+	Side           string  `json:"side"` // "BUY" | "SELL"
+	SignalPrice    float64 `json:"signal_price"`
+	Momentum       float64 `json:"momentum,omitempty"`
+	Avg30          float64 `json:"avg30,omitempty"`
+	Avg30Deviation float64 `json:"avg30_deviation,omitempty"`
+	CreatedAt      int64   `json:"created_at"`
+	Outcome        string  `json:"outcome"` // "PENDING" | "TP" | "SL" | "EOD"
+	OutcomePrice   float64 `json:"outcome_price,omitempty"`
+	OutcomeTime    int64   `json:"outcome_time,omitempty"`
+	OutcomeRate    float64 `json:"outcome_rate,omitempty"`
+	MaxFavRate     float64 `json:"max_fav_rate,omitempty"`
+	MaxAdvRate     float64 `json:"max_adv_rate,omitempty"`
+	QtyEst         int64   `json:"qty_est,omitempty"`        // 시그널 기준 추정 수량(금액 환산용)
+	FinalDecision  string  `json:"final_decision,omitempty"` // approve | reject | sell | hold | expired | mechanical
+	ResultPnL      float64 `json:"result_pnl,omitempty"`     // 실제 체결 기준 실현손익(원)
+	HasResult      bool    `json:"has_result,omitempty"`
 }
 
 // ModelJudgment는 각 AI 모델(muse, gpt, luna, terra 등)이 특정 신호에 대해 내린 판정 기록입니다.

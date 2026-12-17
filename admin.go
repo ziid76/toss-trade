@@ -191,6 +191,9 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			partialPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("partial_take_profit_pct")), 64)
 			trailActPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("trailing_activation_pct")), 64)
 			trailDropPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("trailing_drop_pct")), 64)
+			stopCoolMin, _ := strconv.Atoi(strings.TrimSpace(form.Get("stop_loss_cooldown_min")))
+			stopReentry, _ := strconv.Atoi(strings.TrimSpace(form.Get("stop_loss_reentry_limit")))
+			devCapPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("avg30_deviation_cap_pct")), 64)
 			cfg.Trading = normalizeTrading(TradingSettings{
 				Mode:           mode,
 				Budget:         budget,
@@ -205,6 +208,9 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				PartialTakeProfitPct:  partialPct,
 				TrailingActivationPct: trailActPct,
 				TrailingDropPct:       trailDropPct,
+				StopLossCooldownMin:   &stopCoolMin,
+				StopLossReentryLimit:  &stopReentry,
+				Avg30DeviationCapPct:  devCapPct,
 			})
 			cfg.TradingSet = true
 			if s.store.saveConfig(cfg) == nil {
@@ -723,6 +729,26 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
         <div>
           <label class="field">트레일링 추적 폭 (%, 기본 1)</label>
           <input type="text" class="num" name="trailing_drop_pct" value="` + strconv.FormatFloat(set.TrailingDropPct, 'f', -1, 64) + `">
+        </div>
+      </div>
+
+      <label class="field">진입 규칙</label>
+      <ul class="list-clean">
+        <li><strong>손절 후 재진입 제한</strong>: 손절(본전 손절 포함) 청산 종목은 아래 쿨다운 뒤에만, 당일 정해진 횟수까지만 재진입합니다. 두 번째 손절 후에는 그날 재진입하지 않습니다(기본 쿨다운 60분, 재진입 1회).</li>
+        <li><strong>30분 평균 이격 상한</strong>: 현재가가 30분 평균 대비 상한을 초과하면 진입 신호를 내지 않습니다(기본 1.0%).</li>
+      </ul>
+      <div class="form-grid">
+        <div>
+          <label class="field">손절 후 쿨다운 (분, 기본 60)</label>
+          <input type="text" class="num" name="stop_loss_cooldown_min" value="` + strconv.Itoa(set.stopLossCooldownMin()) + `">
+        </div>
+        <div>
+          <label class="field">손절 후 당일 재진입 허용 (회, 기본 1)</label>
+          <input type="text" class="num" name="stop_loss_reentry_limit" value="` + strconv.Itoa(set.stopLossReentryLimit()) + `">
+        </div>
+        <div>
+          <label class="field">30분 평균 이격 상한 (%, 기본 1.0)</label>
+          <input type="text" class="num" name="avg30_deviation_cap_pct" value="` + strconv.FormatFloat(set.Avg30DeviationCapPct, 'f', -1, 64) + `">
         </div>
       </div>
 

@@ -212,16 +212,28 @@ func TestIndexQuoteNullTimestampFallback(t *testing.T) {
 	daily := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-16T09:00:00+09:00","lowPrice":"4775","closePrice":"4830"},{"timestamp":"2026-12-15T09:00:00+09:00","closePrice":"5000"}]}}`)
 	minutes := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-16T13:05:00+09:00","closePrice":"4830"},{"timestamp":"2026-12-16T12:50:00+09:00","closePrice":"4800"}]}}`)
 
-	// timestamp null + 신선한 1분봉 → 1분봉 종가로 대체해 성공
-	nullTS := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":null,"lastPrice":"4830"}]}`)
+	// timestamp null이어도 lastPrice가 1분봉 종가와 대조 일치하면 현재가 우선 사용
+	nullTS := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":null,"lastPrice":"4840"}]}`)
 	q, note := parseIndexQuote("KOSPI", nullTS, daily, minutes, now)
-	if !q.OK || q.Price != 4830 || !strings.Contains(note, "timestamp null") || !strings.Contains(note, "1분봉") {
-		t.Fatalf("null ts fallback: %+v note=%q", q, note)
+	if !q.OK || q.Price != 4840 || !strings.Contains(note, "timestamp null") || !strings.Contains(note, "현재가 4840 사용") {
+		t.Fatalf("null ts cross-check: %+v note=%q", q, note)
 	}
-	// timestamp null + 1분봉 없음 → 실패하되 원인이 남음
-	q, note = parseIndexQuote("KOSPI", nullTS, daily, nil, now)
-	if q.OK || !strings.Contains(note, "timestamp null") {
-		t.Fatalf("null ts no fallback: %+v note=%q", q, note)
+	// 현재가와 1분봉 종가가 크게 어긋나면 1분봉 대체
+	mismatch := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":null,"lastPrice":"4900"}]}`)
+	q, note = parseIndexQuote("KOSPI", mismatch, daily, minutes, now)
+	if !q.OK || q.Price != 4830 || !strings.Contains(note, "대조 불일치") {
+		t.Fatalf("null ts mismatch: %+v note=%q", q, note)
+	}
+	// 1분봉 없음 + 일봉 고저 범위 안 → 현재가 사용, 범위 밖 → 실패
+	dailyRange := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-16T09:00:00+09:00","lowPrice":"4775","highPrice":"4900","closePrice":"4830"},{"timestamp":"2026-12-15T09:00:00+09:00","closePrice":"5000"}]}}`)
+	q, note = parseIndexQuote("KOSPI", nullTS, dailyRange, nil, now)
+	if !q.OK || q.Price != 4840 || !strings.Contains(note, "고저 범위") {
+		t.Fatalf("null ts daily range: %+v note=%q", q, note)
+	}
+	outRange := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":null,"lastPrice":"4950"}]}`)
+	q, note = parseIndexQuote("KOSPI", outRange, dailyRange, nil, now)
+	if q.OK || !strings.Contains(note, "검증 불가") {
+		t.Fatalf("null ts out of range: %+v note=%q", q, note)
 	}
 	// 9분 지연 timestamp는 허용, 11분 지연은 1분봉 대체
 	delayed := decodeJSON(t, `{"result":[{"symbol":"KOSPI","timestamp":"2026-12-16T12:57:00+09:00","lastPrice":"4830"}]}`)

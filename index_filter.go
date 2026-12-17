@@ -20,6 +20,9 @@ const (
 	indexPriceMaxFuture = 2 * time.Minute // 시계 오차 허용
 	// 1분봉은 봉 시작 시각 기준이라 최신 봉이 최대 약 1분+제공 지연만큼 오래될 수 있습니다.
 	indexMinuteMaxAge = 5 * time.Minute
+	// timestamp가 null/지연인 lastPrice를 1분봉 최신 종가와 대조할 때 허용하는 차이(%).
+	// 이 안이면 lastPrice를 유효한 현재가로 보고 우선 사용합니다.
+	indexPriceCrossCheckPct = 0.5
 
 	// 지수 회복 재신호: 급락 구간에서 거절/억제된 종목은 쿨다운(30분/10분)이
 	// 끝나기 전이라도 지수 회복 방향이 확인되면 쿨다운을 풀어 재신호합니다.
@@ -170,8 +173,9 @@ func parseIndexQuote(symbol string, prices, daily, minutes any, now time.Time) (
 	bad := &IndexQuote{Symbol: symbol, FetchedAt: now.Unix()}
 	today := now.Format("2006-01-02")
 
-	// 1) 현재가
-	var price float64
+	// 1) 현재가 후보. timestamp가 신선하면 그대로 쓰고, null/파싱 불가/지연이면
+	// lastPrice 자체는 유효한 현재가일 수 있어 버리지 않고 아래에서 검증 후 우선 사용합니다.
+	var price, candidate float64
 	priceNote := ""
 	items := indexItems(prices, "prices")
 	var found map[string]any
@@ -195,33 +199,28 @@ func parseIndexQuote(symbol string, prices, daily, minutes any, now time.Time) (
 		case !positive(p):
 			priceNote = fmt.Sprintf("lastPrice 해석 실패(값 %q)", toString(found["lastPrice"]))
 		case rawTS == "":
-			// 스펙상 데이터 미제공 시 timestamp가 null입니다. 이때 lastPrice의 신선도를
-			// 확인할 수 없으므로 그대로 쓰지 않고 1분봉 대체를 시도합니다.
+			candidate = p
 			priceNote = "prices timestamp null(데이터 미제공)"
 		case ts.IsZero():
+			candidate = p
 			priceNote = fmt.Sprintf("prices timestamp 파싱 실패(값 %q)", rawTS)
 		case ts.Format("2006-01-02") != today:
+			candidate = p
 			priceNote = fmt.Sprintf("prices timestamp 날짜 불일치(%s)", ts.Format(time.RFC3339))
 		case now.Sub(ts) > indexPriceMaxAge:
+			candidate = p
 			priceNote = fmt.Sprintf("prices timestamp 신선도 초과(%s, %s 경과)", ts.Format(time.RFC3339), now.Sub(ts).Round(time.Second))
 		case now.Sub(ts) < -indexPriceMaxFuture:
+			candidate = p
 			priceNote = fmt.Sprintf("prices timestamp가 미래(%s)", ts.Format(time.RFC3339))
 		default:
 			price = p
 		}
 	}
-	if !positive(price) {
-		if mp, mt, ok := latestMinuteClose(minutes, now); ok {
-			price = mp
-			priceNote += fmt.Sprintf(" → 1분봉 최신 종가 %g(%s)로 대체", mp, mt.Format("15:04:05"))
-		} else {
-			return bad, priceNote + "; 1분봉 대체도 불가(최신 봉 없음/신선도 초과)"
-		}
-	}
 
-	// 2) 일봉: 오늘 저점 + 전일 종가. 오늘 봉 timestamp가 장 마감(15:30) 등 미래 시각으로
+	// 2) 일봉: 오늘 고저 + 전일 종가. 오늘 봉 timestamp가 장 마감(15:30) 등 미래 시각으로
 	// 와도 날짜가 오늘이면 오늘 봉으로 취급하고, 미래 날짜 봉은 건너뜁니다.
-	var low, prev float64
+	var low, high, prev float64
 	var lastDay time.Time
 	dailyItems := indexItems(daily, "candles")
 	skipped := 0
@@ -242,12 +241,40 @@ func parseIndexQuote(symbol string, prices, daily, minutes any, now time.Time) (
 			if v, _ := toFloat(m["lowPrice"]); positive(v) {
 				low = v
 			}
+			if v, _ := toFloat(m["highPrice"]); positive(v) {
+				high = v
+			}
 		case date < today && ts.After(lastDay) && now.Sub(ts) < 14*24*time.Hour:
 			if v, _ := toFloat(m["closePrice"]); positive(v) {
 				prev, lastDay = v, ts
 			}
 		default:
 			skipped++
+		}
+	}
+
+	// 3) 현재가 확정. 신선한 timestamp가 없으면 후보 현재가를 검증합니다.
+	if !positive(price) {
+		mp, mt, minuteOK := latestMinuteClose(minutes, now)
+		switch {
+		case positive(candidate) && minuteOK:
+			diffPct := math.Abs(candidate-mp) / mp * 100
+			if diffPct <= indexPriceCrossCheckPct {
+				price = candidate
+				priceNote += fmt.Sprintf(" → 1분봉 종가 %g(%s)와 대조 일치(차이 %.3f%%)해 현재가 %g 사용", mp, mt.Format("15:04:05"), diffPct, candidate)
+			} else {
+				price = mp
+				priceNote += fmt.Sprintf(" → 현재가 %g와 1분봉 종가 %g(%s) 대조 불일치(차이 %.3f%%)로 1분봉 대체", candidate, mp, mt.Format("15:04:05"), diffPct)
+			}
+		case positive(candidate) && positive(low) && positive(high) && candidate >= low && candidate <= high:
+			// 1분봉이 없으면 오늘 일봉 고저 범위 안일 때만 현재가를 인정합니다.
+			price = candidate
+			priceNote += fmt.Sprintf(" → 1분봉 없음, 일봉 고저 범위(%g~%g) 안이라 현재가 %g 사용", low, high, candidate)
+		case minuteOK:
+			price = mp
+			priceNote += fmt.Sprintf(" → 1분봉 최신 종가 %g(%s)로 대체", mp, mt.Format("15:04:05"))
+		default:
+			return bad, priceNote + "; 현재가 검증 불가(1분봉 없음, 일봉 고저 범위 밖/미확인)"
 		}
 	}
 	if daily == nil {
