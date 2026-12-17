@@ -644,6 +644,23 @@ func (s *store) symbolLabel(symbol string) string {
 
 // ---- 로그 ----
 
+// engine.log 쓰기 실패는 조용히 삼키지 않고 stderr(systemd journal)에 남깁니다.
+// 같은 실패가 매분 반복돼 journal을 채우지 않도록 10분에 한 번만 출력합니다.
+var (
+	logErrMu   sync.Mutex
+	logErrLast time.Time
+)
+
+func reportLogWriteError(path string, err error) {
+	logErrMu.Lock()
+	defer logErrMu.Unlock()
+	if time.Since(logErrLast) < 10*time.Minute {
+		return
+	}
+	logErrLast = time.Now()
+	fmt.Fprintf(os.Stderr, "engine.log 쓰기 실패 (%s): %v - 데이터 폴더 권한/소유자를 확인하세요\n", path, err)
+}
+
 func (s *store) engineLog(msg string) {
 	path := s.path("engine.log")
 	if info, err := os.Stat(path); err == nil && info.Size() > 1048576 {
@@ -651,14 +668,19 @@ func (s *store) engineLog(msg string) {
 		if len(lines) > 1000 {
 			lines = lines[len(lines)-1000:]
 		}
-		os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			reportLogWriteError(path, err)
+		}
 	}
 	line := "[" + time.Now().In(kst).Format("2006-01-02 15:04:05") + "] " + msg + "\n"
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
+		reportLogWriteError(path, err)
 		return
 	}
-	f.WriteString(line)
+	if _, err := f.WriteString(line); err != nil {
+		reportLogWriteError(path, err)
+	}
 	f.Close()
 }
 

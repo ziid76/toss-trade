@@ -170,6 +170,9 @@ Go가 없으면 패키지 매니저로 설치해 소스에서 빌드합니다(�
 
 - 로그 확인: `sudo journalctl -u toss-aws-server -f`
   엔진 로그 파일: `/var/lib/toss-aws-server/engine.log`
+  서버 시작 기록과 10분 간격 하트비트(최근 틱 결과)가 engine.log에 남습니다.
+  신호가 없는 시간에도 하트비트가 있으면 스케줄러가 정상 작동 중인 것입니다.
+  engine.log 쓰기에 실패하면 journal에 원인이 출력됩니다(데이터 폴더 권한 확인).
 - 데이터 파일: `/var/lib/toss-aws-server/` 아래 `config.json`(키 포함),
   `state.json`, `trades.json`, `candidates.json`, `decision.json`, `token.json` (모두 권한 600)
 - 업데이트: 새 바이너리로 교체 후 `sudo systemctl restart toss-aws-server`

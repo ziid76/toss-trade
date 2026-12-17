@@ -89,6 +89,8 @@ func main() {
 	}
 	addr := bind + ":" + port
 	log.Printf("토스 프록시+엔진 서버 시작: http://%s (데이터 폴더 %s)", addr, dataDir)
+	// engine.log에도 시작 기록을 남겨 재기동 여부를 로그 파일만으로 확인할 수 있게 합니다.
+	st.engineLog(fmt.Sprintf("서버 시작: http://%s (데이터 폴더 %s)", addr, dataDir))
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           mux,

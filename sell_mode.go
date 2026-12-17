@@ -78,7 +78,7 @@ func evaluateExit(pos *Position, price float64, set TradingSettings) (exitDecisi
 	case sellModePartial:
 		return evaluatePartialExit(pos, price, rate, set)
 	case sellModeTrailing:
-		return evaluateTrailingExit(pos, price, rate, set), ""
+		return evaluateTrailingExit(pos, price, rate, set)
 	default:
 		return evaluateFullExit(pos, rate), ""
 	}
@@ -149,15 +149,24 @@ func evaluatePartialExit(pos *Position, price, rate float64, set TradingSettings
 // 트레일링: 활성화 수익률 도달 전에는 기존 손절을 유지하고,
 // 활성화 후에는 진입 후 최고가 대비 하락 폭만큼 밀리면 전량 매도합니다.
 // 기준선은 진입가 아래로 내려가지 않습니다(최소 본전 보장).
-func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSettings) exitDecision {
+func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSettings) (exitDecision, string) {
+	note := ""
 	if !pos.TrailingActive {
 		if rate >= set.TrailingActivationPct/100 {
 			pos.TrailingActive = true
+			// 활성화 시점에는 매도 신호가 없으므로, 감시가 시작됐음을 로그로 남깁니다.
+			// (신호가 없어 엔진이 멈춘 것으로 오인되는 것을 막습니다.)
+			trigger := pos.HighPrice * (1 - set.TrailingDropPct/100)
+			if trigger < pos.EntryPrice {
+				trigger = pos.EntryPrice
+			}
+			note = fmt.Sprintf("트레일링 활성화: %s 수익률 %+.2f%% (활성화선 %+.1f%%), 최고가 %s원, 매도 기준선 %s원(최고가 대비 -%.1f%%) - 기준선 도달 시 매도 신호 발생",
+				pos.Symbol, rate*100, set.TrailingActivationPct, fmtNum(pos.HighPrice), fmtNum(trigger), set.TrailingDropPct)
 		} else if rate <= stopLossRate {
 			return exitDecision{Reason: "손절", Qty: pos.Qty,
-				Detail: fmt.Sprintf("트레일링 활성화 전 손절선 %+.1f%% 도달", stopLossRate*100)}
+				Detail: fmt.Sprintf("트레일링 활성화 전 손절선 %+.1f%% 도달", stopLossRate*100)}, ""
 		} else {
-			return exitDecision{}
+			return exitDecision{}, ""
 		}
 	}
 	trigger := pos.HighPrice * (1 - set.TrailingDropPct/100)
@@ -167,7 +176,7 @@ func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSetting
 	if price <= trigger {
 		return exitDecision{Reason: "트레일링 매도", Qty: pos.Qty,
 			Detail: fmt.Sprintf("트레일링 기준선 %s원 도달(최고가 %s원 대비 -%.1f%%, 진입가 %s원)",
-				fmtNum(trigger), fmtNum(pos.HighPrice), set.TrailingDropPct, fmtNum(pos.EntryPrice))}
+				fmtNum(trigger), fmtNum(pos.HighPrice), set.TrailingDropPct, fmtNum(pos.EntryPrice))}, note
 	}
-	return exitDecision{}
+	return exitDecision{}, note
 }

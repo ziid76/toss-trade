@@ -1123,14 +1123,36 @@ func (e *engine) updatePendingSignals(prices map[string]float64, today, hm strin
 	}
 }
 
+// 틱 패닉이 스케줄러를 죽이지 않도록 복구하고 로그에 남깁니다.
+// (패닉이 프로세스 전체를 죽이면 systemd 재시작 루프가 되지만,
+//
+//	틱 내부에서 복구하면 다음 분 틱부터 정상 동작을 이어갈 수 있습니다.)
+func (e *engine) tickSafe(source string) (res string) {
+	defer func() {
+		if r := recover(); r != nil {
+			res = fmt.Sprintf("엔진 틱 패닉 복구: %v", r)
+			e.log(res + " - 다음 틱에서 다시 시도합니다")
+		}
+	}()
+	return e.tick(source)
+}
+
 func (e *engine) runScheduler() {
-	// 시작 직후 한 번, 이후 매분 정각 근처에 실행
+	// 시작 직후 한 번, 이후 매분 정각 근처에 실행.
+	// 신호가 없는 시간에도 엔진이 살아 있음을 확인할 수 있도록
+	// 시작 직후와 10분 간격으로 하트비트 로그를 남깁니다.
 	time.Sleep(5 * time.Second)
-	e.tick("scheduler")
+	res := e.tickSafe("scheduler")
+	e.log("엔진 스케줄러 시작: 첫 틱 결과 - " + res)
+	lastBeat := time.Now()
 	for {
 		now := time.Now()
 		next := now.Truncate(time.Minute).Add(time.Minute + 2*time.Second)
 		time.Sleep(time.Until(next))
-		e.tick("scheduler")
+		res = e.tickSafe("scheduler")
+		if time.Since(lastBeat) >= 10*time.Minute {
+			e.log("엔진 하트비트: 스케줄러 정상 작동 중, 최근 틱 결과 - " + res)
+			lastBeat = time.Now()
+		}
 	}
 }
