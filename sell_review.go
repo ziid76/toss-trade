@@ -2,7 +2,7 @@ package main
 
 // 매도 신호 판단 흐름과 모델별 판단 기록 통합.
 //
-// 흐름: 매도 신호(트레일링·익절·부분 익절) 발생 → GPT 모델들이 추가 보유/매도를
+// 흐름: 매도 신호(트레일링 활성화 익절 검토·트레일링·익절·부분 익절) 발생 → GPT 모델들이 추가 보유/매도를
 // 1차 판단 → Muse(주모델)가 5분 점검에서 검토해 sell/hold 결정 → 그 결과대로 매도.
 // 손절·본전 손절·15:15 강제 청산·전일 청산은 판단 대기를 거치지 않고 기계적으로
 // 실행되며, GPT 판단은 기록용으로만 병행 호출됩니다.
@@ -138,7 +138,7 @@ func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opi
 	schema := json.RawMessage(`{"type":"object","properties":{"verdict":{"type":"string","enum":["sell","hold","abstain"]},"reason":{"type":"string"}},"required":["verdict","reason"],"additionalProperties":false}`)
 	payload := map[string]any{
 		"model": c.Model, "store": false, "max_output_tokens": 400,
-		"instructions": "보유 종목 매도 신호 검토. 수익률·최고가 대비 하락폭·매도 사유를 평가하라. 이익 보호가 우선이면 sell, 추가 상승 근거가 충분하면 hold, 근거 부족이면 abstain. 누락값은 추측하지 않는다. 이유는 한국어 한 문장.",
+		"instructions": "보유 종목 매도 신호 검토. 수익률·최고가 대비 하락폭·매도 사유를 평가하라. 사유가 트레일링 활성화 익절 검토이면 지금 익절할지 트레일링으로 추가 상승을 노릴지 판단하라. 이익 보호가 우선이면 sell, 추가 상승 근거가 충분하면 hold, 근거 부족이면 abstain. 누락값은 추측하지 않는다. 이유는 한국어 한 문장.",
 		"input":        string(input), "text": map[string]any{"format": map[string]any{"name": "sell_review", "type": "json_schema", "strict": true, "schema": schema}},
 	}
 	switch c.Model {
@@ -324,31 +324,54 @@ func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, re
 		return true
 	}
 	if !set.RequireMuse {
+		if reason == trailingActivationReason {
+			// 검토자가 없는 기계 모드에서는 활성화만으로 익절하지 않고
+			// 트레일링을 이어갑니다(신호와 GPT 판단은 기록용으로 남깁니다).
+			pos.TrailingReviewDone = true
+			e.recordSellSignal(st, pos, price, qty, reason, detail, "hold", nowUnix)
+			e.log("트레일링 활성화 익절 검토: Muse 검토가 꺼져 있어 트레일링 보유를 이어갑니다: " + e.label(pos.Symbol))
+			return false
+		}
 		e.recordSellSignal(st, pos, price, qty, reason, detail, "mechanical", nowUnix)
 		return true
-	}
-	// Muse 보유 판단 후에는 새 고점을 찍거나 억제 기한이 지날 때까지 재신호하지 않습니다.
-	if pos.SellHoldUntil > nowUnix && pos.HighPrice <= pos.SellHoldHigh {
-		return false
 	}
 	if ps := st.PendingSell; ps != nil && ps.Symbol == pos.Symbol {
 		switch {
 		case ps.MuseAction == "sell":
+			pos.TrailingReviewDone = true
 			e.log("Muse 매도 검토 승인으로 매도 실행: " + e.label(pos.Symbol))
 			return true
 		case ps.MuseAction == "hold":
+			pos.TrailingReviewDone = true
+			st.PendingSell = nil
+			if ps.Reason == trailingActivationReason {
+				// 활성화 검토에서 보유를 택하면 재신호 억제를 걸지 않습니다.
+				// 고점 대비 기준선에 닿으면 곧바로 매도 신호가 다시 발생합니다.
+				e.log(fmt.Sprintf("Muse 보유 판단으로 트레일링 보유를 이어갑니다: %s (기준선 도달 시 재검토)", e.label(pos.Symbol)))
+				return false
+			}
 			pos.SellHoldUntil = nowUnix + 1800
 			pos.SellHoldHigh = pos.HighPrice
-			st.PendingSell = nil
 			e.log(fmt.Sprintf("Muse 보유 판단으로 매도 보류: %s (새 고점 또는 30분 후 재검토)", e.label(pos.Symbol)))
 			return false
 		case nowUnix >= ps.ExpiresAt:
+			// 활성화 검토도 기한 내 검토가 없으면 익절을 확정하는 기계 매도를 유지합니다.
+			pos.TrailingReviewDone = true
 			e.log("Muse 매도 검토 기한 초과로 기계적 매도 실행: " + e.label(pos.Symbol))
 			e.store.updateSignalResult(ps.ID, "expired", 0, false)
 			return true
 		default:
 			return false // GPT 1차 판단·Muse 검토 대기 중
 		}
+	}
+	if st.PendingSell != nil {
+		// 다른 종목의 매도 검토가 대기 중이면 덮어쓰지 않고 다음 틱에 재시도합니다.
+		return false
+	}
+	// Muse 보유 판단 후에는 새 고점을 찍거나 억제 기한이 지날 때까지 재신호하지 않습니다.
+	// 활성화 검토 신호는 억제 대상이 아닙니다(검토 자체가 한 번뿐입니다).
+	if reason != trailingActivationReason && pos.SellHoldUntil > nowUnix && pos.HighPrice <= pos.SellHoldHigh {
+		return false
 	}
 	// 새 매도 신호: 기록 + GPT 호출 후 Muse 검토를 기다립니다.
 	id := e.recordSellSignal(st, pos, price, qty, reason, detail, "", nowUnix)

@@ -13,6 +13,10 @@ const (
 	sellModeTrailing = "trailing" // 트레일링: +2% 도달 후 최고가 대비 -1% 하락 시 전량 매도
 )
 
+// 트레일링 활성화 시점 익절 검토 신호의 사유. 기준선 도달 매도("트레일링 매도")와
+// 구분되며, GPT 1차 판단과 Muse 검토(sell/hold)를 거칩니다(sell_review.go).
+const trailingActivationReason = "트레일링 활성화(+2% 도달) 익절 검토"
+
 // 매도 파라미터 기본값(% 단위). 관리 화면에서 바꿀 수 있고, 아래 범위로 제한됩니다.
 // 익절 +2%(takeProfitRate)와 손절 -1.2%(stopLossRate)는 store.go의 코드 고정값입니다.
 const (
@@ -149,18 +153,22 @@ func evaluatePartialExit(pos *Position, price, rate float64, set TradingSettings
 // 트레일링: 활성화 수익률 도달 전에는 기존 손절을 유지하고,
 // 활성화 후에는 진입 후 최고가 대비 하락 폭만큼 밀리면 전량 매도합니다.
 // 기준선은 진입가 아래로 내려가지 않습니다(최소 본전 보장).
+// 활성화 시점에는 익절 검토 신호를 만들어 GPT·Muse가 지금 익절할지
+// 트레일링으로 더 끌고 갈지 판단하게 합니다. 검토가 끝날 때까지
+// (TrailingReviewDone) 매 틱 같은 판정을 반환해 gateSell이 검토 결과를
+// 처리하게 하며, 중복 신호 생성은 gateSell의 PendingSell 확인이 막습니다.
+// 이미 활성화된 포지션(구버전 상태 파일 등)도 검토 완료 플래그가 없으면
+// 첫 틱에 검토 신호가 한 번 발생합니다.
 func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSettings) (exitDecision, string) {
 	note := ""
 	if !pos.TrailingActive {
 		if rate >= set.TrailingActivationPct/100 {
 			pos.TrailingActive = true
-			// 활성화 시점에는 매도 신호가 없으므로, 감시가 시작됐음을 로그로 남깁니다.
-			// (신호가 없어 엔진이 멈춘 것으로 오인되는 것을 막습니다.)
 			trigger := pos.HighPrice * (1 - set.TrailingDropPct/100)
 			if trigger < pos.EntryPrice {
 				trigger = pos.EntryPrice
 			}
-			note = fmt.Sprintf("트레일링 활성화: %s 수익률 %+.2f%% (활성화선 %+.1f%%), 최고가 %s원, 매도 기준선 %s원(최고가 대비 -%.1f%%) - 기준선 도달 시 매도 신호 발생",
+			note = fmt.Sprintf("트레일링 활성화: %s 수익률 %+.2f%% (활성화선 %+.1f%%), 최고가 %s원, 매도 기준선 %s원(최고가 대비 -%.1f%%) - 익절 검토 신호 발생, 기준선 도달 시 매도 신호 발생",
 				pos.Symbol, rate*100, set.TrailingActivationPct, fmtNum(pos.HighPrice), fmtNum(trigger), set.TrailingDropPct)
 		} else if rate <= stopLossRate {
 			return exitDecision{Reason: "손절", Qty: pos.Qty,
@@ -177,6 +185,11 @@ func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSetting
 		return exitDecision{Reason: "트레일링 매도", Qty: pos.Qty,
 			Detail: fmt.Sprintf("트레일링 기준선 %s원 도달(최고가 %s원 대비 -%.1f%%, 진입가 %s원)",
 				fmtNum(trigger), fmtNum(pos.HighPrice), set.TrailingDropPct, fmtNum(pos.EntryPrice))}, note
+	}
+	if !pos.TrailingReviewDone {
+		return exitDecision{Reason: trailingActivationReason, Qty: pos.Qty,
+			Detail: fmt.Sprintf("트레일링 활성화선 %+.1f%% 도달(현재 수익률 %+.2f%%), 최고가 %s원, 매도 기준선 %s원(최고가 대비 -%.1f%%) - 지금 익절할지 트레일링으로 보유를 이어갈지 검토",
+				set.TrailingActivationPct, rate*100, fmtNum(pos.HighPrice), fmtNum(trigger), set.TrailingDropPct)}, note
 	}
 	return exitDecision{}, note
 }

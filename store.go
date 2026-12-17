@@ -180,9 +180,12 @@ type Position struct {
 	PartialSkipped bool    `json:"partial_skipped,omitempty"` // 1주 보유로 부분 매도 불가 안내를 남겼는지
 	StopPrice      float64 `json:"stop_price,omitempty"`      // 조정된 손절선(부분 매도 후 본전)
 	TrailingActive bool    `json:"trailing_active,omitempty"` // 트레일링 활성화 여부
-	SignalID       string  `json:"signal_id,omitempty"`       // 진입을 만든 매수 시그널 ID(성과 연결용)
-	SellHoldUntil  int64   `json:"sell_hold_until,omitempty"` // Muse 보유 판단 후 매도 재신호 억제 기한
-	SellHoldHigh   float64 `json:"sell_hold_high,omitempty"`  // 보유 판단 시점 최고가(새 고점 시 재신호)
+	// 활성화 시점 익절 검토를 마쳤는지. 구버전 상태 파일에는 없어서,
+	// 이미 활성화된 포지션도 재배포 후 첫 틱에 검토 신호가 한 번 발생합니다.
+	TrailingReviewDone bool    `json:"trailing_review_done,omitempty"`
+	SignalID           string  `json:"signal_id,omitempty"`       // 진입을 만든 매수 시그널 ID(성과 연결용)
+	SellHoldUntil      int64   `json:"sell_hold_until,omitempty"` // Muse 보유 판단 후 매도 재신호 억제 기한
+	SellHoldHigh       float64 `json:"sell_hold_high,omitempty"`  // 보유 판단 시점 최고가(새 고점 시 재신호)
 }
 
 // PendingSell은 매도 신호(트레일링·익절 등)에 대한 GPT 1차 판단과

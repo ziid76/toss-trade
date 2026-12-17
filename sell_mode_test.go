@@ -89,7 +89,8 @@ func TestSellModePartialStopAndSingleShare(t *testing.T) {
 	}
 }
 
-// 트레일링: 활성화 전 손절 유지, +2% 활성화 후 최고가 대비 -1%에서 매도.
+// 트레일링: 활성화 전 손절 유지, +2% 활성화 시 익절 검토 신호,
+// 검토 완료 후에는 최고가 대비 -1%에서 매도.
 func TestSellModeTrailing(t *testing.T) {
 	set := sellSettings(sellModeTrailing)
 	pos := &Position{Symbol: "005930", Qty: 2, EntryPrice: 100000}
@@ -100,10 +101,12 @@ func TestSellModeTrailing(t *testing.T) {
 	if dec, _ := evaluateExit(pos, 101500, set); dec.Qty != 0 || pos.TrailingActive {
 		t.Fatalf("should not activate below +2%%: %+v active=%v", dec, pos.TrailingActive)
 	}
-	// +3% 도달: 활성화, 최고가 103,000, 기준선 101,970
-	if dec, _ := evaluateExit(pos, 103000, set); dec.Qty != 0 || !pos.TrailingActive || pos.HighPrice != 103000 {
+	// +3% 도달: 활성화 + 익절 검토 신호, 최고가 103,000, 기준선 101,970
+	if dec, _ := evaluateExit(pos, 103000, set); dec.Reason != trailingActivationReason || dec.Qty != 2 || !pos.TrailingActive || pos.HighPrice != 103000 {
 		t.Fatalf("activation: %+v pos=%+v", dec, pos)
 	}
+	// 검토 완료(hold) 후에는 기준선 위에서 신호 없음
+	pos.TrailingReviewDone = true
 	// 고점 갱신: 최고가 105,000, 기준선 103,950
 	if dec, _ := evaluateExit(pos, 105000, set); dec.Qty != 0 || pos.HighPrice != 105000 {
 		t.Fatalf("new high: %+v pos=%+v", dec, pos)
@@ -123,10 +126,11 @@ func TestSellModeTrailingFloor(t *testing.T) {
 		TrailingActivationPct: 0.5, TrailingDropPct: 5,
 	})
 	pos := &Position{Symbol: "005930", Qty: 1, EntryPrice: 100000}
-	// +0.5% 활성화, 최고가 100,500, 기준선 계산값 95,475 -> 하한 진입가 100,000
-	if dec, _ := evaluateExit(pos, 100500, set); dec.Qty != 0 || !pos.TrailingActive {
+	// +0.5% 활성화 + 익절 검토 신호, 최고가 100,500, 기준선 계산값 95,475 -> 하한 진입가 100,000
+	if dec, _ := evaluateExit(pos, 100500, set); dec.Reason != trailingActivationReason || !pos.TrailingActive {
 		t.Fatalf("activation: %+v", dec)
 	}
+	pos.TrailingReviewDone = true
 	if dec, _ := evaluateExit(pos, 100100, set); dec.Qty != 0 {
 		t.Fatalf("above entry should hold: %+v", dec)
 	}
