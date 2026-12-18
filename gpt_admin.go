@@ -239,7 +239,7 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
  <p class="card-sub">해당 조직의 현재 잔액을 입력하면 이후 조직 전체 사용액을 차감해 추정합니다. 무료 크레딧, 자동 충전, 만료, 환불, 비용 집계 지연으로 실제 잔액과 다를 수 있습니다. 충전 후 다시 입력하세요.</p>
  <form class="ai-tools" id="creditForm"><label>현재 잔액 (USD)<input type="number" name="balance" step="any" required></label>
  <button type="submit">기준 잔액 저장</button></form></details></div>
- <p class="ai-note">기계적 진입을 끄세요. 내부 GPT 모드는 매수·매도·정기 검토에 적용합니다. 오류·판단 유보 시 백업을 바로 사용하고 무응답 시 설정 시간까지 기다립니다. 실거래 GPT 매수·매도는 새로고침 후 직접 승인하세요. 손절과 강제 청산은 유지됩니다.</p>
+ <p class="ai-note">기계적 진입을 끄세요. 내부 GPT 모드는 매수·매도·정기 검토에 적용합니다. 주도 모델의 API 오류 또는 응답 시간 초과 시에만 백업을 적용합니다. 매수 유보 시 설정한 횟수만큼 재검토합니다. 실거래 GPT 매수·매도는 새로고침 후 직접 승인하세요. 손절과 강제 청산은 유지됩니다.</p>
  <script>
  (()=>{
  const f=document.getElementById('ai-settings'), field=n=>f.elements.namedItem(n).value;

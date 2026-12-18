@@ -234,6 +234,7 @@ type UnknownOrder struct {
 }
 
 type PendingDecision struct {
+	ConsentOnly     bool        `json:"consent_only,omitempty"`
 	RetryDue        int64       `json:"retry_due,omitempty"`
 	RetryDelay      string      `json:"retry_delay,omitempty"`
 	RetryAttempt    int64       `json:"retry_attempt,omitempty"`

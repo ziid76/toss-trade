@@ -19,6 +19,10 @@ func (c gptSettings) pick(r *comparison, now int64) modelReview {
 		return r.Side == "BUY" && (v == "approve" || v == "reject") || r.Side == "SELL" && (v == "sell" || v == "hold")
 	}
 	first := r.reviews()[0]
+	// A deliberate abstention remains a valid response even after the wait window.
+	if first.Verdict == "abstain" || (first.Verdict == "error" && (first.Reason == "시세 데이터 오류" || first.Reason == "설정 변경으로 취소")) {
+		return modelReview{}
+	}
 	deadline := r.Created + int64(c.Wait)
 	if n := len(r.Rounds); n > 1 {
 		deadline = r.Rounds[n-1].At + int64(c.Wait)
@@ -29,7 +33,8 @@ func (c gptSettings) pick(r *comparison, now int64) modelReview {
 	if c.BackupModel == "" || c.BackupModel != r.BackupModel || c.BackupModel == c.Model {
 		return modelReview{}
 	}
-	if now < deadline && first.Verdict != "error" && first.Verdict != "abstain" {
+	timedOut := now >= deadline && (first.Verdict == "pending" || valid(first.Verdict) && r.PrimaryAt > deadline)
+	if first.Verdict != "error" && !timedOut {
 		return modelReview{}
 	}
 	for _, v := range r.Observers {

@@ -57,17 +57,12 @@ func (r *entryRound) observe(price float64, now int64) bool {
 	return changed
 }
 func (r *comparison) hasAbstention() bool {
-	if r.Verdict == "abstain" {
-		return true
-	}
-	for _, v := range r.Observers {
-		if v.Model == r.BackupModel && v.Verdict == "abstain" {
-			return true
-		}
-	}
-	return false
+	return r.Verdict == "abstain"
 }
 func (r *comparison) awaiting(now int64, wait int) bool {
+	if r.hasAbstention() {
+		return false
+	}
 	if now >= r.Rounds[len(r.Rounds)-1].At+int64(wait) {
 		return false
 	}
@@ -177,7 +172,8 @@ func (s *store) launchRecheck(c gptSettings, p PendingDecision, now int64, why s
 		r.Usage = nil
 	}
 	for i, v := range r.Observers {
-		if v.Verdict == "abstain" {
+		// A failover must use the current round's price and indicators.
+		if v.Verdict == "abstain" || v.Model == c.BackupModel {
 			next := modelReview{Model: v.Model, opinion: pending}
 			r.Observers[i] = next
 			requests = append(requests, next)
@@ -204,10 +200,10 @@ func (s *store) launchRecheck(c gptSettings, p PendingDecision, now int64, why s
 		reason := ""
 		for _, old := range last.Votes {
 			if old.Model == v.Model {
-				reason = old.Reason
+				reason = old.Verdict + " · " + old.Reason
 			}
 		}
-		input.ReviewContext = fmt.Sprintf("%d차 · %s · 최초 대비 %s · 직전 대비 %s · 직전 유보 사유 %s · 직전 모멘텀 %s · 직전 지수 %s · 직전 지표 %v", p.Round, why, pctString(p.Price/r.SignalPrice-1), pctString(p.Price/last.Price-1), reason, pctString(last.Momentum), pctValueString(last.IndexPct), prior)
+		input.ReviewContext = fmt.Sprintf("%d차 · %s · 최초 대비 %s · 직전 대비 %s · 직전 판단 근거 %s · 직전 모멘텀 %s · 직전 지수 %s · 직전 지표 %v", p.Round, why, pctString(p.Price/r.SignalPrice-1), pctString(p.Price/last.Price-1), reason, pctString(last.Momentum), pctValueString(last.IndexPct), prior)
 		go s.runReview(client, req, input)
 	}
 	return true
@@ -228,7 +224,7 @@ func (e *engine) pruneWatches(st *State, c gptSettings, set TradingSettings, now
 		if p == nil {
 			continue
 		}
-		if !c.rechecksEnabled() || p.ReviewRevision != c.Revision || !set.RequireMuse || p.Mode != set.Mode || !validSignal(p, now) || st.findPosition(p.Symbol) != nil {
+		if c.Mode != "internal" || c.Key == "" || (!p.ConsentOnly && !c.rechecksEnabled()) || p.ReviewRevision != c.Revision || !set.RequireMuse || p.Mode != set.Mode || !validSignal(p, now) || st.findPosition(p.Symbol) != nil {
 			e.finishWatch(st, p, "만료 또는 설정·보유 변경", now.Unix())
 			continue
 		}
@@ -240,7 +236,7 @@ func (e *engine) pruneWatches(st *State, c gptSettings, set TradingSettings, now
 // Only the entry tick (consume=true) can move an approval into the order path.
 func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, universe []string, now int64, consume bool) []retryJob {
 	var jobs []retryJob
-	if !c.rechecksEnabled() {
+	if c.Mode != "internal" || c.Key == "" {
 		return nil
 	}
 	if len(st.Rechecks) == 0 && st.PendingDecision == nil {
@@ -250,13 +246,23 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 	rows := e.store.comparisons()
 	if p := st.PendingDecision; p != nil && p.TwoStage && p.Mode == set.Mode && p.ReviewRevision == c.Revision {
 		r := rows.find(p.ID)
-		if r != nil && len(r.Rounds) > 0 && r.hasAbstention() && r.Used == "" && r.FinalDecision == "" && c.pick(r, now).Verdict == "" {
-			p.ExpiresAt = min(p.ExpiresAt, p.CreatedAt+int64(policy.TTL*60))
-			p.Round = len(r.Rounds)
+		if p.Mode == "live" && c.reviewable(buyRole(p), r, now).Verdict == "approve" {
+			p.ConsentOnly = true
 			st.Rechecks = append(st.Rechecks, p)
-			st.PendingDecision = nil
-			st.Approved = nil
-			e.log("GPT 유보 · 재판단 관찰 시작 " + p.Symbol)
+			st.PendingDecision, st.Approved = nil, nil
+			e.log("관리자 매수 승인 대기 · 신규 탐색 계속 · " + p.Symbol + " · " + p.ID)
+		} else if buyRole(p).matches(r, now) && r.Revision == c.Revision && r.hasAbstention() && r.Used == "" && r.FinalDecision == "" {
+			if !c.rechecksEnabled() || len(r.Rounds) == 0 {
+				e.finishWatch(st, p, "주도 모델 유보 · 추가 재판단 없음", now)
+				st.PendingDecision, st.Approved = nil, nil
+			} else {
+				p.ExpiresAt = min(p.ExpiresAt, p.CreatedAt+int64(policy.TTL*60))
+				p.Round = len(r.Rounds)
+				st.Rechecks = append(st.Rechecks, p)
+				st.PendingDecision = nil
+				st.Approved = nil
+				e.log("GPT 유보 · 재판단 관찰 시작 " + p.Symbol)
+			}
 		}
 	}
 	kept := st.Rechecks[:0]
@@ -266,11 +272,13 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 		if r != nil && (r.Used != "" || r.FinalDecision != "") {
 			continue
 		}
-		if r == nil || !buyRole(p).matches(r, now) || r.Revision != c.Revision || len(r.Rounds) == 0 || !slices.Contains(universe, p.Symbol) || st.Cooldown[p.Symbol] > now || stopLossReentryBlocked(st, p.Symbol, set) {
+		if r == nil || !buyRole(p).matches(r, now) || r.Revision != c.Revision || (!p.ConsentOnly && len(r.Rounds) == 0) || !slices.Contains(universe, p.Symbol) || st.Cooldown[p.Symbol] > now || stopLossReentryBlocked(st, p.Symbol, set) {
 			e.finishWatch(st, p, "유효 조건 종료", now)
 			continue
 		}
-		p.Round = len(r.Rounds)
+		if !p.ConsentOnly {
+			p.Round = len(r.Rounds)
+		}
 		v := c.pick(r, now)
 		if v.Verdict == "reject" || r.Human == "reject" {
 			if e.store.internalBuy(c, p, now) == "reject" {
@@ -282,12 +290,29 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 		}
 		if v.Verdict == "approve" {
 			e.retryStatus(p, 0, "")
+			if p.Mode == "live" && r.Human == "approve" && r.Leader != v.Model {
+				e.finishWatch(st, p, "관리자 승인 모델 불일치", now)
+				continue
+			}
 			if consume && st.PendingDecision == nil && (p.Mode == "paper" || r.Human == "approve") {
 				st.PendingDecision = p
 				continue
 			}
 			kept = append(kept, p)
 			continue
+		}
+		if p.ConsentOnly {
+			if !r.hasAbstention() || !c.rechecksEnabled() || len(r.Rounds) == 0 || r.Human != "" {
+				e.finishWatch(st, p, "승인 대기 중 모델 판단 변경", now)
+				continue
+			}
+			p.ConsentOnly = false
+			p.Round = len(r.Rounds)
+			p.ExpiresAt = min(p.ExpiresAt, p.CreatedAt+int64(policy.TTL*60))
+			if p.ExpiresAt <= now {
+				e.finishWatch(st, p, "재판단 만료", now)
+				continue
+			}
 		}
 
 		last := r.Rounds[p.Round-1]

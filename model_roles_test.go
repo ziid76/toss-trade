@@ -89,7 +89,7 @@ func TestRolePriorityAndBackup(t *testing.T) {
 		sec  int64
 		want string
 	}{
-		{"pending", 159, ""}, {"pending", 160, "reject"}, {"error", 101, "reject"}, {"abstain", 102, "reject"}, {"approve", 102, "approve"}, {"reject", 103, "reject"},
+		{"pending", 159, ""}, {"pending", 160, "reject"}, {"error", 101, "reject"}, {"abstain", 102, ""}, {"abstain", 200, ""}, {"approve", 102, "approve"}, {"reject", 103, "reject"},
 	} {
 		r.Verdict = tc.main
 		s.saveComparisons(comparisons{r})

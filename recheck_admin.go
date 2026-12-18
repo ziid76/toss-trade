@@ -36,7 +36,7 @@ func retryFields(p retryPolicy) string {
 <label class="field">최초 신호부터 만료 (분)<input required type="number" name="retry_ttl" min="3" max="20" value="%d"></label>
 <label class="field">최초가 대비 상승 한도 (%%)<input required type="number" name="retry_chase" min="0.01" max="1.5" step="0.01" value="%g"></label></div>
 <label><input type="checkbox" name="retry_events"%s> 1분 뒤부터 거래량·상대강도 개선, VWAP 또는 모멘텀 회복 시 조기 재판단</label>
-<p class="card-sub">결정이 확정되지 않은 신호에서 유보한 모델만 다시 호출합니다. 마지막 예정 회차에 최소 2분을 남겨 주세요. 원래 신호 만료를 넘기지 않으며 최종 유보는 거절로 처리합니다.</p></fieldset>`, p.Count, p.First, p.Every, p.TTL, p.ChasePct, checked)
+<p class="card-sub">주도 모델의 매수 유보 시 주도·백업과 유보한 참고 모델을 다시 호출합니다. 추가 비용이 발생합니다. 마지막 예정 회차에 최소 2분을 남겨 주세요. 원래 신호 만료를 넘기지 않으며 최종 유보는 거절로 처리합니다.</p></fieldset>`, p.Count, p.First, p.Every, p.TTL, p.ChasePct, checked)
 }
 
 type retryStats struct {
@@ -48,9 +48,13 @@ func (s *store) retryPanel() string {
 	var b, details strings.Builder
 	b.WriteString(`<section class="card" id="retry-report"><style>#retry-report{min-width:0}#retry-report table{white-space:nowrap;font-size:13px;width:100%;border-collapse:collapse}#retry-report td,#retry-report th{padding:8px;border-bottom:1px solid #8884;text-align:left}</style><h2 class="card-title">매수 유보 · 회차별 비교</h2>`)
 	queue := s.loadState().Rechecks
-	fmt.Fprintf(&b, "<p>관찰 중 %d건</p>", len(queue))
+	fmt.Fprintf(&b, "<p>재판단·관리자 승인 대기 %d건</p>", len(queue))
 	for _, p := range queue {
 		if p != nil {
+			if p.ConsentOnly {
+				fmt.Fprintf(&b, "<div>%s · 관리자 승인 검토 · %s 만료</div>", h(p.Symbol), clockQuant(p.ExpiresAt))
+				continue
+			}
 			fmt.Fprintf(&b, "<div>%s · %d차 · %s 만료", h(p.Symbol), p.Round, clockQuant(p.ExpiresAt))
 			if p.RetryDue > 0 {
 				fmt.Fprintf(&b, " · %s", h(retryScheduleText(p)))
@@ -61,7 +65,7 @@ func (s *store) retryPanel() string {
 			b.WriteString("</div>")
 		}
 	}
-	b.WriteString(`<p class="card-sub">최초 주도 또는 백업 모델이 유보한 신호 기준입니다. 회차별 요청가에서 약 15분 뒤까지 수집한 시세로 가상 수익률과 최대 상승폭(MFE)·최대 하락폭(MAE)을 계산합니다. 비용 제외, 미관측은 평균과 승률에서 제외합니다. 회차별 표본이 다를 수 있습니다.</p>`)
+	b.WriteString(`<p class="card-sub">최초 주도 모델이 유보한 신호 기준입니다. 회차별 요청가에서 약 15분 뒤까지 수집한 시세로 가상 수익률과 최대 상승폭(MFE)·최대 하락폭(MAE)을 계산합니다. 비용 제외, 미관측은 평균과 승률에서 제외합니다. 회차별 표본이 다를 수 있습니다.</p>`)
 	rows := s.comparisons()
 	stats := map[string]*retryStats{}
 	var keys []string
@@ -73,7 +77,7 @@ func (s *store) retryPanel() string {
 		}
 		deferred := false
 		for _, v := range r.Rounds[0].Votes {
-			if (v.Model == r.Model || v.Model == r.BackupModel) && v.Verdict == "abstain" {
+			if v.Model == r.Model && v.Verdict == "abstain" {
 				deferred = true
 			}
 		}

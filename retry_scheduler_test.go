@@ -118,7 +118,7 @@ func TestParallelRetryScheduler(t *testing.T) {
 		ready := true
 		for _, j := range jobs {
 			r := got.find(j.signal.ID)
-			if len(r.Rounds) != 2 || r.Verdict != "approve" {
+			if len(r.Rounds) != 2 || r.Verdict != "approve" || r.Observers[0].Verdict != "approve" {
 				ready = false
 			}
 		}
@@ -131,7 +131,7 @@ func TestParallelRetryScheduler(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if calls.Load() != 3 || s.loadState().PendingDecision != nil {
+	if calls.Load() != 6 || s.loadState().PendingDecision != nil {
 		t.Fatal("duplicate calls or entry outside tick")
 	}
 }
