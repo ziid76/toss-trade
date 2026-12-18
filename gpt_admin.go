@@ -57,6 +57,8 @@ func (s *store) gptAdmin(f url.Values) string {
 		}
 		options := c.choices()
 		c.MorningModel = f.Get("morning_model")
+		c.MorningInclude = c.MorningModel != "" && f.Get("morning_include") == "1"
+		c.MorningLive = c.MorningInclude && f.Get("morning_live") == "1"
 		if c.MorningModel != "" && (!slices.Contains(modelPresets, c.MorningModel) || c.Key == "") {
 			return "오전 검토에 사용할 등록된 모델과 키를 확인하세요."
 		}
@@ -216,8 +218,15 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 		}
 		fmt.Fprintf(&b, `<label><input type="checkbox" name="compare_model" value="%s"%s>%s</label>`, h(id), checked, h(id))
 	}
-	fmt.Fprintf(&b, `</div></fieldset><label class="field">평일 오전 8시 후보 보고서 · 별도 유료 웹 검색<select name="morning_model"><option value="">사용 안 함</option>%s</select></label>
- <p class="card-sub">장중 GPT 설정·거래 모드와 별도로 동작합니다. 유효한 Muse 후보와 관심종목의 코드·이름을 전송합니다. 휴장일도 평일이면 실행하며 매수 후보를 자동 변경하지 않습니다.</p>`, modelOptions(modelPresets, c.MorningModel))
+	fmt.Fprintf(&b, `</div></fieldset><label class="field">평일 오전 8시 GPT 독립 선정 · 별도 유료 웹 검색<select name="morning_model"><option value="">사용 안 함</option>%s</select></label>
+ <p class="card-sub">Muse 목록 없이 국내 주식을 검색합니다. 평일 휴장일에도 비용이 발생합니다. 미편입 시에도 선정 성과를 추적합니다.</p>`, modelOptions(modelPresets, c.MorningModel))
+	check := func(v bool) string {
+		if v {
+			return "checked"
+		}
+		return ""
+	}
+	fmt.Fprintf(&b, `<label><input type="checkbox" name="morning_include" value="1" %s> GPT 당일 종목을 엔진 후보에 편입 (모의)</label><br><label><input type="checkbox" name="morning_live" value="1" %s> 실거래에도 편입 (위 항목 필수)</label><p class="card-sub">실거래 편입 시 기존 주문 규칙이 적용됩니다. 종목과 뉴스의 정확성은 보장되지 않습니다.</p>`, check(c.MorningInclude), check(c.MorningLive))
 	b.WriteString(retryFields(c.retryPolicy()))
 	b.WriteString(`
  <p id="ai-count" class="card-sub" aria-live="polite">모델별로 API 요금이 발생하며 같은 모델은 회차별로 한 번만 호출합니다.</p>

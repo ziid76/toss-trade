@@ -157,7 +157,7 @@ func TestTrailingActivationReviewMechanicalMode(t *testing.T) {
 }
 
 // 다른 종목의 매도 검토가 대기 중이면 활성화 신호가 이를 덮어쓰지 않습니다.
-func TestTrailingActivationReviewWaitsForOtherPending(t *testing.T) {
+func TestTrailingActivationReviewAlongsideOtherPending(t *testing.T) {
 	set := defaultTrading()
 	set.SellMode = sellModeTrailing
 	set.RequireMuse = true
@@ -173,16 +173,15 @@ func TestTrailingActivationReviewWaitsForOtherPending(t *testing.T) {
 	if e.gateSell(st, pos, 55300, dec.Qty, dec.Reason, dec.Detail, set, now) {
 		t.Fatal("다른 종목 검토 대기 중 매도하면 안 됩니다")
 	}
-	if st.PendingSell.ID != "sell-other" || len(s.loadSignals()) != 0 {
+	if st.sellByID("sell-other") == nil || len(st.sells()) != 2 || len(s.loadSignals()) != 1 {
 		t.Fatalf("다른 종목 PendingSell을 덮어쓰면 안 됩니다: %+v", st.PendingSell)
 	}
-	// 대기 해소 후 다음 틱에 활성화 신호 발생
-	st.PendingSell = nil
+	// 다음 틱에서도 두 요청이 중복 없이 유지된다.
 	dec, _ = evaluateExit(pos, 55300, set)
 	if e.gateSell(st, pos, 55300, dec.Qty, dec.Reason, dec.Detail, set, now+60) {
 		t.Fatal("검토 대기 중 매도하면 안 됩니다")
 	}
-	if st.PendingSell == nil || st.PendingSell.Reason != trailingActivationReason {
-		t.Fatalf("대기 해소 후 활성화 신호가 발생해야 합니다: %+v", st.PendingSell)
+	if len(st.sells()) != 2 || len(s.loadSignals()) != 1 || st.PendingSell == nil || st.PendingSell.Reason != trailingActivationReason {
+		t.Fatalf("활성화 신호 누락: %+v", st.PendingSell)
 	}
 }

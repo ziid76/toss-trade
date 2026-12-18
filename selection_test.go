@@ -1,0 +1,112 @@
+package main
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestIndependentUniverseAndReturns(t *testing.T) {
+	_, s := testEngine(t)
+	day := "2026-12-18"
+	raw := "PICK|005930|삼성전자|KOSPI\nPICK|000660|SK하이닉스|KOSPI"
+	r := morningReport{Date: day, Status: "검토 완료", Text: raw, Picks: parsePicks(raw), Links: []string{"https://example.org"}}
+	cfg := &Config{TradingSet: true, Trading: defaultTrading()}
+	cfg.Trading.Mode = "paper"
+	c := gptSettings{MorningInclude: true, Key: "test", MorningModel: "model"}
+	if s.saveConfig(cfg) != nil || writeJSONAtomic(s.path("morning.json"), r) != nil || writeJSONAtomic(s.path("gpt.json"), c) != nil {
+		t.Fatal("setup")
+	}
+	if !slices.Equal(s.effectiveUniverse(day), []string{"005930", "000660"}) || len(s.effectiveUniverse("2026-12-19")) > 0 {
+		t.Fatal("independence or expiry")
+	}
+	cfg.Trading.Mode = "live"
+	s.saveConfig(cfg)
+	if len(s.effectiveUniverse(day)) != 0 {
+		t.Fatal("no live opt in")
+	}
+	c.MorningLive = true
+	writeJSONAtomic(s.path("gpt.json"), c)
+	s.saveCandidates(&CandidatesData{Date: day, Candidates: []Candidate{{Symbol: "005930"}, {Symbol: "035420"}}})
+	if len(s.effectiveUniverse(day)) != 3 || s.origins(day)["005930"] != "공동" {
+		t.Fatal("overlap")
+	}
+	for _, hr := range []int{9, 15} {
+		min := 10
+		if hr == 15 {
+			min = 15
+		}
+		now := time.Date(2026, 12, 18, hr, min, 0, 0, kst)
+		s.sampleDay(now, map[string]float64{"005930": 100 + float64(hr-9)}, map[string]string{"005930": now.Format(time.RFC3339)})
+	}
+	if !strings.Contains(s.performancePanel(), "+6.00%") {
+		t.Fatal(s.performancePanel())
+	}
+	if parsePicks("PICK|00593x|삼성") != nil || parsePicks("005930 삼성") != nil {
+		t.Fatal("unsafe pick")
+	}
+}
+func TestMultiSellAPI(t *testing.T) {
+	e, s := testEngine(t)
+	s.saveConfig(&Config{ProxyToken: "test"})
+	now := time.Now().In(kst)
+	now = time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, kst)
+	st := newState()
+	set := defaultTrading()
+	set.Mode = "paper"
+	set.RequireMuse = true
+	prices := map[string]float64{"005930": 100, "000660": 100}
+	for sym := range prices {
+		st.Positions = append(st.Positions, &Position{Symbol: sym, EntryPrice: 100, Mode: "paper", EntryTime: now.Unix() - 901, Date: now.Format("2006-01-02"), Qty: 2})
+	}
+	e.periodicExit(st, set, prices, now)
+	if len(st.sells()) != 2 || len(s.loadSignals()) != 2 {
+		t.Fatal(st.sells())
+	}
+	a, b := st.sells()[0], st.sells()[1]
+	a.ExpiresAt = time.Now().Unix() + 86400
+	b.ExpiresAt = a.ExpiresAt
+	if s.saveState(st) != nil {
+		t.Fatal("state")
+	}
+	if len(museRequest(t, s, "test", "", "")["pendingSells"].([]any)) != 2 {
+		t.Fatal("api")
+	}
+	museRequest(t, s, "test", b.ID, "sell")
+	museRequest(t, s, "test", a.ID, "hold")
+	st = s.loadState()
+	if st.sellByID(a.ID).MuseAction != "hold" || st.sellByID(b.ID).MuseAction != "sell" {
+		t.Fatal("decision collision")
+	}
+	p := e.periodicExit(st, set, prices, now.Add(time.Minute))
+	if p == nil || p.Symbol != b.Symbol {
+		t.Fatal("wrong sell")
+	}
+	st.removePosition(p.Symbol)
+	if st.sellByID(b.ID) != nil {
+		t.Fatal("stale")
+	}
+}
+func TestAfterPartial(t *testing.T) {
+	e, s := testEngine(t)
+	now := time.Now().In(kst)
+	s.saveTrades([]*TradeRecord{{Status: "OPEN", Symbol: "005930", Mode: "paper", Origin: "GPT", Qty: 3, BuyPrice: 90, Date: now.Format("2006-01-02")}})
+	e.closeOpenTrades("005930", "부분 익절", 1, 100, 0, 0)
+	rows := s.loadTrades()
+	if len(rows) != 2 || rows[0].Follow != nil || rows[1].Origin != "GPT" || rows[1].Follow.Base != 100 {
+		t.Fatal(rows)
+	}
+	f := rows[1].Follow
+	if f.observe(f.At+299, 99) || f.observe(f.At+420, 99) {
+		t.Fatal("out of window")
+	}
+	for i, d := range horizons {
+		if !f.observe(f.At+d, 101+float64(i)) || f.observe(f.At+d+1, 102) {
+			t.Fatal("first only")
+		}
+	}
+	if f.Prices != [3]float64{101, 102, 103} {
+		t.Fatal(f)
+	}
+}

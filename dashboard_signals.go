@@ -262,7 +262,7 @@ func (s *server) dashboardSignals(cfg *Config, st *State, signals []*SignalRecor
 				x.Decision = "매수 검토 중"
 				x.Expiry = dashboardTime(p.ExpiresAt)
 			}
-			if p := st.PendingSell; p != nil && p.ID == a.ID {
+			if p := st.sellByID(a.ID); p != nil {
 				x.Waiting = true
 				x.Decision = "매도 검토 중"
 				x.Expiry = dashboardTime(p.ExpiresAt)

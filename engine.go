@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -88,7 +89,7 @@ func (e *engine) processDecisionFile(st *State) {
 			e.log("Muse 거절 명령을 무시합니다(대기 중인 신호와 일치하지 않음, id=" + d.DecisionID + ").")
 		}
 	case "sell":
-		if ps := st.PendingSell; ps != nil && d.DecisionID == ps.ID {
+		if ps := st.sellByID(d.DecisionID); ps != nil {
 			if ps.Reason == periodicReason && time.Now().Unix() >= ps.ExpiresAt {
 				break
 			}
@@ -113,7 +114,7 @@ func (e *engine) processDecisionFile(st *State) {
 			e.log("Muse 조기 청산 명령을 무시합니다(보유 포지션 없음).")
 		}
 	case "hold":
-		if ps := st.PendingSell; ps != nil && d.DecisionID == ps.ID {
+		if ps := st.sellByID(d.DecisionID); ps != nil {
 			ps.MuseAction, ps.MuseReason = "hold", d.Reason
 			e.store.upsertModelJudgment(ps.ID, "muse", "hold", d.Reason, ps.Symbol, "SELL", ps.Price, ps.Qty, true)
 			e.store.updateSignalResult(ps.ID, "hold", 0, false)
@@ -172,7 +173,7 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 	trades := e.store.loadTrades()
 	names := e.store.candidateNames()
 	trades = append(trades, &TradeRecord{
-		EntryID: st.findPosition(symbol).SignalID, Tracked: true,
+		Origin: e.store.entryOrigin(st.findPosition(symbol).SignalID), EntryID: st.findPosition(symbol).SignalID, Tracked: true,
 		ID:         "tr" + now.In(kst).Format("060102150405") + randomHex(3),
 		Date:       today,
 		Symbol:     symbol,
@@ -216,6 +217,7 @@ func (e *engine) closeOpenTrades(symbol, reason string, filledQty int64, avgPric
 			}
 			tr.Status = "CLOSED"
 			tr.SellPrice = avgPrice
+			tr.Follow = &followUp{At: nowUnix, Base: avgPrice}
 			tr.SellTime = nowUnix
 			tr.SellReason = reason
 			tr.Commission = commPart
@@ -236,7 +238,7 @@ func (e *engine) closeOpenTrades(symbol, reason string, filledQty int64, avgPric
 				retRate = pnl / cost
 			}
 			closed := &TradeRecord{
-				EntryID: tr.EntryID, MFE: tr.MFE, MAE: tr.MAE, Tracked: tr.Tracked,
+				Origin: tr.Origin, Follow: &followUp{At: nowUnix, Base: avgPrice}, EntryID: tr.EntryID, MFE: tr.MFE, MAE: tr.MAE, Tracked: tr.Tracked,
 				ID:         tr.ID + "-p" + randomHex(2),
 				Date:       tr.Date,
 				Symbol:     tr.Symbol,
@@ -280,6 +282,8 @@ func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64,
 	if pos.SignalID != "" {
 		e.store.updateSignalResult(pos.SignalID, "", pnl, true)
 	}
+	st.focusSell(symbol)
+	defer st.restoreSell()
 	if ps := st.PendingSell; ps != nil && ps.Symbol == symbol {
 		e.store.updateSignalResult(ps.ID, "", pnl, true)
 		st.PendingSell = nil
@@ -553,7 +557,30 @@ func (e *engine) tickLocked(source string) string {
 	for _, p := range st.Rechecks {
 		addSymbol(p.Symbol)
 	}
+	e.store.trackAfter(now, addSymbol, nil, nil)
+	if hm >= "09:10" && hm <= "09:11" || hm >= "15:15" && hm <= "15:16" {
+		for sym := range e.store.origins(today) {
+			addSymbol(sym)
+		}
+		if hm >= forceCloseTime {
+			var days []basket
+			if readJSON(e.store.path("baskets.json"), &days) && len(days) > 0 && days[len(days)-1].Day == today {
+				for sym := range days[len(days)-1].Rows {
+					addSymbol(sym)
+				}
+			}
+		}
+	}
 	prices, times := e.fetchPrices(cfg, symbols)
+	if len(prices) == 0 && hasPosition {
+		var held []string
+		for _, p := range st.positions() {
+			held = append(held, p.Symbol)
+		}
+		prices, times = e.fetchPrices(cfg, held)
+	}
+	e.store.sampleDay(now, prices, times)
+	e.store.trackAfter(now, nil, prices, times)
 	e.store.screenQuotes.record(prices, times, nowUnix)
 	if len(st.positions()) > 0 {
 		e.store.observeTrades(prices)
@@ -597,9 +624,13 @@ func (e *engine) tickLocked(source string) string {
 		var closePrice, closeRate float64
 		var closeQty int64
 		closeReason, closeDetail := "", ""
-		if ps := st.PendingSell; ps != nil && ps.Reason != periodicReason && nowUnix >= ps.ExpiresAt && e.store.gptSettings().internal() {
-			e.store.updateSignalResult(ps.ID, "expired", 0, false)
-			st.PendingSell = nil
+		for _, ps := range st.sells() {
+			if st.findPosition(ps.Symbol) == nil || ps.Reason != periodicReason && nowUnix >= ps.ExpiresAt && e.store.gptSettings().internal() {
+				st.focusSell(ps.Symbol)
+				e.store.updateSignalResult(ps.ID, "expired", 0, false)
+				st.PendingSell = nil
+				st.restoreSell()
+			}
 		}
 		for _, pos := range st.positions() {
 			price, ok := prices[pos.Symbol]
@@ -761,7 +792,7 @@ func (e *engine) tickLocked(source string) string {
 
 	universe := e.store.effectiveUniverse(today)
 	if len(universe) == 0 && st.PendingDecision == nil && len(st.Rechecks) == 0 {
-		e.blockLog(st, "유효한 Muse 후보 목록이 없어 진입하지 않습니다(고정 기본 후보군 폴백 없음).")
+		e.blockLog(st, "유효한 진입 후보가 없습니다.")
 		e.store.saveState(st)
 		return "후보 목록 없음"
 	}
@@ -800,12 +831,12 @@ func (e *engine) tickLocked(source string) string {
 			e.store.saveState(st)
 			return "판단 만료"
 		}
-		if pd.Mode != mode {
-			e.log("모드가 바뀌어 판단 대기 신호를 취소합니다: " + e.label(pd.Symbol))
+		if pd.Mode != mode || !slices.Contains(universe, pd.Symbol) {
+			e.log("거래 모드 또는 후보 변경으로 판단 대기 신호를 취소합니다: " + e.label(pd.Symbol))
 			st.PendingDecision = nil
 			st.Approved = nil
 			e.store.saveState(st)
-			return "모드 변경으로 대기 신호 취소"
+			return "모드 또는 후보 변경으로 대기 신호 취소"
 		}
 		if pd.Round > 0 {
 			_, _, ok := retryPrice(st, pd, set, roles.retryPolicy(), prices[pd.Symbol], nowUnix)
@@ -854,7 +885,7 @@ func (e *engine) tickLocked(source string) string {
 			st.PendingDecision = nil
 			st.Approved = nil
 			price, ok := prices[pd.Symbol]
-			if !ok || price <= 0 {
+			if !ok || price <= 0 || !freshRetryQuote(times[pd.Symbol], nowUnix) {
 				e.log("승인된 신호의 현재가를 받지 못해 진입하지 않습니다: " + e.label(pd.Symbol))
 				e.store.saveState(st)
 				return "승인 신호 시세 없음"
@@ -914,7 +945,7 @@ func (e *engine) tickLocked(source string) string {
 	}
 	var best *signal
 	for _, sym := range universe {
-		if st.watching(sym) {
+		if st.watching(sym) || !freshRetryQuote(times[sym], time.Now().Unix()) {
 			continue
 		}
 		price, ok := prices[sym]
@@ -1117,6 +1148,11 @@ func (e *engine) recordSignal(sig *SignalRecord) {
 		return
 	}
 	signals := e.store.loadSignals()
+	if sig.Side == "BUY" {
+		sig.Origin = e.store.origins(sig.Date)[sig.Symbol]
+	} else if sig.FinalDecision == "hold" {
+		sig.Follow = &followUp{At: sig.CreatedAt, Base: sig.SignalPrice}
+	}
 	signals = append(signals, sig)
 	e.store.saveSignals(signals)
 }

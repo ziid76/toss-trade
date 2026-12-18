@@ -13,13 +13,14 @@ import (
 )
 
 type gptSettings struct {
-	Retry                      *retryPolicy `json:",omitempty"`
-	MorningModel               string
-	FinalModel                 string
-	Key, Model, Mode, Revision string
-	BackupModel                string
-	CompareModels              []string
-	Wait                       int
+	Retry                       *retryPolicy `json:",omitempty"`
+	MorningInclude, MorningLive bool
+	MorningModel                string
+	FinalModel                  string
+	Key, Model, Mode, Revision  string
+	BackupModel                 string
+	CompareModels               []string
+	Wait                        int
 }
 
 func (s *store) gptSettings() gptSettings {

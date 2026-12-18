@@ -111,6 +111,9 @@ func (s *store) updateSignalResult(id, finalDecision string, pnl float64, hasRes
 			continue
 		}
 		if finalDecision != "" {
+			if sig.Side == "SELL" && finalDecision == "hold" && sig.Follow == nil {
+				sig.Follow = &followUp{At: time.Now().Unix()}
+			}
 			sig.FinalDecision = finalDecision
 			changed = true
 		}
@@ -349,6 +352,12 @@ func (e *engine) recordSellSignal(st *State, pos *Position, price float64, qty i
 // 매도 실행 여부를 판단합니다. true면 이번 틱에 매도 주문을 진행합니다.
 // 내부 GPT 모드에서는 기한 내 유효한 매도 판단이 없으면 보유합니다.
 func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, reason, detail string, set TradingSettings, nowUnix int64) bool {
+	st.focusSell(pos.Symbol)
+	defer st.restoreSell()
+	if ps := st.PendingSell; ps != nil && (mechanicalSellReason(reason) && ps.Reason != reason || !set.RequireMuse || ps.Reason != periodicReason && (ps.Reason != reason || ps.Qty != qty || ps.Mode != "" && ps.Mode != pos.Mode || pos.EntryTime > ps.CreatedAt)) {
+		e.store.updateSignalResult(ps.ID, "cancelled", 0, false)
+		st.PendingSell = nil
+	}
 	// Never reuse a periodic sell/hold for a different exit rule or quantity.
 	e.endPeriodic(st, "superseded")
 	if mechanicalSellReason(reason) {
@@ -414,7 +423,7 @@ func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, re
 		}
 	}
 	if st.PendingSell != nil {
-		// 다른 종목의 매도 검토가 대기 중이면 덮어쓰지 않고 다음 틱에 재시도합니다.
+		// 같은 종목의 기존 요청을 유지합니다.
 		return false
 	}
 	// Muse 보유 판단 후에는 새 고점을 찍거나 억제 기한이 지날 때까지 재신호하지 않습니다.

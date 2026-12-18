@@ -129,7 +129,10 @@ func liveReviews(st *State) []roleSignal {
 	if p := st.PendingDecision; p != nil && p.Mode == "live" {
 		list = append(list, buyRole(p))
 	}
-	if p := st.PendingSell; p != nil && p.Mode == "live" && !mechanicalSellReason(p.Reason) {
+	for _, p := range st.sells() {
+		if p.Mode != "live" || mechanicalSellReason(p.Reason) {
+			continue
+		}
 		if pos := st.findPosition(p.Symbol); pos != nil && pos.Mode == p.Mode && pos.Qty >= p.Qty && pos.EntryTime <= p.CreatedAt {
 			list = append(list, sellRole(p))
 		}

@@ -30,9 +30,25 @@ func (e *engine) endPeriodic(st *State, outcome string) {
 	}
 }
 
-// Called after checking price exits on every position. Only one review is
-// exposed to the external reviewer at a time. Oldest due position goes first.
+// Evaluate independently, keeping the broker's one-order-at-a-time invariant.
 func (e *engine) periodicExit(st *State, set TradingSettings, prices map[string]float64, now time.Time) *Position {
+	var first *PendingSell
+	for _, pos := range st.positions() {
+		st.focusSell(pos.Symbol)
+		if p := e.periodicOne(st, set, prices, now, pos); p != nil {
+			return p
+		}
+		if ps := st.PendingSell; ps != nil && (first == nil || ps.CreatedAt < first.CreatedAt || ps.CreatedAt == first.CreatedAt && pos.EntryTime < st.findPosition(first.Symbol).EntryTime) {
+			first = ps
+		}
+	}
+	if first != nil {
+		st.focusSell(first.Symbol)
+	}
+	st.restoreSell()
+	return nil
+}
+func (e *engine) periodicOne(st *State, set TradingSettings, prices map[string]float64, now time.Time, target *Position) *Position {
 	now = now.In(kst)
 	sec := now.Unix()
 	if ps := st.PendingSell; ps != nil {
@@ -57,18 +73,8 @@ func (e *engine) periodicExit(st *State, set TradingSettings, prices map[string]
 			return nil
 		}
 	}
-	var due *Position
-	var earliest int64
-	for _, p := range st.positions() {
-		if !periodicEnabled(set, p, now) || !positive(prices[p.Symbol]) || p.SellHoldUntil > sec {
-			continue
-		}
-		at := max(p.EntryTime, p.LastPeriodicAt) + int64(set.reviewMinutes())*60
-		if at <= sec && (due == nil || at < earliest) {
-			due, earliest = p, at
-		}
-	}
-	if due == nil {
+	due := target
+	if !periodicEnabled(set, due, now) || !positive(prices[due.Symbol]) || due.SellHoldUntil > sec || max(due.EntryTime, due.LastPeriodicAt)+int64(set.reviewMinutes())*60 > sec {
 		return nil
 	}
 	price := prices[due.Symbol]

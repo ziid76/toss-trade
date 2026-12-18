@@ -305,6 +305,7 @@ type State struct {
 	AlertedDate     string             `json:"alerted_date"`
 	PendingDecision *PendingDecision   `json:"pending_decision"`
 	Rechecks        []*PendingDecision `json:"rechecks,omitempty"`
+	OtherSells      []*PendingSell     `json:"other_sells,omitempty"`
 	PendingSell     *PendingSell       `json:"pending_sell,omitempty"`
 	Approved        *ApprovedDecision  `json:"approved_decision"`
 	LastDecisionID  string             `json:"last_decision_id"`
@@ -343,6 +344,9 @@ func (st *State) findPosition(symbol string) *Position {
 }
 
 func (st *State) removePosition(symbol string) {
+	st.focusSell(symbol)
+	st.PendingSell = nil
+	st.restoreSell()
 	kept := st.positions()[:0]
 	for _, p := range st.positions() {
 		if p.Symbol != symbol {
@@ -385,6 +389,8 @@ type DecisionData struct {
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
 type SignalRecord struct {
+	Origin         string      `json:"origin,omitempty"`
+	Follow         *followUp   `json:"follow,omitempty"`
 	Reason         string      `json:"reason,omitempty"`
 	Indicators     *Indicators `json:"indicators,omitempty"`
 	EntryID        string      `json:"entry_id,omitempty"`
@@ -429,27 +435,29 @@ type ModelJudgment struct {
 
 // TradeRecord는 매수부터 매도(또는 보유 중)까지의 개별 거래 이력입니다.
 type TradeRecord struct {
-	EntryID    string  `json:"entry_id,omitempty"`
-	MFE        float64 `json:"mfe"`
-	MAE        float64 `json:"mae"`
-	Tracked    bool    `json:"tracked,omitempty"`
-	ID         string  `json:"id"`
-	Date       string  `json:"date"`
-	Symbol     string  `json:"symbol"`
-	Name       string  `json:"name"`
-	Mode       string  `json:"mode"`
-	Qty        int64   `json:"qty"`
-	BuyPrice   float64 `json:"buy_price"`
-	BuyTime    int64   `json:"buy_time"`
-	BuyOrderID string  `json:"buy_order_id,omitempty"`
-	Status     string  `json:"status"` // "OPEN" | "CLOSED"
-	SellPrice  float64 `json:"sell_price,omitempty"`
-	SellTime   int64   `json:"sell_time,omitempty"`
-	SellReason string  `json:"sell_reason,omitempty"`
-	Commission float64 `json:"commission,omitempty"`
-	Tax        float64 `json:"tax,omitempty"`
-	PnL        float64 `json:"pnl,omitempty"`
-	ReturnRate float64 `json:"return_rate,omitempty"`
+	Origin     string    `json:"origin,omitempty"`
+	Follow     *followUp `json:"follow,omitempty"`
+	EntryID    string    `json:"entry_id,omitempty"`
+	MFE        float64   `json:"mfe"`
+	MAE        float64   `json:"mae"`
+	Tracked    bool      `json:"tracked,omitempty"`
+	ID         string    `json:"id"`
+	Date       string    `json:"date"`
+	Symbol     string    `json:"symbol"`
+	Name       string    `json:"name"`
+	Mode       string    `json:"mode"`
+	Qty        int64     `json:"qty"`
+	BuyPrice   float64   `json:"buy_price"`
+	BuyTime    int64     `json:"buy_time"`
+	BuyOrderID string    `json:"buy_order_id,omitempty"`
+	Status     string    `json:"status"` // "OPEN" | "CLOSED"
+	SellPrice  float64   `json:"sell_price,omitempty"`
+	SellTime   int64     `json:"sell_time,omitempty"`
+	SellReason string    `json:"sell_reason,omitempty"`
+	Commission float64   `json:"commission,omitempty"`
+	Tax        float64   `json:"tax,omitempty"`
+	PnL        float64   `json:"pnl,omitempty"`
+	ReturnRate float64   `json:"return_rate,omitempty"`
 }
 
 type tokenCache struct {
@@ -633,9 +641,9 @@ func candidatesActive(c *CandidatesData, today string) bool {
 	return ageDays <= candidatesMaxAgeDays && ageDays >= -candidatesMaxAgeDays
 }
 
-// 실제 사용할 후보군: Muse 후보 목록이 유효할 때만 그 목록을 씁니다.
+// 독립 GPT 후보와 병합하기 전의 Muse 목록입니다.
 // 후보가 없거나 만료됐으면 빈 목록을 반환해 진입하지 않습니다(고정 기본 후보군 폴백 없음).
-func (s *store) effectiveUniverse(today string) []string {
+func (s *store) museUniverse(today string) []string {
 	cand := s.loadCandidates()
 	if candidatesActive(cand, today) {
 		seen := map[string]bool{}
@@ -655,6 +663,9 @@ func (s *store) effectiveUniverse(today string) []string {
 
 func (s *store) candidateNames() map[string]string {
 	names := universeNames()
+	for _, p := range s.dailyPicks(time.Now().In(kst).Format("2006-01-02")) {
+		names[p.Symbol] = p.Name
+	}
 	if cand := s.loadCandidates(); cand != nil {
 		for _, c := range cand.Candidates {
 			if c.Name != "" {

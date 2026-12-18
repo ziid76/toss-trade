@@ -302,7 +302,7 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	st := s.store.loadState()
 	sym := strings.ToUpper(strings.TrimSpace(toString(input["symbol"])))
 	side, signalPrice, qty := "BUY", 0.0, int64(0)
-	pd, ps := st.PendingDecision, st.PendingSell
+	pd, ps := st.PendingDecision, st.sellByID(decisionID)
 	buyMatch := pd != nil && pd.ID == decisionID
 	sellMatch := ps != nil && ps.ID == decisionID
 	switch {
@@ -355,7 +355,7 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "duplicate": true, "applied": false, "decisionId": decisionID, "action": action, "model": model, "primaryModel": primaryModel})
 		return
 	}
-	if applied && side == "SELL" && !sellMatch {
+	if applied && side == "SELL" && (!sellMatch || time.Now().Unix() >= ps.ExpiresAt) {
 		s.store.mu.Unlock()
 		writeError(w, 409, "이미 종료된 매도 신호입니다.")
 		return
@@ -365,7 +365,7 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "신호 종류와 판단 명령이 일치하지 않습니다.")
 		return
 	}
-	if applied && previous != nil && previous.DecisionID != decisionID {
+	if applied && !sellMatch && previous != nil && previous.DecisionID != decisionID {
 		s.store.mu.Unlock()
 		writeError(w, 409, "앞선 명령을 처리 중입니다. 다음 엔진 실행 후 다시 전송하세요.")
 		return
@@ -425,7 +425,16 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := s.store.saveDecision(data)
+	var err error
+	if sellMatch {
+		ps.MuseAction, ps.MuseReason = action, reason
+		err = s.store.saveState(st)
+		if err == nil {
+			s.store.updateSignalResult(ps.ID, action, 0, false)
+		}
+	} else {
+		err = s.store.saveDecision(data)
+	}
 	if err != nil {
 		// Do not classify a retry as accepted if the command could not be queued.
 		s.store.saveModelJudgments(judgments[:len(judgments)-1])
@@ -571,12 +580,13 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var pendingSell interface{}
-	if ps := st.PendingSell; ps != nil {
+	pendingSells := []any{}
+	for _, ps := range st.sells() {
 		action, reason := ps.MuseAction, ps.MuseReason
 		if _, j := priorDecision(s.store.loadModelJudgments(), ps.ID, "muse", true); j != nil {
 			action, reason = j.Action, j.Reason
 		}
-		pendingSell = map[string]interface{}{
+		item := map[string]interface{}{
 			"indicators": s.store.latestIndicators(ps.Symbol, time.Now().Unix()),
 			"id":         ps.ID, "symbol": ps.Symbol, "name": names[ps.Symbol],
 			"price": ps.Price, "entryPrice": ps.EntryPrice, "highPrice": ps.HighPrice,
@@ -588,10 +598,14 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 			"museReviewed": action != "",
 			"gptOpinions":  s.store.sellOpinions(ps.ID),
 		}
+		pendingSells = append(pendingSells, item)
+		if pendingSell == nil || pendingSell.(map[string]interface{})["museReviewed"] == true && action == "" {
+			pendingSell = item
+		}
 	}
 
 	writeJSON(w, 200, map[string]interface{}{
-		"pendingSell":         pendingSell,
+		"pendingSells": pendingSells, "pendingSell": pendingSell,
 		"ok":                  true,
 		"mode":                set.Mode,
 		"requireMuseApproval": set.RequireMuse,

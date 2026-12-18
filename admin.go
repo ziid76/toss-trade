@@ -659,9 +659,20 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 			}
 			b.WriteString(`</ul>`)
 		} else {
-			b.WriteString(`<p class="card-sub" style="margin:0">수신된 후보 목록 없음 (후보가 올 때까지 진입하지 않음)</p>`)
+			b.WriteString(`<p class="card-sub" style="margin:0">수신된 Muse 후보 없음</p>`)
 		}
 
+		day := time.Now().In(kst).Format("2006-01-02")
+		origins := s.store.origins(day)
+		b.WriteString(`<div class="sub-title">현재 진입 후보 · 선정 주체</div><ul class="list-clean">`)
+		active := s.store.effectiveUniverse(day)
+		if len(active) == 0 {
+			b.WriteString("<li>진입 후보 없음</li>")
+		}
+		for _, sym := range active {
+			fmt.Fprintf(&b, "<li>%s · %s</li>", h(origins[sym]), h(s.store.symbolLabel(sym)))
+		}
+		b.WriteString("</ul>")
 		b.WriteString(`<div class="sub-title">진입 지수 필터</div><p class="card-sub">전일 대비 −2% 이하이고 저점 대비 회복이 0.3%p 미만이면 해당 종목의 신규 진입을 10분간 보류합니다. 아래는 신호 확인 시점의 기록입니다.</p>`)
 		for _, market := range []string{"KOSPI", "KOSDAQ"} {
 			q := st.IndexQuotes[market]
@@ -683,7 +694,10 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
     신호가 ` + fmtNum(pd.Price) + `원,
     ` + time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05") + ` 만료</div>`)
 		}
-		if ps := st.PendingSell; ps != nil && ps.Reason == periodicReason {
+		for _, ps := range st.sells() {
+			if ps.Reason != periodicReason {
+				continue
+			}
 			fmt.Fprintf(&b, `<div class="ai-note">정기 보유 검토 · %s<br>%s<br>%s 만료 · 무응답 시 보유 유지</div>`, h(s.store.symbolLabel(ps.Symbol)), h(ps.Detail), time.Unix(ps.ExpiresAt, 0).In(kst).Format("15:04:05"))
 		}
 		if st.Pending != nil {
@@ -696,7 +710,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 
   ` + s.store.gptPanel(csrf, st.PendingDecision) + `
   ` + s.store.retryPanel() + s.store.quantPanel() + `
-  ` + s.store.morningPanel() + `
+  ` + s.store.morningPanel() + s.store.performancePanel() + `
   <section class="card">
     <div class="card-head">
       <h2 class="card-title">자동매매 엔진 설정</h2>
@@ -783,7 +797,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
         </div>
       </div>
 
-      <label class="field">오전 보고서 관심종목 코드 (진입 후보는 Muse 후보 목록만 사용)</label>
+      <label class="field">관리자 관심종목 코드 (GPT 독립 선정과 별도)</label>
       <textarea name="universe" rows="2">` + h(strings.Join(set.Universe, ", ")) + `</textarea>
 
       <div class="btn-row">

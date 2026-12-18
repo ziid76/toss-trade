@@ -347,7 +347,11 @@ func indexTrend(data any, now time.Time) *float64 {
 
 func (s *store) candidateMarkets() map[string]string {
 	markets := map[string]string{}
-	if data := s.loadCandidates(); data != nil {
+	day := time.Now().In(kst).Format("2006-01-02")
+	for _, p := range s.dailyPicks(day) {
+		markets[p.Symbol] = p.Market
+	}
+	if data := s.loadCandidates(); data != nil && candidatesActive(data, day) {
 		for _, c := range data.Candidates {
 			markets[c.Symbol] = c.Market
 		}
