@@ -212,6 +212,7 @@ type PendingSell struct {
 }
 
 type PendingOrder struct {
+	SignalID      string  `json:"signal_id,omitempty"`
 	OrderID       string  `json:"order_id"`
 	Symbol        string  `json:"symbol"`
 	Side          string  `json:"side"`
@@ -224,6 +225,7 @@ type PendingOrder struct {
 }
 
 type UnknownOrder struct {
+	SignalID      string  `json:"signal_id,omitempty"`
 	Symbol        string  `json:"symbol"`
 	Side          string  `json:"side"`
 	Qty           int64   `json:"qty"`
@@ -389,6 +391,7 @@ type DecisionData struct {
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
 type SignalRecord struct {
+	OrderStatus    string      `json:"order_status,omitempty"`
 	Origin         string      `json:"origin,omitempty"`
 	Follow         *followUp   `json:"follow,omitempty"`
 	Reason         string      `json:"reason,omitempty"`

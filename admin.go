@@ -748,7 +748,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
         AI 판단 없이 기계적 진입 (주도 모델을 사용하려면 체크 해제)</label>
 
       <label class="field">정기 보유 검토 간격 (분)<input type="text" inputmode="numeric" name="periodic_minutes" value="` + strconv.Itoa(set.reviewMinutes()) + `"></label>
-      <label class="check"><input type="checkbox" name="periodic_live"` + checked(set.PeriodicLive) + `>실거래에도 정기 검토 적용 · 내부 GPT 매도 의견은 관리자 승인 후 전량 매도</label>
+      <label class="check"><input type="checkbox" name="periodic_live"` + checked(set.PeriodicLive) + `>실거래에도 정기 검토 적용 · 주도 모델이 매도를 결정하면 자동 전량 매도</label>
       <p class="card-sub">0은 끄기, 5~120분 설정 가능. 기본 모의투자 15분. 기계적 진입을 끄면 가격과 무관하게 보유를 검토합니다. GPT 사용 시 모델별 비용이 발생합니다. 10분 무응답 시 보유를 유지합니다.</p>
       <label class="field">매도 방식 (현재 적용 중: ` + h(sellModeLabel(set.SellMode)) + `)</label>
       <div class="radio-row">

@@ -514,7 +514,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		signalActive = true
 		signalBadge = "매수 검토"
 		signalTone = "warn"
-		signalTitle = fmt.Sprintf("재판단·관리자 승인 대기 %d건", len(st.Rechecks))
+		signalTitle = fmt.Sprintf("매수 재판단 대기 %d건", len(st.Rechecks))
 		signalDetail = st.LastTickResult
 	case set.Mode == "off":
 		signalBadge = "거래 꺼짐"
@@ -582,7 +582,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 				cv.SignalLabel = "매수 신호"
 			case st.watching(c.Symbol):
 				cv.SignalState = "PENDING"
-				cv.SignalLabel = "재판단·승인 대기"
+				cv.SignalLabel = "매수 재판단 대기"
 			case st.Cooldown[c.Symbol] > nowUnix:
 				cv.SignalState = "COOLDOWN"
 				cv.SignalLabel = "쿨다운"

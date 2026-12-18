@@ -160,7 +160,7 @@ func TestInternalExitPaths(t *testing.T) {
 		}
 	}
 }
-func TestInternalLiveConsent(t *testing.T) {
+func TestInternalLiveAutomaticOnce(t *testing.T) {
 	_, s, c := setupRoles(t)
 	cfg := s.loadConfig()
 	cfg.Trading.Mode = "live"
@@ -178,19 +178,17 @@ func TestInternalLiveConsent(t *testing.T) {
 		}
 		s.saveState(st)
 		s.saveComparisons(comparisons{r})
-		p := liveReviews(st)[0]
-		if s.resolveInternal(c, p, now) != "" {
-			t.Fatal("unapproved trade")
+		var p roleSignal
+		if side == "BUY" {
+			p = buyRole(st.PendingDecision)
+		} else {
+			p = sellRole(st.PendingSell)
 		}
-		f := url.Values{"gpt_action": {"approve"}, "leader": {c.BackupModel}, "signal": {r.ID}, "revision": {c.Revision}}
-		s.gptAdmin(f)
-		if s.resolveInternal(c, p, now) != "" {
-			t.Fatal("wrong model")
-		}
-		f.Set("leader", c.Model)
-		msg := s.gptAdmin(f)
 		if got := s.resolveInternal(c, p, now); got != r.Verdict {
-			t.Fatal(side, got, msg)
+			t.Fatal(side, got)
+		}
+		if got := s.resolveInternal(c, p, now); got != "cancel" {
+			t.Fatal("duplicate", got)
 		}
 	}
 }

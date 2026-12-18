@@ -17,6 +17,7 @@ import (
 )
 
 type engine struct {
+	clock       func() time.Time
 	sampleLocks sync.Map
 	retryBusy   map[string]bool // guarded by store.mu
 	quantMu     sync.Mutex
@@ -25,6 +26,13 @@ type engine struct {
 	toss        *tossClient
 	// 틱 중복 실행 방지 (PHP flock 대응)
 	tickMu sync.Mutex
+}
+
+func (e *engine) now() time.Time {
+	if e.clock != nil {
+		return e.clock()
+	}
+	return time.Now()
 }
 
 func (e *engine) log(msg string) { e.store.engineLog(msg) }
@@ -139,7 +147,7 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 		e.log("매수 미체결 종료: " + e.label(symbol))
 		return
 	}
-	now := time.Now()
+	now := e.now()
 	nowUnix := now.Unix()
 	today := now.In(kst).Format("2006-01-02")
 	if existing := st.findPosition(symbol); existing != nil {
@@ -355,6 +363,7 @@ func (e *engine) reconcilePending(cfg *Config, st *State, accountSeq string) boo
 		} else {
 			e.finalizeSell(st, pending.Symbol, pending.Reason, filledQty, avgPrice, commission, tax)
 		}
+		e.store.recordOrderStatus(pending.SignalID, fmt.Sprintf("%s · 체결 %d/%d주", oStatus, filledQty, pending.Qty))
 		st.Pending = nil
 		return false
 	}
@@ -378,10 +387,13 @@ func (e *engine) resolveUnknown(cfg *Config, st *State, accountSeq string) bool 
 		return true
 	}
 	for _, o := range open {
+		if id := toString(o["clientOrderId"]); id != "" && id != u.ClientOrderID {
+			continue
+		}
 		if toString(o["symbol"]) == u.Symbol && toString(o["side"]) == u.Side && toString(o["orderId"]) != "" {
 			e.log("상태 불명 주문을 미체결 목록에서 찾았습니다: " + toString(o["orderId"]))
 			st.Pending = &PendingOrder{
-				OrderID: toString(o["orderId"]), Symbol: u.Symbol, Side: u.Side,
+				SignalID: u.SignalID, OrderID: toString(o["orderId"]), Symbol: u.Symbol, Side: u.Side,
 				Qty: u.Qty, Mode: "live", PlacedAt: u.PlacedAt,
 				Reason: u.Reason, RefPrice: u.RefPrice, ClientOrderID: u.ClientOrderID,
 			}
@@ -401,6 +413,7 @@ func (e *engine) resolveUnknown(cfg *Config, st *State, accountSeq string) bool 
 	if u.Side == "BUY" && heldQty >= float64(engineQty+u.Qty) {
 		e.log("상태 불명 매수가 체결된 것으로 추정합니다(보유 확인): " + e.label(u.Symbol))
 		e.finalizeBuy(st, u.Symbol, "live", "", u.Qty, u.RefPrice)
+		e.store.recordOrderStatus(u.SignalID, "매수 체결 추정 · 보유 확인")
 		st.Unknown = nil
 		return false
 	}
@@ -415,6 +428,7 @@ func (e *engine) resolveUnknown(cfg *Config, st *State, accountSeq string) bool 
 			u.Side + " " + e.label(u.Symbol) + " clientOrderId=" + u.ClientOrderID)
 		st.Unknown = nil
 		st.HaltedDate = time.Now().In(kst).Format("2006-01-02")
+		e.store.recordOrderStatus(u.SignalID, "접수 불명 · 당일 신규 진입 중단")
 		return false
 	}
 	return true
@@ -447,7 +461,7 @@ func (e *engine) tick(source string) string {
 	return res
 }
 
-func (e *engine) tickLocked(source string) string {
+func (e *engine) tickLocked(source string) (resultMessage string) {
 	cfg := e.store.loadConfig()
 	if cfg != nil && source == "scheduler" {
 		e.store.scheduleMorning(cfg.settings(), time.Now().In(kst))
@@ -457,7 +471,7 @@ func (e *engine) tickLocked(source string) string {
 	}
 	set := cfg.settings()
 	st := e.store.loadState()
-	now := time.Now().In(kst)
+	now := e.now().In(kst)
 	today := now.Format("2006-01-02")
 	hm := now.Format("15:04")
 	weekday := now.Weekday() // Sunday=0 ... Saturday=6
@@ -672,6 +686,11 @@ func (e *engine) tickLocked(source string) string {
 		}
 		if closePos != nil {
 			pos, price, rate, reason := closePos, closePrice, closeRate, closeReason
+			sellSignalID := ""
+			if ps := st.PendingSell; ps != nil && ps.Symbol == pos.Symbol {
+				sellSignalID = ps.ID
+				defer func() { e.store.recordOrderStatus(ps.ID, resultMessage) }()
+			}
 			if closeDetail != "" {
 				e.log(fmt.Sprintf("매도 판단(%s, %s): %s %d주, 수익률 %+.2f%% - %s",
 					sellModeLabel(set.SellMode), reason, e.label(pos.Symbol), closeQty, rate*100, closeDetail))
@@ -726,20 +745,20 @@ func (e *engine) tickLocked(source string) string {
 			switch result {
 			case "ok":
 				st.Pending = &PendingOrder{
-					OrderID: orderID, Symbol: pos.Symbol, Side: "SELL", Qty: sellQty,
+					SignalID: sellSignalID, OrderID: orderID, Symbol: pos.Symbol, Side: "SELL", Qty: sellQty,
 					Mode: "live", PlacedAt: nowUnix, Reason: reason, RefPrice: price,
 					ClientOrderID: clientOrderID,
 				}
 			case "unknown":
 				st.Unknown = &UnknownOrder{
-					Symbol: pos.Symbol, Side: "SELL", Qty: sellQty, PlacedAt: nowUnix,
+					SignalID: sellSignalID, Symbol: pos.Symbol, Side: "SELL", Qty: sellQty, PlacedAt: nowUnix,
 					Reason: reason, RefPrice: price, ClientOrderID: clientOrderID,
 				}
 			default:
 				e.log("매도 주문이 거부됐습니다. 다음 실행에서 다시 시도합니다.")
 			}
 			e.store.saveState(st)
-			return "청산 주문 처리: " + e.label(pos.Symbol)
+			return orderStatus("매도", result) + " · " + e.label(pos.Symbol)
 		}
 		// 청산 조건 없음: 아래 진입 평가로 진행합니다(잔여 한도 추가 진입).
 	}
@@ -823,7 +842,7 @@ func (e *engine) tickLocked(source string) string {
 	// 4-1) 주도 모델 판단 대기 중인 신호 처리
 	if st.PendingDecision != nil {
 		pd := st.PendingDecision
-		nowUnix = time.Now().Unix()
+		nowUnix = e.now().Unix()
 		if nowUnix >= pd.ExpiresAt {
 			st.Cooldown[pd.Symbol] = nowUnix + 1200
 			st.PendingDecision, st.Approved = nil, nil
@@ -837,6 +856,11 @@ func (e *engine) tickLocked(source string) string {
 			st.Approved = nil
 			e.store.saveState(st)
 			return "모드 또는 후보 변경으로 대기 신호 취소"
+		}
+		if !positive(prices[pd.Symbol]) || !freshRetryQuote(times[pd.Symbol], nowUnix) {
+			e.blockLog(st, "종목 시세 누락 또는 지연 · 유효기간 내 재확인: "+pd.Symbol)
+			e.store.saveState(st)
+			return "현재가 재확인 대기"
 		}
 		if pd.Round > 0 {
 			_, _, ok := retryPrice(st, pd, set, roles.retryPolicy(), prices[pd.Symbol], nowUnix)
@@ -882,6 +906,7 @@ func (e *engine) tickLocked(source string) string {
 			}
 		}
 		if approved {
+			defer func() { e.store.recordOrderStatus(pd.ID, resultMessage) }()
 			st.PendingDecision = nil
 			st.Approved = nil
 			price, ok := prices[pd.Symbol]
@@ -916,6 +941,12 @@ func (e *engine) tickLocked(source string) string {
 			}
 			e.log(fmt.Sprintf("승인 신호 재검증 통과: %s 현재가 %s원", e.label(pd.Symbol), fmtNum(price)))
 			result := e.executeEntry(cfg, st, set, accountSeq, universe, pd.Symbol, price, mode, nowUnix)
+			if st.Pending != nil {
+				st.Pending.SignalID = pd.ID
+			}
+			if st.Unknown != nil {
+				st.Unknown.SignalID = pd.ID
+			}
 			e.store.saveState(st)
 			return result
 		}
@@ -1139,10 +1170,35 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 		st.Cooldown[symbol] = nowUnix + 600
 		e.log("매수 주문이 거부됐습니다. 해당 종목은 10분간 재진입하지 않습니다.")
 	}
-	return "매수 주문 처리"
+	return orderStatus("매수", result) + " · " + e.label(symbol)
 }
 
-// 내장 스케줄러: 1분마다 틱 실행 (별도 cron 불필요)
+func orderStatus(side, result string) string {
+	switch result {
+	case "ok":
+		return side + " 주문 접수 · 체결 대기"
+	case "rejected":
+		return side + " 주문 거절"
+	default:
+		return side + " 접수 여부 불명 · 중복 주문 차단"
+	}
+}
+func (s *store) recordOrderStatus(id, status string) {
+	if id == "" || status == "" {
+		return
+	}
+	s.engineLog("주문 경로 " + id + " · " + status)
+	rows := s.loadSignals()
+	for _, sig := range rows {
+		if sig != nil && sig.ID == id {
+			sig.OrderStatus = status
+			if s.saveSignals(rows) != nil {
+				s.engineLog("주문 상태 기록 실패 " + id)
+			}
+			return
+		}
+	}
+}
 func (e *engine) recordSignal(sig *SignalRecord) {
 	if sig == nil || sig.Symbol == "" || sig.SignalPrice <= 0 {
 		return

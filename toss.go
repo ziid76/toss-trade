@@ -272,6 +272,10 @@ func (e *engine) fetchHoldings(cfg *Config, accountSeq string) map[string]holdin
 	if items == nil {
 		items = asList(result)
 	}
+	if items == nil {
+		e.log("보유 조회 응답 형식 오류 · 주문 보류")
+		return nil
+	}
 	out := map[string]holding{}
 	for _, item := range items {
 		m := asMap(item)
@@ -282,7 +286,11 @@ func (e *engine) fetchHoldings(cfg *Config, accountSeq string) map[string]holdin
 		if sym == "" {
 			continue
 		}
-		qty, _ := toFloat(m["quantity"])
+		qty, valid := toFloat(m["quantity"])
+		if !valid || qty < 0 {
+			e.log("보유 수량 응답 오류 · 주문 보류")
+			return nil
+		}
 		avg, _ := toFloat(m["averagePurchasePrice"])
 		out[sym] = holding{Qty: qty, Avg: avg}
 	}
@@ -305,10 +313,17 @@ func (e *engine) fetchOpenOrders(cfg *Config, accountSeq string) []map[string]in
 	if items == nil {
 		items = asList(result)
 	}
+	if items == nil {
+		e.log("미체결 조회 응답 형식 오류 · 주문 보류")
+		return nil
+	}
 	out := []map[string]interface{}{}
 	for _, item := range items {
 		if m := asMap(item); m != nil {
 			out = append(out, m)
+		} else {
+			e.log("미체결 항목 응답 오류 · 주문 보류")
+			return nil
 		}
 	}
 	return out
@@ -350,7 +365,12 @@ func (e *engine) placeMarketOrder(cfg *Config, accountSeq, symbol, side string, 
 		return "", "unknown"
 	}
 	if m := asMap(apiResult(data)); status >= 200 && status < 300 && m != nil {
+		if client := toString(m["clientOrderId"]); client != "" && client != clientOrderID {
+			e.log("주문 응답 식별자 불일치 · 상태 확인 대기")
+			return "", "unknown"
+		}
 		if oid := toString(m["orderId"]); oid != "" {
+			e.log("주문 접수 " + side + " " + symbol + " · " + clientOrderID + " · 체결 대기")
 			return oid, "ok"
 		}
 	}

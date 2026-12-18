@@ -48,13 +48,9 @@ func (s *store) retryPanel() string {
 	var b, details strings.Builder
 	b.WriteString(`<section class="card" id="retry-report"><style>#retry-report{min-width:0}#retry-report table{white-space:nowrap;font-size:13px;width:100%;border-collapse:collapse}#retry-report td,#retry-report th{padding:8px;border-bottom:1px solid #8884;text-align:left}</style><h2 class="card-title">매수 유보 · 회차별 비교</h2>`)
 	queue := s.loadState().Rechecks
-	fmt.Fprintf(&b, "<p>재판단·관리자 승인 대기 %d건</p>", len(queue))
+	fmt.Fprintf(&b, "<p>매수 재판단 대기 %d건</p>", len(queue))
 	for _, p := range queue {
 		if p != nil {
-			if p.ConsentOnly {
-				fmt.Fprintf(&b, "<div>%s · 관리자 승인 검토 · %s 만료</div>", h(p.Symbol), clockQuant(p.ExpiresAt))
-				continue
-			}
 			fmt.Fprintf(&b, "<div>%s · %d차 · %s 만료", h(p.Symbol), p.Round, clockQuant(p.ExpiresAt))
 			if p.RetryDue > 0 {
 				fmt.Fprintf(&b, " · %s", h(retryScheduleText(p)))

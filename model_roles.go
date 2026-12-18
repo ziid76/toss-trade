@@ -1,11 +1,7 @@
 package main
 
 import (
-	"fmt"
-	"net/url"
 	"slices"
-	"strings"
-	"time"
 )
 
 // Pausing or removing the key never delegates authority to an external caller.
@@ -60,8 +56,7 @@ func (p roleSignal) matches(r *comparison, now int64) bool {
 	return r != nil && r.ID == p.id && r.Side == p.side && r.Symbol == p.symbol && r.Mode == p.mode && r.Created == p.created && r.QtyEst == p.qty && p.qty > 0 && now >= p.created && now < p.expires && (p.mode == "live" || p.mode == "paper")
 }
 
-// Resolve one decision under store.mu. The administrator's consent is bound
-// to a specific signal, revision and model; reference votes never participate.
+// Apply the selected model once. The engine rechecks order conditions.
 func (s *store) resolveInternal(c gptSettings, p roleSignal, now int64) string {
 	rows := s.comparisons()
 	r := rows.find(p.id)
@@ -73,19 +68,8 @@ func (s *store) resolveInternal(c gptSettings, p roleSignal, now int64) string {
 	if action == "" {
 		return ""
 	}
-	if p.mode == "live" && (action == "approve" || action == "sell") {
-		if r.Leader != v.Model || r.Human == "" {
-			return ""
-		}
-		if r.Human == "reject" {
-			if p.side == "SELL" {
-				action = "hold"
-			} else {
-				action = "reject"
-			}
-		} else if r.Human != "approve" {
-			return ""
-		}
+	if r.Human == "reject" {
+		return "cancel"
 	}
 	r.Leader = v.Model
 	r.Used = v.Model + " · " + action
@@ -117,80 +101,6 @@ func (s *store) internalSell(c gptSettings, p *PendingSell, now int64) string {
 		return "hold"
 	}
 	return action
-}
-
-func liveReviews(st *State) []roleSignal {
-	var list []roleSignal
-	for _, p := range st.Rechecks {
-		if p != nil && p.Mode == "live" {
-			list = append(list, buyRole(p))
-		}
-	}
-	if p := st.PendingDecision; p != nil && p.Mode == "live" {
-		list = append(list, buyRole(p))
-	}
-	for _, p := range st.sells() {
-		if p.Mode != "live" || mechanicalSellReason(p.Reason) {
-			continue
-		}
-		if pos := st.findPosition(p.Symbol); pos != nil && pos.Mode == p.Mode && pos.Qty >= p.Qty && pos.EntryTime <= p.CreatedAt {
-			list = append(list, sellRole(p))
-		}
-	}
-	return list
-}
-func (c gptSettings) reviewable(p roleSignal, r *comparison, now int64) modelReview {
-	if !p.matches(r, now) || r.Human != "" || r.Used != "" || r.FinalDecision != "" {
-		return modelReview{}
-	}
-	v := c.pick(r, now)
-	if v.Verdict == "sell" || v.Verdict == "approve" {
-		return v
-	}
-	return modelReview{}
-}
-func (s *store) confirmRole(c gptSettings, f url.Values) string {
-	cfg := s.loadConfig()
-	if cfg == nil || !cfg.settings().RequireMuse || cfg.settings().Mode != "live" {
-		return "실거래 검토가 비활성 상태입니다."
-	}
-	rows := s.comparisons()
-	for _, p := range liveReviews(s.loadState()) {
-		if p.id != f.Get("signal") {
-			continue
-		}
-		r := rows.find(p.id)
-		v := c.reviewable(p, r, time.Now().Unix())
-		if v.Model == "" || v.Model != f.Get("leader") || f.Get("revision") != c.Revision {
-			break
-		}
-		r.Human = f.Get("gpt_action")
-		r.Leader = v.Model
-		if !s.saveComparisons(rows) {
-			return "승인 저장 실패"
-		}
-		return "관리자 판단 저장 완료 · 다음 엔진 실행 시 유효 조건을 확인합니다."
-	}
-	return "검토가 만료되었거나 모델 또는 신호가 변경됐습니다."
-}
-func (s *store) roleForms(csrf string, c gptSettings, rows comparisons) string {
-	var b strings.Builder
-	for _, p := range liveReviews(s.loadState()) {
-		r := rows.find(p.id)
-		v := c.reviewable(p, r, time.Now().Unix())
-		if v.Model == "" {
-			continue
-		}
-		action := "매수"
-		if n := len(r.Rounds); n > 1 {
-			action = fmt.Sprintf("매수 %d차 (판단가 %s원)", n, fmtNum(r.Rounds[n-1].Price))
-		}
-		if p.side == "SELL" {
-			action = "매도"
-		}
-		fmt.Fprintf(&b, `<form method="post" class="warn">%s<input type="hidden" name="signal" value="%s"><input type="hidden" name="leader" value="%s"><input type="hidden" name="revision" value="%s"><strong>실거래 %s · %s · %s</strong><p>신호가 %s원 · 예상 %d주 · %s까지</p><p>%s</p><button name="gpt_action" value="approve" onclick="return confirm('실거래 %s를 승인할까요?')">%s 승인</button> <button name="gpt_action" value="reject">거절</button></form>`, csrf, h(p.id), h(v.Model), h(c.Revision), action, h(s.symbolLabel(p.symbol)), h(v.Model), fmtNum(r.SignalPrice), p.qty, time.Unix(p.expires, 0).In(kst).Format("15:04:05"), h(v.Reason), action, action)
-	}
-	return b.String()
 }
 
 func (s *store) changePrimary(model string, admin bool) string {

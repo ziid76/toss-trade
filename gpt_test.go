@@ -255,18 +255,20 @@ func TestGPTBackup(t *testing.T) {
 		t.Fatal("setup")
 	}
 	panel := s.gptPanel("", p)
-	if s.backupAction(p, now) != "" || strings.Contains(panel, "<script>untrusted()") || !strings.Contains(panel, "&lt;script&gt;untrusted()") {
-		t.Fatal("live")
+	if strings.Contains(panel, "<script>untrusted()") || strings.Contains(panel, "실거래 매수 승인") {
+		t.Fatal("manual approval panel")
 	}
-	action := url.Values{"gpt_action": {"approve"}, "signal": {"wrong"}}
-	s.gptAdmin(action)
 	if s.backupAction(p, now) != "" {
-		t.Fatal("wrong ID")
+		t.Fatal("incomplete live signal")
 	}
-	action.Set("signal", p.ID)
-	msg := s.gptAdmin(action)
+	p.QtyEst = 1
+	r.QtyEst = 1
+	r.Created = p.CreatedAt
+	r.Model = c.Model
+	r.Side = "BUY"
+	s.saveComparisons(comparisons{r})
 	if s.backupAction(p, now) != "approve" || s.backupAction(p, now) != "" {
-		t.Fatal(msg)
+		t.Fatal("automatic live backup")
 	}
 	f.Set("gpt_key", "")
 	s.gptAdmin(f)

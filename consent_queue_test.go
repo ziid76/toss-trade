@@ -1,9 +1,7 @@
 package main
 
 import (
-	"net/url"
 	"testing"
-	"time"
 )
 
 func TestPrimaryAbstentionOverridesEveryBackup(t *testing.T) {
@@ -22,7 +20,7 @@ func TestPrimaryAbstentionOverridesEveryBackup(t *testing.T) {
 		p := &PendingDecision{ID: r.ID, Symbol: r.Symbol, Mode: r.Mode, QtyEst: r.QtyEst, CreatedAt: 100, ExpiresAt: 1300, ReviewRevision: c.Revision, TwoStage: true}
 		st.PendingDecision = p
 		for _, at := range []int64{105, 279, 280} {
-			if c.reviewable(buyRole(p), &r, at).Model != "" || c.pick(&r, at).Verdict != "" {
+			if c.pick(&r, at).Verdict != "" {
 				t.Fatal("backup took over", backup)
 			}
 			jobs := e.processWatches(st, c, set, []string{p.Symbol}, at, false)
@@ -38,41 +36,15 @@ func TestPrimaryAbstentionOverridesEveryBackup(t *testing.T) {
 		}
 	}
 }
-func TestConcurrentAdminConsentKeepsScanOpen(t *testing.T) {
+func TestLegacyConsentNotSubmitted(t *testing.T) {
 	e, s, c := setupRoles(t)
-	cfg := s.loadConfig()
-	cfg.Trading.Mode = "live"
-	if err := s.saveConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().Unix()
-	c.Retry = &retryPolicy{Count: 0}
+	r := roleRow(c, "BUY", "live", 100)
+	r.Rounds = []entryRound{{At: 100}}
+	s.saveComparisons(comparisons{r})
 	st := newState()
-	symbols := []string{"005930", "000660", "035720"}
-	rows := comparisons{}
-	for _, sym := range symbols[:2] {
-		r := roleRow(c, "BUY", "live", now-10)
-		r.ID = sym
-		r.Symbol = sym
-		rows = append(rows, r)
-		s.saveComparisons(rows)
-		st.PendingDecision = &PendingDecision{ID: sym, Symbol: sym, Mode: r.Mode, QtyEst: r.QtyEst, CreatedAt: r.Created, ExpiresAt: r.Created + 1200, ReviewRevision: c.Revision, TwoStage: true}
-		e.processWatches(st, c, cfg.settings(), symbols, now, true)
-		if st.PendingDecision != nil || !st.watching(sym) || st.watching(symbols[2]) {
-			t.Fatal("scan blocked", sym)
-		}
-	}
-	if len(liveReviews(st)) != 2 || s.saveState(st) != nil {
-		t.Fatal("missing approval")
-	}
-	s.gptAdmin(url.Values{"gpt_action": {"approve"}, "signal": {symbols[1]}, "revision": {c.Revision}, "leader": {c.Model}})
-	st = s.loadState()
-	e.processWatches(st, c, cfg.settings(), symbols, now, false)
-	if st.PendingDecision != nil {
-		t.Fatal("scheduler consumed approval")
-	}
-	e.processWatches(st, c, cfg.settings(), symbols, now, true)
-	if st.PendingDecision == nil || st.PendingDecision.ID != symbols[1] || st.PendingDecision.Round != 0 || len(st.Rechecks) != 1 || st.Rechecks[0].ID != symbols[0] || st.Rechecks[0].ExpiresAt != now+1190 {
-		t.Fatal("wrong approval or changed expiry", st)
+	st.Rechecks = []*PendingDecision{{ID: r.ID, Mode: r.Mode, Symbol: r.Symbol, QtyEst: r.QtyEst, ConsentOnly: true, CreatedAt: 100, ExpiresAt: 700, ReviewRevision: c.Revision}}
+	e.processWatches(st, c, defaultTrading(), []string{r.Symbol}, 200, true)
+	if st.PendingDecision != nil || len(st.Rechecks) != 0 {
+		t.Fatal("legacy approval reused")
 	}
 }

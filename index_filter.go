@@ -434,7 +434,7 @@ func (e *engine) fetchIndexQuote(cfg *Config, st *State, market string) (*IndexQ
 	prices := get("prices", url.Values{"symbols": {market}})
 	daily := get(market+"/candles", url.Values{"interval": {"1d"}, "count": {"2"}})
 	minutes := get(market+"/candles", url.Values{"interval": {"1m"}, "count": {"16"}})
-	now := time.Now().In(kst)
+	now := e.now().In(kst)
 	q, parseNote := parseIndexQuote(market, prices, daily, minutes, now)
 	if parseNote != "" {
 		e.log(fmt.Sprintf("지수 파싱 %s: %s", market, parseNote))
@@ -504,7 +504,7 @@ func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expir
 		market, fallback = marketForSymbol(symbol, e.store.candidateMarkets())
 	}
 	q, parseNote := e.fetchIndexQuote(cfg, st, market)
-	now := time.Now().In(kst)
+	now := e.now().In(kst)
 	allow, reason := evaluateIndexFilter(q)
 	if !allow {
 		if !q.OK && parseNote != "" {

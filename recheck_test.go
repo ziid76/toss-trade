@@ -108,7 +108,7 @@ func TestDeferredBuyRounds(t *testing.T) {
 		t.Fatal(r)
 	}
 }
-func TestRetryConsentAndPriceLimit(t *testing.T) {
+func TestAutomaticLiveRetryAndPriceLimit(t *testing.T) {
 	e, s, c := setupRoles(t)
 	r := roleRow(c, "BUY", "live", 100)
 	r.Rounds = []entryRound{{At: 100}, {At: 280}}
@@ -117,12 +117,6 @@ func TestRetryConsentAndPriceLimit(t *testing.T) {
 	p := &PendingDecision{ID: r.ID, Symbol: r.Symbol, Price: 100, Mode: r.Mode, CreatedAt: r.Created, ExpiresAt: 700, QtyEst: r.QtyEst, ReviewRevision: c.Revision, TwoStage: true}
 	st.Rechecks = []*PendingDecision{p}
 	tick := func() { e.processWatches(st, c, defaultTrading(), []string{r.Symbol}, 300, true) }
-	tick()
-	if st.PendingDecision != nil || !st.watching(r.Symbol) {
-		t.Fatal("live consent bypassed")
-	}
-	r.Leader, r.Human = r.Model, "approve"
-	s.saveComparisons(comparisons{r})
 	tick()
 	if st.PendingDecision != p || len(st.Rechecks) > 0 {
 		t.Fatal("approved retry not restored")

@@ -224,7 +224,7 @@ func (e *engine) pruneWatches(st *State, c gptSettings, set TradingSettings, now
 		if p == nil {
 			continue
 		}
-		if c.Mode != "internal" || c.Key == "" || (!p.ConsentOnly && !c.rechecksEnabled()) || p.ReviewRevision != c.Revision || !set.RequireMuse || p.Mode != set.Mode || !validSignal(p, now) || st.findPosition(p.Symbol) != nil {
+		if c.Mode != "internal" || c.Key == "" || p.ConsentOnly || !c.rechecksEnabled() || p.ReviewRevision != c.Revision || !set.RequireMuse || p.Mode != set.Mode || !validSignal(p, now) || st.findPosition(p.Symbol) != nil {
 			e.finishWatch(st, p, "만료 또는 설정·보유 변경", now.Unix())
 			continue
 		}
@@ -246,12 +246,7 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 	rows := e.store.comparisons()
 	if p := st.PendingDecision; p != nil && p.TwoStage && p.Mode == set.Mode && p.ReviewRevision == c.Revision {
 		r := rows.find(p.ID)
-		if p.Mode == "live" && c.reviewable(buyRole(p), r, now).Verdict == "approve" {
-			p.ConsentOnly = true
-			st.Rechecks = append(st.Rechecks, p)
-			st.PendingDecision, st.Approved = nil, nil
-			e.log("관리자 매수 승인 대기 · 신규 탐색 계속 · " + p.Symbol + " · " + p.ID)
-		} else if buyRole(p).matches(r, now) && r.Revision == c.Revision && r.hasAbstention() && r.Used == "" && r.FinalDecision == "" {
+		if buyRole(p).matches(r, now) && r.Revision == c.Revision && r.hasAbstention() && r.Used == "" && r.FinalDecision == "" {
 			if !c.rechecksEnabled() || len(r.Rounds) == 0 {
 				e.finishWatch(st, p, "주도 모델 유보 · 추가 재판단 없음", now)
 				st.PendingDecision, st.Approved = nil, nil
@@ -272,13 +267,11 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 		if r != nil && (r.Used != "" || r.FinalDecision != "") {
 			continue
 		}
-		if r == nil || !buyRole(p).matches(r, now) || r.Revision != c.Revision || (!p.ConsentOnly && len(r.Rounds) == 0) || !slices.Contains(universe, p.Symbol) || st.Cooldown[p.Symbol] > now || stopLossReentryBlocked(st, p.Symbol, set) {
+		if r == nil || !buyRole(p).matches(r, now) || r.Revision != c.Revision || p.ConsentOnly || len(r.Rounds) == 0 || !slices.Contains(universe, p.Symbol) || st.Cooldown[p.Symbol] > now || stopLossReentryBlocked(st, p.Symbol, set) {
 			e.finishWatch(st, p, "유효 조건 종료", now)
 			continue
 		}
-		if !p.ConsentOnly {
-			p.Round = len(r.Rounds)
-		}
+		p.Round = len(r.Rounds)
 		v := c.pick(r, now)
 		if v.Verdict == "reject" || r.Human == "reject" {
 			if e.store.internalBuy(c, p, now) == "reject" {
@@ -290,31 +283,13 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 		}
 		if v.Verdict == "approve" {
 			e.retryStatus(p, 0, "")
-			if p.Mode == "live" && r.Human == "approve" && r.Leader != v.Model {
-				e.finishWatch(st, p, "관리자 승인 모델 불일치", now)
-				continue
-			}
-			if consume && st.PendingDecision == nil && (p.Mode == "paper" || r.Human == "approve") {
+			if consume && st.PendingDecision == nil {
 				st.PendingDecision = p
 				continue
 			}
 			kept = append(kept, p)
 			continue
 		}
-		if p.ConsentOnly {
-			if !r.hasAbstention() || !c.rechecksEnabled() || len(r.Rounds) == 0 || r.Human != "" {
-				e.finishWatch(st, p, "승인 대기 중 모델 판단 변경", now)
-				continue
-			}
-			p.ConsentOnly = false
-			p.Round = len(r.Rounds)
-			p.ExpiresAt = min(p.ExpiresAt, p.CreatedAt+int64(policy.TTL*60))
-			if p.ExpiresAt <= now {
-				e.finishWatch(st, p, "재판단 만료", now)
-				continue
-			}
-		}
-
 		last := r.Rounds[p.Round-1]
 		due := policy.due(last, p.Round)
 		if r.awaiting(now, c.Wait) {

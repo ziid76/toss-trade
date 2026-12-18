@@ -290,17 +290,11 @@ func (s *server) dashboardSignals(cfg *Config, st *State, signals []*SignalRecor
 					x.NextRetry, x.RetryDelay = "", ""
 					x.Decision = "엔진 반영 대기"
 				}
-				if a.Mode == "live" && (pick == "approve" || pick == "sell") {
-					switch r.Human {
-					case "":
-						x.Decision = "관리자 확인 대기"
-					case "approve":
-						x.Decision = "관리자 승인 · 실행 대기"
-					case "reject":
-						x.Decision = "관리자 거절 · 반영 대기"
-					}
-				}
+
 			}
+		}
+		if a.OrderStatus != "" && !x.Filled && !x.Waiting {
+			x.Decision = a.OrderStatus
 		}
 		out = append(out, x)
 	}

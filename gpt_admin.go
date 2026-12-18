@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 var modelPresets = []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"}
@@ -119,38 +118,6 @@ func (s *store) gptAdmin(f url.Values) string {
 		} else {
 			c.Mode = "off"
 		}
-	case "approve", "reject":
-		if c.internal() {
-			return s.confirmRole(c, f)
-		}
-		st := s.loadState()
-		p := st.PendingDecision
-		cfg := s.loadConfig()
-		if p == nil || p.ID != f.Get("signal") || p.Mode != "live" || cfg == nil || cfg.settings().Mode != "live" || !cfg.settings().RequireMuse || s.loadDecision() != nil {
-			return "유효한 실거래 대기 신호가 없거나 다른 명령이 접수됐습니다."
-		}
-		rows := s.comparisons()
-		r := rows.find(p.ID)
-		now := time.Now().Unix()
-		final := c.manualFinal(p, r, now)
-		if final != (f.Get("review_stage") == "final") || !final && !c.ready(p, r, now) || r.Human != "" || !final && action == "approve" && r.Verdict != "approve" {
-			return "승인할 수 없는 신호입니다."
-		}
-		if action == "reject" {
-			st.PendingDecision, st.Approved = nil, nil
-			st.Cooldown[p.Symbol] = time.Now().Unix() + 1800
-			if s.saveState(st) != nil {
-				return "거절 저장 실패"
-			}
-			r.Used = "관리자 reject"
-			s.saveComparisons(rows)
-			return "대기 신호 취소 완료 · 30분간 해당 종목 진입 중단"
-		}
-		r.Human = action
-		if !s.saveComparisons(rows) {
-			return "검토 결과 저장 실패"
-		}
-		return "관리자 검토 저장 완료 · 다음 틱에 가격과 지수를 재검증합니다."
 	default:
 		return "지원하지 않는 요청입니다."
 	}
@@ -248,7 +215,7 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
  <p class="card-sub">해당 조직의 현재 잔액을 입력하면 이후 조직 전체 사용액을 차감해 추정합니다. 무료 크레딧, 자동 충전, 만료, 환불, 비용 집계 지연으로 실제 잔액과 다를 수 있습니다. 충전 후 다시 입력하세요.</p>
  <form class="ai-tools" id="creditForm"><label>현재 잔액 (USD)<input type="number" name="balance" step="any" required></label>
  <button type="submit">기준 잔액 저장</button></form></details></div>
- <p class="ai-note">기계적 진입을 끄세요. 내부 GPT 모드는 매수·매도·정기 검토에 적용합니다. 주도 모델의 API 오류 또는 응답 시간 초과 시에만 백업을 적용합니다. 매수 유보 시 설정한 횟수만큼 재검토합니다. 실거래 GPT 매수·매도는 새로고침 후 직접 승인하세요. 손절과 강제 청산은 유지됩니다.</p>
+ <p class="ai-note">기계적 진입을 끄세요. 내부 GPT 모드는 매수·매도·정기 검토에 적용합니다. 주도 모델의 API 오류 또는 응답 시간 초과 시에만 백업을 적용합니다. 매수 유보 시 설정한 횟수만큼 재검토합니다. 실거래에서도 엔진이 조건을 재검증한 후 개별 확인 없이 자동 주문합니다. 손절과 강제 청산은 유지됩니다.</p>
  <script>
  (()=>{
  const f=document.getElementById('ai-settings'), field=n=>f.elements.namedItem(n).value;
@@ -298,23 +265,8 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
  f.addEventListener('change',update);update();
  })();
  </script>`, csrf, modelOptions(ids, c.Model))
-	rows := s.comparisons()
-	if c.internal() {
-		b.WriteString(s.roleForms(csrf, c, rows))
-	} else if p != nil {
-		r := rows.find(p.ID)
-		if c.manualFinal(p, r, time.Now().Unix()) && r.Human == "" {
-			fmt.Fprintf(&b, `<form class="warn" method="post">%s<input type="hidden" name="review_stage" value="final"><input type="hidden" name="signal" value="%s"><strong>최종 검토 · %s · 신호가 %s원 · 예상 %d주</strong><p>Muse 승인 · %s</p><p>%s 승인 · %s</p><div class="btn-row"><button name="gpt_action" value="approve" onclick="return confirm('실거래 진입을 승인할까요?')">실거래 매수 승인</button><button name="gpt_action" value="reject">진입 거절</button></div></form>`, csrf, h(p.ID), h(s.symbolLabel(p.Symbol)), fmtNum(p.Price), p.QtyEst, h(r.MuseReason), h(r.Final.Model), h(r.Final.Reason))
-		} else if p.Mode == "live" && c.ready(p, r, time.Now().Unix()) && r.Human == "" {
-			fmt.Fprintf(&b, `<form method="post">%s<input type="hidden" name="signal" value="%s"><p>실거래 검토 · %s · 신호가 %s원 · 예상 %d주 · %s %s</p><p>%s</p><div class="btn-row">`, csrf, h(p.ID), h(p.Symbol), fmtNum(p.Price), p.QtyEst, h(r.Model), h(verdictLabel(r.Verdict)), h(r.Reason))
-			if r.Verdict == "approve" {
-				b.WriteString(`<button name="gpt_action" value="approve" onclick="return confirm('실제 매수 진입을 승인할까요?')">실거래 매수 승인</button>`)
-			}
-			b.WriteString(`<button name="gpt_action" value="reject">백업 거절</button></div></form>`)
-		}
-	}
 	// 모델별 장중 시그널 비교와 판단 사유 메시지는 모델 백테스트 화면으로 통합했습니다.
-	b.WriteString(`<p class="ai-note">모델별 장중 시그널 비교, 판단 사유, 종목·시그널 금액별 결과는 <a href="backtest">모델 백테스트</a> 화면에서 확인하세요. 이 화면에서는 GPT 설정과 실거래 승인만 다룹니다.</p>`)
+	b.WriteString(`<p class="ai-note">모델별 장중 시그널 비교, 판단 사유, 종목·시그널 금액별 결과는 <a href="backtest">모델 백테스트</a> 화면에서 확인하세요. 이 화면에서 GPT 작동 방식과 모델을 설정합니다.</p>`)
 	return b.String() + "</section>"
 }
 func (r comparison) reviews() []modelReview {

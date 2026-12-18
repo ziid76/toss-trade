@@ -6,8 +6,8 @@ func (s *store) signalProgress(p *PendingDecision) string {
 	// GPT 모델들이 1차 판단을 기록하고, 최종 결정은 Muse(주모델) 검토가 내립니다.
 	r := s.comparisons().find(p.ID)
 	if c := s.gptSettings(); c.internal() {
-		if r != nil && p.Mode == "live" && r.Human == "" && c.pick(r, time.Now().Unix()).Verdict == "approve" {
-			return "GPT 매수 의견 · 관리자 승인 대기"
+		if r != nil && c.pick(r, time.Now().Unix()).Verdict == "approve" {
+			return "GPT 매수 승인 · 주문 조건 재검증 대기"
 		}
 		return "GPT 주도 모델 판단 대기"
 	}
@@ -126,10 +126,6 @@ func (s *store) triggerFinal(p PendingDecision) {
 			s.syncJudgmentsFromComparison(row, stamp)
 		}
 	}(*r)
-}
-
-func (c gptSettings) manualFinal(p *PendingDecision, r *comparison, now int64) bool {
-	return c.matches(p, r) && p.Mode == "live" && now < p.ExpiresAt && r.Used == "" && r.Muse == "approve" && r.Final != nil && r.Final.Verdict == "approve"
 }
 
 // 매수 최종 결정은 Muse(주모델) 검토 결과입니다. GPT 1차·최종 판단은

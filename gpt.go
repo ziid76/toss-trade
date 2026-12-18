@@ -404,21 +404,18 @@ func (s *store) backupAction(p *PendingDecision, now int64) string {
 	if !c.ready(p, r, now) {
 		return ""
 	}
-	if p.Mode == "live" {
-		if r.Human != "approve" || r.Verdict != "approve" {
-			return ""
-		}
-		r.Used = "관리자 " + r.Human
-	} else if p.Mode == "paper" {
-		r.Used = "모의 " + r.Verdict
-	} else {
+	if p.Mode != "paper" && p.Mode != "live" || r.Human == "reject" {
 		return ""
 	}
+	if p.Mode == "live" && (!buyRole(p).matches(r, now) || r.Model != c.backupModel()) {
+		return ""
+	}
+	r.Used = "GPT 백업 · " + r.Verdict
+	r.FinalDecision = r.Verdict
+	r.Leader = r.Model
 	if !s.saveComparisons(rows) {
 		return ""
 	}
-	if p.Mode == "live" {
-		return r.Human
-	}
+	s.updateSignalResult(p.ID, r.Verdict, 0, false)
 	return r.Verdict
 }
