@@ -168,6 +168,9 @@ func renderLogTable(lines []string, newestFirst bool) string {
 }
 
 type todayDashboardData struct {
+	Signals          []dashboardSignal    `json:"signals"`
+	MuseBuys         []string             `json:"museBuys"`
+	InternalGPT      bool                 `json:"internalGPT"`
 	GeneratedAt      string               `json:"generatedAt"`
 	Today            string               `json:"today"`
 	SelectedDate     string               `json:"selectedDate"`
@@ -382,8 +385,9 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 	if soldCost > 0 {
 		day.ReturnRate = day.RealizedPnL / soldCost * 100
 	}
-	for _, sig := range s.store.loadSignals() {
-		if sig.Date != selectedDate {
+	signals := s.store.loadSignals()
+	for _, sig := range signals {
+		if sig == nil || sig.Date != selectedDate {
 			continue
 		}
 		if sig.Side == "SELL" {
@@ -487,6 +491,9 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		signalActive = true
 		if pd.TwoStage {
 			signalBadge = "2단계 검토"
+			if s.store.gptSettings().internal() {
+				signalBadge = "GPT 매수 검토"
+			}
 			signalTone = "buy"
 			signalTitle = s.store.signalProgress(pd) + " · " + s.store.symbolLabel(pd.Symbol)
 			signalDetail = fmt.Sprintf("신호가 %s원 · 예상 %d주 · 만료 %s", fmtNum(pd.Price), pd.QtyEst, time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05"))
@@ -503,6 +510,12 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 				fmtNum(pd.Price), pd.Momentum*100, fmtNum(pd.Avg30),
 				time.Unix(pd.ExpiresAt, 0).In(kst).Format("15:04:05"))
 		}
+	case len(st.Rechecks) > 0 && set.Mode != "off":
+		signalActive = true
+		signalBadge = "재판단 대기"
+		signalTone = "warn"
+		signalTitle = fmt.Sprintf("유보 종목 %d건 관찰 중", len(st.Rechecks))
+		signalDetail = st.LastTickResult
 	case set.Mode == "off":
 		signalBadge = "거래 꺼짐"
 		signalTone = "off"
@@ -567,6 +580,9 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			case st.PendingDecision != nil && st.PendingDecision.Symbol == c.Symbol:
 				cv.SignalState = "PENDING"
 				cv.SignalLabel = "매수 신호"
+			case st.watching(c.Symbol):
+				cv.SignalState = "PENDING"
+				cv.SignalLabel = "재판단 관찰"
 			case st.Cooldown[c.Symbol] > nowUnix:
 				cv.SignalState = "COOLDOWN"
 				cv.SignalLabel = "쿨다운"
@@ -594,6 +610,9 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 	}
 
 	return todayDashboardData{
+		Signals:          s.dashboardSignals(cfg, st, signals, rawTrades, selectedDate, now),
+		MuseBuys:         s.store.museBuySummary(selectedDate),
+		InternalGPT:      s.store.gptSettings().internal(),
 		GeneratedAt:      now.Format("2006-01-02 15:04:05"),
 		Today:            today,
 		SelectedDate:     selectedDate,
@@ -966,6 +985,17 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
 .log-badge.log-sell{background:var(--neg-soft);color:var(--neg)}
 .log-badge.log-pos{background:var(--pos-soft);color:var(--pos)}
 .log-badge.log-warn{background:var(--warn-soft);color:var(--warn)}
+#signalFeed{max-height:620px;overflow:auto;scrollbar-gutter:stable}
+.feed-row{padding:15px 2px;border-top:1px solid var(--line);font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.feed-main{display:grid;grid-template-columns:1fr 1.2fr 1.35fr 1.7fr 1.15fr;gap:12px;align-items:start}
+.feed-main strong{display:block;font-size:15px;font-variant-numeric:tabular-nums}
+.feed-main small,.feed-row small{display:block;color:var(--muted);font-size:12px}
+.feed-vote{display:flex;gap:6px;align-items:center;justify-content:space-between;margin-bottom:3px}
+.feed-vote .badge{padding:2px 7px}
+.feed-reason{margin-top:8px;color:var(--muted)}
+.feed-row summary{cursor:pointer;color:var(--primary);font-weight:600;margin-top:5px}
+.feed-explain{border-left:3px solid var(--line);padding:4px 10px;margin:8px 0}
+@media(max-width:760px){.feed-main{grid-template-columns:1fr 1fr;gap:8px}.feed-main>div:first-child{grid-column:span 2;display:flex;align-items:center;flex-wrap:wrap;gap:6px}.feed-main strong{font-size:14px}}
 </style>
 </head>
 <body>
@@ -1004,6 +1034,24 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
   <section class="kpi-grid" id="kpiGrid"></section>
 
   <section class="signal-card" id="signalCard"></section>
+  <section class="card">
+    <div class="card-head"><div><h2 class="card-title" id="feedTitle">금일 시그널</h2>
+      <div class="card-sub" id="feedMeta"></div></div>
+      <div class="tabs" id="feedTabs" aria-label="시그널 필터">
+        <button type="button" class="tab active" data-kind="all">전체</button>
+        <button type="button" class="tab" data-kind="BUY">매수</button>
+        <button type="button" class="tab" data-kind="SELL">매도</button>
+        <button type="button" class="tab" data-kind="Waiting">검토 중</button>
+        <button type="button" class="tab" data-kind="Filled">체결</button>
+        <button type="button" class="tab" data-kind="none">체결 기록 없음</button>
+      </div>
+    </div>
+    <div id="signalFeed"></div>
+  </section>
+  <section class="card" id="museBuyCard" hidden>
+    <div class="card-head"><h2 class="card-title">Muse 매수 판단</h2><a class="pill" href="backtest">모델별 비교</a></div>
+    <div id="museBuys" style="overflow-wrap:anywhere;line-height:1.7;font-size:13px"></div>
+  </section>
 
   <section class="card">
     <div class="card-head">
@@ -1080,7 +1128,42 @@ const fmtPct = (n) => {
 const pnlClass = (n) => Number(n || 0) > 0 ? 'pos' : (Number(n || 0) < 0 ? 'neg' : '');
 const modeLabel = (m) => m === 'live' ? '실거래' : (m === 'paper' ? '모의투자' : '꺼짐');
 
+let feedKind='all';
+function renderSignalFeed(d){
+  const box=document.getElementById('signalFeed'), all=d.signals||[];
+  const open=new Set(Array.from(box.querySelectorAll('details[open]'),el=>el.dataset.key));
+  const list=all.filter(a=>feedKind==='all'||a.Side===feedKind||(feedKind==='none'?!a.Filled:a[feedKind]===true));
+  document.getElementById('feedTitle').textContent=(d.isTodaySelected?'금일':d.selectedDate)+' 시그널 · '+list.length+' / '+all.length+'건';
+  document.getElementById('feedMeta').textContent='최신순 · 검토 중 '+all.filter(a=>a.Waiting).length+'건 · 체결 '+all.filter(a=>a.Filled).length+'건'+(d.isTodaySelected?' · 등락률은 신호가 대비 가격 변화입니다.':' · 현재가는 오늘만 표시합니다.');
+  const badge=(text,tone)=>'<span class="badge '+tone+'">'+esc(text)+'</span>';
+  const tone=v=>['승인','매도'].includes(v)?'pos':['거절','오류'].includes(v)?'sell':['유보','분석 중'].includes(v)?'warn':'idle';
+  box.innerHTML=list.map(a=>{
+    const votes=a.Votes||[], seen=new Set();
+    const latest=votes.filter(v=>{const k=v.Model.toLowerCase()+(v.Role==='최종'?'#final':'');if(seen.has(k))return false;seen.add(k);return true;});
+    const model=v=>esc(v.Model)+(v.Role?' · '+esc(v.Role):'');
+    const summary=latest.map(v=>'<div class="feed-vote"><span>'+model(v)+(v.Round?' · '+esc(v.Round.split(' · ')[0]):'')+'</span>'+badge(v.Action,tone(v.Action))+'</div>').join('');
+    const details=votes.map(v=>'<div class="feed-explain"><small>'+esc(v.Round)+'</small><b>'+model(v)+' · '+esc(v.Action)+'</b> '+esc(v.Reason)+'</div>').join('');
+    const quote=!d.isTodaySelected?'조회일 기록':a.Current>0?
+      '<small>'+(a.Stale?'마지막 시세':'현재가')+' · '+esc(a.QuoteAt)+'</small><strong>'+fmtNum(a.Current)+'원</strong>'+
+      (a.Price>0?'<b class="'+pnlClass(a.Change)+'">'+fmtPct(a.Change)+'</b>':''):'시세 미수신';
+    return '<article class="feed-row"><div class="feed-main"><div>'+badge(a.Side==='SELL'?'매도':'매수',a.Side==='SELL'?'sell':'buy')+
+      '<strong>'+esc(a.Name||a.Symbol)+'</strong><small>'+esc(a.Symbol)+' · '+esc(a.Time)+'</small></div>'+
+      '<div><small>신호가'+(a.Mode?' · '+modeLabel(a.Mode):'')+'</small><strong>'+(a.Price>0?fmtNum(a.Price)+'원':'—')+'</strong><small>'+(a.Qty?'신호 수량 '+fmtNum(a.Qty)+'주':'')+'</small></div>'+
+      '<div>'+quote+'</div><div><small>AI 판단</small>'+(summary||'판단 기록 없음')+'</div>'+
+      '<div><small>엔진 결정 · 체결</small>'+badge(a.Decision,a.Waiting?'warn':tone(a.Decision))+
+      (a.Expiry?'<small>'+esc(a.Expiry)+' 만료</small>':'')+'<div>'+esc(a.Fill)+'</div></div></div>'+
+      '<div class="feed-reason"><b>발생 사유</b> '+esc(a.Reason)+'</div>'+
+      '<details data-key="'+esc(a.ID)+'"'+(open.has(a.ID)?' open':'')+'><summary>판단 근거와 회차 이력</summary>'+details+'<small>신호 ID · '+esc(a.ID)+'</small></details></article>';
+  }).join('')||'<div class="card-sub">표시할 시그널이 없습니다.</div>';
+}
+document.getElementById('feedTabs').addEventListener('click',event=>{
+  const target=event.target.closest('button[data-kind]');if(!target)return;
+  feedKind=target.dataset.kind;
+  document.querySelectorAll('#feedTabs button').forEach(b=>{b.classList.toggle('active',b===target);b.setAttribute('aria-pressed',String(b===target));});
+  renderSignalFeed(currentData);document.getElementById('signalFeed').scrollTop=0;
+});
 function render(d) {
+  renderSignalFeed(d);
   currentData = d;
   document.getElementById('subtitle').textContent = '오늘 ' + d.today + ' · 조회 날짜 ' + d.selectedDate + (d.isTodaySelected ? ' (오늘)' : '') + ' · 업데이트 ' + d.generatedAt;
   document.getElementById('prevDateLink').href = 'today?date=' + encodeURIComponent(d.prevDate);
@@ -1094,7 +1177,10 @@ function render(d) {
   dot.className = 'brand-dot ' + (d.mode === 'live' ? 'live' : (d.mode === 'paper' ? 'paper' : ''));
   const badge = document.getElementById('modeBadge');
   badge.className = 'pill mode-' + d.mode;
-  badge.textContent = modeLabel(d.mode) + (d.requireMuse ? ' · Muse승인' : ' · 기계적진입');
+  badge.textContent = modeLabel(d.mode) + (!d.requireMuse ? ' · 기계적진입' : d.internalGPT ? ' · GPT 주도' : ' · 주모델 검토');
+  const museBuys=d.museBuys||[];
+  document.getElementById('museBuyCard').hidden=!museBuys.length;
+  document.getElementById('museBuys').innerHTML=museBuys.map(x=>'<div>'+esc(x)+'</div>').join('');
 
   // KPIs
   const kpiHTML = ` + "`" + `

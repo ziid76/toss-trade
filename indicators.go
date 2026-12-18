@@ -268,13 +268,18 @@ func (e *engine) sampleAt(sym string, now time.Time, get func(string, url.Values
 }
 
 func (e *engine) refreshSamples(cfg *Config, st *State) {
-	if len(st.positions()) == 0 && st.PendingDecision == nil {
+	if len(st.positions()) == 0 && st.PendingDecision == nil && len(st.Rechecks) == 0 {
 		return
 	}
 	if !e.quantMu.TryLock() {
 		return
 	}
 	syms := map[string]bool{}
+	for _, p := range st.Rechecks {
+		if p != nil {
+			syms[p.Symbol] = true
+		}
+	}
 	for _, p := range st.positions() {
 		syms[p.Symbol] = true
 	}

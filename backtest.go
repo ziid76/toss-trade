@@ -348,7 +348,16 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 			if v.Model != "" && v.Verdict != "" {
 				sig.setVote(v.Model, v.Verdict, v.Reason, v.Usage.label(), false)
 			}
-			addUsage(v.Usage)
+			if len(c.Rounds) < 2 {
+				addUsage(v.Usage)
+			}
+		}
+		if len(c.Rounds) > 1 {
+			for _, round := range c.Rounds {
+				for _, v := range round.Votes {
+					addUsage(v.Usage)
+				}
+			}
 		}
 		if c.Final != nil && c.Final.Verdict != "" {
 			mName := c.Final.Model
@@ -364,7 +373,7 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 	}
 
 	// 3) model_judgments.json 통합 (최신 판정 우선, 매도 판단 sell/hold 포함)
-	judgments := s.store.loadModelJudgments()
+	judgments := reportJudgments(s.store.loadModelJudgments())
 	for _, mj := range judgments {
 		date := ""
 		if mj.ReceivedAt > 0 {
@@ -373,7 +382,7 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 		sig := ensureSig(mj.DecisionID, date, mj.Symbol, "", mj.SignalPrice, mj.ReceivedAt)
 		if mj.Side != "" {
 			sig.Side = mj.Side
-		} else if act := normalizeAction(mj.Action); act == "sell" || act == "hold" {
+		} else if act := normalizeAction(mj.Action); act == "sell" {
 			sig.Side = "SELL"
 		}
 		if mj.Qty > 0 && sig.QtyEst == 0 {
@@ -508,7 +517,9 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 					st.PendingCount++
 				}
 			case "hold":
-				st.HoldCount++
+				if sig.Side == "SELL" {
+					st.HoldCount++
+				}
 				if !hasOut {
 					st.PendingCount++
 				}
@@ -594,7 +605,7 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 		for m, v := range sig.Votes {
 			vote := signalModelVote{Model: m, Action: v.Action, Reason: v.Reason, Usage: v.Usage, Applied: v.Applied}
 			allVotes = append(allVotes, vote)
-			if v.Action == "sell" || v.Action == "hold" || sig.Side == "SELL" {
+			if v.Action == "sell" || sig.Side == "SELL" {
 				sellVotes = append(sellVotes, vote)
 			} else {
 				buyVotes = append(buyVotes, vote)
@@ -918,7 +929,7 @@ const pnlClass = (n) => Number(n || 0) > 0 ? 'pos' : (Number(n || 0) < 0 ? 'neg'
 const fmtNum = (n) => Math.round(Number(n || 0)).toLocaleString('ko-KR');
 const fmtSigned = (n) => (Number(n || 0) > 0 ? '+' : '') + fmtNum(n);
 const fmtPct = (n) => (Number(n || 0) > 0 ? '+' : '') + Number(n || 0).toFixed(2) + '%';
-const actionLabel = (a) => ({approve:'승인', reject:'거절', sell:'매도', hold:'보유', abstain:'유보', pending:'분석 중', error:'오류'}[a] || a);
+const actionLabel = (a) => ({approve:'승인', reject:'거절', buy_hold:'매수 보류', sell:'매도', hold:'보유', abstain:'유보', pending:'분석 중', error:'오류'}[a] || a);
 const actionClass = (a) => a === 'approve' ? 'pos' : (a === 'reject' || a === 'sell' ? 'sell' : (a === 'hold' ? 'warn' : 'idle'));
 
 document.getElementById('primaryPill').textContent = '주모델: ' + REPORT.primaryModel.toUpperCase();
@@ -1004,10 +1015,10 @@ if (!REPORT.symbolSummary || !REPORT.symbolSummary.length) {
     '</tr></thead><tbody>' + symRows + '</tbody></table></div>';
 }
 
-function voteCell(votes) {
+function voteCell(votes, buy=false) {
   if (!votes || !votes.length) return '<span class="card-sub">-</span>';
   return '<div class="vote-list">' + votes.map(v =>
-    '<div class="vote-item"><span class="badge ' + actionClass(v.action) + '">' + esc(v.model) + ': ' + esc(actionLabel(v.action)) + '</span>' +
+    '<div class="vote-item"><span class="badge ' + actionClass(v.action) + '">' + esc(v.model) + ': ' + esc(actionLabel(buy && v.action==='hold'?'buy_hold':v.action)) + '</span>' +
     (v.applied ? ' <span class="badge buy">반영</span>' : '') +
     (v.reason ? '<div class="vote-reason">' + esc(v.reason) + '</div>' : '') +
     (v.usage && v.usage !== '토큰 정보 없음' ? '<div class="vote-usage">' + esc(v.usage) + '</div>' : '') +
@@ -1036,7 +1047,7 @@ if (!REPORT.recentSignals || !REPORT.recentSignals.length) {
       '<td><strong>' + esc(s.name) + '</strong><div class="card-sub">' + esc(s.symbol) + '</div></td>' +
       '<td>' + sideBadge + '</td>' +
       '<td class="td-right">' + amountCell + '</td>' +
-      '<td>' + voteCell(s.buyVotes) + '</td>' +
+      '<td>' + voteCell(s.buyVotes,true) + '</td>' +
       '<td>' + voteCell(s.sellVotes) + '</td>' +
       '<td>' + finalCell + '</td>' +
       '<td class="td-right">' + resultCell + '</td>' +

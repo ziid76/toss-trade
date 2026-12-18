@@ -20,6 +20,9 @@ func (c gptSettings) pick(r *comparison, now int64) modelReview {
 	}
 	first := r.reviews()[0]
 	deadline := r.Created + int64(c.Wait)
+	if n := len(r.Rounds); n > 1 {
+		deadline = r.Rounds[n-1].At + int64(c.Wait)
+	}
 	if valid(first.Verdict) && (first.Verdict == "reject" || first.Verdict == "hold" || r.PrimaryAt == 0 || r.PrimaryAt <= deadline || c.BackupModel == "") {
 		return first
 	}
@@ -113,6 +116,11 @@ func (s *store) internalSell(c gptSettings, p *PendingSell, now int64) string {
 
 func liveReviews(st *State) []roleSignal {
 	var list []roleSignal
+	for _, p := range st.Rechecks {
+		if p != nil && p.Mode == "live" {
+			list = append(list, buyRole(p))
+		}
+	}
 	if p := st.PendingDecision; p != nil && p.Mode == "live" {
 		list = append(list, buyRole(p))
 	}
@@ -124,7 +132,7 @@ func liveReviews(st *State) []roleSignal {
 	return list
 }
 func (c gptSettings) reviewable(p roleSignal, r *comparison, now int64) modelReview {
-	if !p.matches(r, now) || r.Human != "" || r.Used != "" {
+	if !p.matches(r, now) || r.Human != "" || r.Used != "" || r.FinalDecision != "" {
 		return modelReview{}
 	}
 	v := c.pick(r, now)
@@ -166,6 +174,9 @@ func (s *store) roleForms(csrf string, c gptSettings, rows comparisons) string {
 			continue
 		}
 		action := "매수"
+		if n := len(r.Rounds); n > 1 {
+			action = fmt.Sprintf("매수 %d차 (판단가 %s원)", n, fmtNum(r.Rounds[n-1].Price))
+		}
 		if p.side == "SELL" {
 			action = "매도"
 		}

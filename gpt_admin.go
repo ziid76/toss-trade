@@ -98,6 +98,13 @@ func (s *store) gptAdmin(f url.Values) string {
 		if c.Mode != "off" && c.Mode != "paused" && c.Key == "" {
 			return "GPT 키가 필요합니다."
 		}
+		if f.Has("retry_count") {
+			p, err := parseRetryPolicy(f)
+			if err != nil {
+				return err.Error()
+			}
+			c.Retry = &p
+		}
 		c.Wait = wait
 		if c.Mode == "both" {
 			c.Wait = max(360, c.Wait)
@@ -211,8 +218,9 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 	}
 	fmt.Fprintf(&b, `</div></fieldset><label class="field">평일 오전 8시 후보 보고서 · 별도 유료 웹 검색<select name="morning_model"><option value="">사용 안 함</option>%s</select></label>
  <p class="card-sub">장중 GPT 설정·거래 모드와 별도로 동작합니다. 유효한 Muse 후보와 관심종목의 코드·이름을 전송합니다. 휴장일도 평일이면 실행하며 매수 후보를 자동 변경하지 않습니다.</p>`, modelOptions(modelPresets, c.MorningModel))
+	b.WriteString(retryFields(c.retryPolicy()))
 	b.WriteString(`
- <p id="ai-count" class="card-sub" aria-live="polite">모델별로 API 요금이 발생하며 같은 모델은 한 번만 호출합니다.</p>
+ <p id="ai-count" class="card-sub" aria-live="polite">모델별로 API 요금이 발생하며 같은 모델은 회차별로 한 번만 호출합니다.</p>
  </div><div class="ai-actions"><button class="primary" name="gpt_action" value="save">GPT 설정 저장</button><span class="card-sub">저장하면 이전 신호의 GPT 의견은 백업에 사용할 수 없습니다.</span></div></form>`)
 	fmt.Fprintf(&b, `<form method="post" class="ai-block ai-tools">%s
  <label class="field">연결 테스트 모델<select name="test_model">%s</select></label>
@@ -274,7 +282,8 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
  const count=boxes.filter(x=>x.checked).length;
  const msg=count>2?'추가 모델을 2개까지만 선택하세요.':mode==='off'?'GPT 호출이 꺼져 있습니다.':(mode==='backup'?'Muse 무응답 시 ':'신호 발생 즉시 ')+models.size+'개 모델 호출 · 같은 모델은 한 번만 호출합니다.';
  document.getElementById('legacy-final').style.display=internal||mode==='paused'?'none':'';
- document.getElementById('ai-count').textContent=mode==='paused'?'장중 GPT 호출 중지':internal?'신호당 '+models.size+'개 GPT 병렬 호출 · 백업과 참고 모델도 과금됩니다.':msg;
+ document.getElementById('retry-settings').hidden=!internal;
+ document.getElementById('ai-count').textContent=mode==='paused'?'장중 GPT 호출 중지':internal?'최초 '+models.size+'개 GPT 병렬 호출 · 백업과 참고 모델, 재판단도 과금됩니다.':msg;
  f.querySelector('button').disabled=count>2;
  }
  f.addEventListener('change',update);update();

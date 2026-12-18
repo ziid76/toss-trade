@@ -43,6 +43,12 @@ func (s *store) upsertModelJudgment(decisionID, model, action, reason, symbol, s
 	rows := s.loadModelJudgments()
 	for _, r := range rows {
 		if r.DecisionID == decisionID && r.Model == model && r.Side == side {
+			if side == "BUY" && model == "muse" && r.Action == "hold" && action != "hold" {
+				continue
+			}
+			if r.Action == "abstain" && len(stamps) > 0 && stamps[0].model == model {
+				r.ReceivedAt, r.Indicators = stamps[0].at, stamps[0].metrics
+			}
 			r.Action, r.Reason, r.Symbol = action, reason, symbol
 			r.SignalPrice, r.Qty, r.Applied = signalPrice, qty, r.Applied || applied
 			s.saveModelJudgments(rows)
@@ -321,6 +327,7 @@ func (e *engine) recordSellSignal(st *State, pos *Position, price float64, qty i
 	metrics := e.store.latestIndicators(pos.Symbol, time.Now().Unix())
 	names := e.store.candidateNames()
 	e.recordSignal(&SignalRecord{
+		Reason:     strings.TrimSpace(reason + " " + detail),
 		Indicators: metrics, EntryID: pos.SignalID, Mode: pos.Mode,
 		ID: id, Date: today, Symbol: pos.Symbol, Name: names[pos.Symbol],
 		Side: "SELL", SignalPrice: price, CreatedAt: nowUnix,

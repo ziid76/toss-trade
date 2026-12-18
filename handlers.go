@@ -302,29 +302,90 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	st := s.store.loadState()
 	sym := strings.ToUpper(strings.TrimSpace(toString(input["symbol"])))
 	side, signalPrice, qty := "BUY", 0.0, int64(0)
-	if st.PendingDecision != nil && st.PendingDecision.ID == decisionID {
-		if sym == "" {
-			sym = st.PendingDecision.Symbol
-		}
-		signalPrice, qty = st.PendingDecision.Price, st.PendingDecision.QtyEst
-	}
-	if st.PendingSell != nil && st.PendingSell.ID == decisionID {
-		side = "SELL"
-		if sym == "" {
-			sym = st.PendingSell.Symbol
-		}
-		signalPrice, qty = st.PendingSell.Price, st.PendingSell.Qty
-	}
-	if roles.internal() {
+	pd, ps := st.PendingDecision, st.PendingSell
+	buyMatch := pd != nil && pd.ID == decisionID
+	sellMatch := ps != nil && ps.ID == decisionID
+	switch {
+	case buyMatch:
+		sym, signalPrice, qty = pd.Symbol, pd.Price, pd.QtyEst
+	case sellMatch:
+		sym, side, signalPrice, qty = ps.Symbol, "SELL", ps.Price, ps.Qty
+	default:
 		// An observer can reply after the engine has already consumed the signal.
 		for _, sig := range s.store.loadSignals() {
-			if sig.ID == decisionID {
+			if sig != nil && sig.ID == decisionID {
 				sym, side, signalPrice, qty = sig.Symbol, sig.Side, sig.SignalPrice, sig.QtyEst
 				break
 			}
 		}
 	}
 	judgments := s.store.loadModelJudgments()
+	previous := s.store.loadDecision()
+	if !buyMatch && !sellMatch {
+		for _, j := range judgments {
+			if j != nil && j.DecisionID == decisionID && j.Side == "SELL" {
+				side = "SELL"
+				break
+			}
+		}
+	}
+	// Reference Muse submissions are acknowledged even though they never drive orders.
+	history, last := priorDecision(judgments, decisionID, model, side == "SELL")
+	if model == "muse" && buyMatch && pd.MuseAction != "" && (last == nil || history.MuseAction == "hold" && pd.MuseActionAt >= history.MuseActionAt) {
+		history = *pd
+	}
+	duplicate := false
+	if applied || model == "muse" {
+		canRecheck := buyMatch && nowUnix < pd.ExpiresAt && !buyDecisionDuplicate(&history, nowUnix)
+		duplicate = history.MuseAction != "" && !canRecheck
+		if model == "muse" && buyMatch {
+			if r := s.store.comparisons().find(decisionID); r != nil && (r.Muse == "approve" || r.Muse == "reject") {
+				duplicate = true
+			}
+		}
+		if applied {
+			approved := buyMatch && st.Approved != nil && st.Approved.ID == decisionID
+			queued := previous != nil && previous.DecisionID == decisionID
+			consumed := decisionID == st.LastDecisionID && !(canRecheck && history.MuseAction == "hold")
+			duplicate = duplicate || approved || queued || consumed || sellMatch && ps.MuseAction != ""
+		}
+	}
+	if duplicate {
+		s.store.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"ok": true, "duplicate": true, "applied": false, "decisionId": decisionID, "action": action, "model": model, "primaryModel": primaryModel})
+		return
+	}
+	if applied && side == "SELL" && !sellMatch {
+		s.store.mu.Unlock()
+		writeError(w, 409, "이미 종료된 매도 신호입니다.")
+		return
+	}
+	if (buyMatch && action == "sell") || (sellMatch && action != "sell" && action != "hold") {
+		s.store.mu.Unlock()
+		writeError(w, 400, "신호 종류와 판단 명령이 일치하지 않습니다.")
+		return
+	}
+	if applied && previous != nil && previous.DecisionID != decisionID {
+		s.store.mu.Unlock()
+		writeError(w, 409, "앞선 명령을 처리 중입니다. 다음 엔진 실행 후 다시 전송하세요.")
+		return
+	}
+	if buyMatch && model == "muse" {
+		pd.MuseHoldCount = history.MuseHoldCount
+		markBuyDecision(pd, action, nowUnix)
+	}
+	if applied && (action == "approve" || action == "reject") && pd != nil && pd.TwoStage {
+		if cfg == nil || cfg.settings().Mode != pd.Mode || !cfg.settings().RequireMuse || !validSignal(pd, time.Now()) || !s.store.receiveReview(*pd, *data) {
+			s.store.mu.Unlock()
+			writeError(w, 409, "만료, 설정 변경 또는 기존 판단과 충돌한 검토입니다.")
+			return
+		}
+		// receiveReview already synchronized the judgment from the comparison.
+		s.store.saveState(st)
+		s.store.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"ok": true, "decisionId": decisionID, "action": action, "model": model, "primaryModel": primaryModel, "applied": true, "stage": "review"})
+		return
+	}
 	judgments = append(judgments, &ModelJudgment{
 		Indicators:  s.store.latestIndicators(sym, nowUnix),
 		ID:          "mj" + time.Now().In(kst).Format("060102150405") + randomHex(3),
@@ -339,9 +400,16 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		SignalPrice: signalPrice,
 		Qty:         qty,
 	})
-	s.store.saveModelJudgments(judgments)
+	if err := s.store.saveModelJudgments(judgments); err != nil {
+		s.store.mu.Unlock()
+		writeError(w, 500, "판단 기록 저장 실패")
+		return
+	}
 
 	if !applied {
+		if buyMatch && model == "muse" {
+			s.store.saveState(st)
+		}
 		s.store.engineLog("모델 판정 기록(백테스트용): " + model + " -> " + action +
 			" (id=" + decisionID + ", 주모델=" + primaryModel + ")")
 		s.store.mu.Unlock()
@@ -352,30 +420,23 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 			"model":        model,
 			"primaryModel": primaryModel,
 			"applied":      false,
+			"recorded":     true,
 		})
 		return
 	}
 
-	if action == "approve" || action == "reject" {
-		if p := st.PendingDecision; p != nil && p.TwoStage {
-			if cfg == nil || cfg.settings().Mode != p.Mode || !cfg.settings().RequireMuse || !validSignal(p, time.Now()) || !s.store.receiveReview(*p, *data) {
-				s.store.mu.Unlock()
-				writeError(w, 409, "만료, 설정 변경 또는 기존 판단과 충돌한 검토입니다.")
-				return
-			}
-			s.store.mu.Unlock()
-			writeJSON(w, 200, map[string]any{
-				"ok": true, "decisionId": decisionID, "action": action,
-				"model": model, "primaryModel": primaryModel, "applied": true, "stage": "review",
-			})
-			return
-		}
-	}
-	if prev := s.store.loadDecision(); prev != nil {
-		s.store.engineLog("주모델(" + primaryModel + ") 판단 명령이 이전 미반영 명령을 덮어씁니다: " + prev.Action + " -> " + action)
-	}
 	err := s.store.saveDecision(data)
+	if err != nil {
+		// Do not classify a retry as accepted if the command could not be queued.
+		s.store.saveModelJudgments(judgments[:len(judgments)-1])
+	}
 	if err == nil {
+		if buyMatch && model == "muse" {
+			if st.LastDecisionID == decisionID && history.MuseAction == "hold" {
+				st.LastDecisionID = ""
+			}
+			s.store.saveState(st)
+		}
 		msg := "주모델(" + primaryModel + ") 판단 명령 수신: " + action + " (id=" + decisionID + ")"
 		if reason != "" {
 			msg += " - " + reason
@@ -399,6 +460,7 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 
 // GET /toss-proxy/state.php — Muse 연동 상태 조회
 func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	cfg := s.requireProxyToken(w, r)
 	if cfg == nil {
 		return
@@ -454,10 +516,12 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 			"expiresAt": time.Unix(pd.ExpiresAt, 0).In(kst).Format(time.RFC3339),
 			"approved":  st.Approved != nil && st.Approved.ID == pd.ID,
 		}
+		info := pendingDecision.(map[string]interface{})
+		for key, value := range s.store.museStatus(pd, time.Now().Unix()) {
+			info[key] = value
+		}
 		// GPT 1차 판단 결과를 Muse 검토에 함께 제공합니다.
 		if r := s.store.comparisons().find(pd.ID); r != nil {
-			info := pendingDecision.(map[string]interface{})
-			info["museReviewed"] = r.Muse != ""
 			opinions := []map[string]any{}
 			for _, v := range r.reviews() {
 				opinions = append(opinions, map[string]any{"model": v.Model, "verdict": v.Verdict, "reason": v.Reason})
@@ -508,15 +572,21 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 
 	var pendingSell interface{}
 	if ps := st.PendingSell; ps != nil {
+		action, reason := ps.MuseAction, ps.MuseReason
+		if _, j := priorDecision(s.store.loadModelJudgments(), ps.ID, "muse", true); j != nil {
+			action, reason = j.Action, j.Reason
+		}
 		pendingSell = map[string]interface{}{
 			"indicators": s.store.latestIndicators(ps.Symbol, time.Now().Unix()),
 			"id":         ps.ID, "symbol": ps.Symbol, "name": names[ps.Symbol],
 			"price": ps.Price, "entryPrice": ps.EntryPrice, "highPrice": ps.HighPrice,
 			"qty": ps.Qty, "reason": ps.Reason, "detail": ps.Detail, "mode": ps.Mode,
-			"createdAt":   time.Unix(ps.CreatedAt, 0).In(kst).Format(time.RFC3339),
-			"expiresAt":   time.Unix(ps.ExpiresAt, 0).In(kst).Format(time.RFC3339),
-			"museAction":  ps.MuseAction,
-			"gptOpinions": s.store.sellOpinions(ps.ID),
+			"createdAt":    time.Unix(ps.CreatedAt, 0).In(kst).Format(time.RFC3339),
+			"expiresAt":    time.Unix(ps.ExpiresAt, 0).In(kst).Format(time.RFC3339),
+			"museAction":   action,
+			"museReason":   reason,
+			"museReviewed": action != "",
+			"gptOpinions":  s.store.sellOpinions(ps.ID),
 		}
 	}
 

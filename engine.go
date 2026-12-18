@@ -39,11 +39,11 @@ func (e *engine) processDecisionFile(st *State) {
 		e.store.clearDecision()
 		return
 	}
+	pending := st.PendingDecision
 	if d.DecisionID != "" && d.DecisionID == st.LastDecisionID {
 		e.store.clearDecision()
 		return
 	}
-	pending := st.PendingDecision
 	if pending != nil && pending.ID == d.DecisionID && (d.Action == "approve" || d.Action == "reject") {
 		if pending.TwoStage {
 			if validSignal(pending, time.Now()) {
@@ -123,7 +123,8 @@ func (e *engine) processDecisionFile(st *State) {
 		}
 		e.log(msg)
 	}
-	if d.DecisionID != "" {
+	// A buy hold leaves the signal open for one later decision with the same ID.
+	if d.DecisionID != "" && !(d.Action == "hold" && pending != nil && pending.ID == d.DecisionID) {
 		st.LastDecisionID = d.DecisionID
 	}
 	e.store.clearDecision()
@@ -473,6 +474,8 @@ func (e *engine) tickLocked(source string) string {
 	}
 	st.LastRun = nowUnix
 	mode := set.Mode
+	roles := e.store.gptSettings()
+	e.pruneWatches(st, roles, set, now)
 	if pd := st.PendingDecision; pd != nil && (!validSignal(pd, now) || pd.Mode != mode || pd.TwoStage && !set.RequireMuse) {
 		e.log("신호 만료 또는 모드 변경으로 판단 종료: " + e.label(pd.Symbol))
 		if nowUnix >= pd.ExpiresAt && pd.Mode == mode && time.Unix(pd.CreatedAt, 0).In(kst).Format("2006-01-02") == today {
@@ -545,11 +548,15 @@ func (e *engine) tickLocked(source string) string {
 	if st.PendingDecision != nil {
 		addSymbol(st.PendingDecision.Symbol)
 	}
+	for _, p := range st.Rechecks {
+		addSymbol(p.Symbol)
+	}
 	prices, times := e.fetchPrices(cfg, symbols)
+	e.store.screenQuotes.record(prices, times, nowUnix)
 	if len(st.positions()) > 0 {
 		e.store.observeTrades(prices)
 	}
-	e.store.markReviews(prices, nowUnix)
+	e.store.markReviews(prices, nowUnix, times)
 	e.updatePendingSignals(prices, today, hm, nowUnix)
 	if len(symbols) > 0 && len(prices) == 0 {
 		e.store.saveState(st)
@@ -709,7 +716,7 @@ func (e *engine) tickLocked(source string) string {
 		e.store.saveState(st)
 		return "거래 꺼짐 (신규 진입 없음)"
 	}
-	if st.PendingDecision == nil && !entryWindow(time.Now(), 0) {
+	if st.PendingDecision == nil && len(st.Rechecks) == 0 && !entryWindow(time.Now(), 0) {
 		e.store.saveState(st)
 		return "신규 신호 생성 시간(09:10~14:30)이 아닙니다."
 	}
@@ -751,7 +758,7 @@ func (e *engine) tickLocked(source string) string {
 	}
 
 	universe := e.store.effectiveUniverse(today)
-	if len(universe) == 0 && st.PendingDecision == nil {
+	if len(universe) == 0 && st.PendingDecision == nil && len(st.Rechecks) == 0 {
 		e.blockLog(st, "유효한 Muse 후보 목록이 없어 진입하지 않습니다(고정 기본 후보군 폴백 없음).")
 		e.store.saveState(st)
 		return "후보 목록 없음"
@@ -779,7 +786,8 @@ func (e *engine) tickLocked(source string) string {
 		return "오늘 시세 없음"
 	}
 
-	// 4-1) Muse 판단 대기 중인 신호 처리
+	e.processWatches(cfg, st, roles, set, universe, prices, times, nowUnix)
+	// 4-1) 주도 모델 판단 대기 중인 신호 처리
 	if st.PendingDecision != nil {
 		pd := st.PendingDecision
 		nowUnix = time.Now().Unix()
@@ -796,6 +804,15 @@ func (e *engine) tickLocked(source string) string {
 			st.Approved = nil
 			e.store.saveState(st)
 			return "모드 변경으로 대기 신호 취소"
+		}
+		if pd.Round > 0 {
+			_, _, ok := retryPrice(st, pd, set, roles.retryPolicy(), prices[pd.Symbol], nowUnix)
+			if !ok || !freshRetryQuote(times[pd.Symbol], nowUnix) {
+				st.PendingDecision, st.Approved = nil, nil
+				e.finishWatch(st, pd, "승인 후 가격·시세 재검증 실패", nowUnix)
+				e.store.saveState(st)
+				return "재판단 진입 조건 이탈"
+			}
 		}
 		approved := st.Approved != nil && st.Approved.ID == pd.ID
 		if pd.TwoStage || e.store.gptSettings().internal() {
@@ -879,6 +896,10 @@ func (e *engine) tickLocked(source string) string {
 
 	// 4-1-1) 지수 회복 재신호: 급락 구간 거절/억제 종목의 쿨다운을
 	// 지수 회복 방향이 확인되면 풀어 이번 틱 신호 평가에 포함시킵니다.
+	if !entryWindow(time.Now(), 0) {
+		e.store.saveState(st)
+		return "신규 신호 생성 시간 종료"
+	}
 	e.releaseIndexWatches(cfg, st, time.Now().In(kst))
 
 	// 4-2) 신호 계산: 최근 15분 모멘텀 + 30분 평균 위
@@ -891,6 +912,9 @@ func (e *engine) tickLocked(source string) string {
 	}
 	var best *signal
 	for _, sym := range universe {
+		if st.watching(sym) {
+			continue
+		}
 		price, ok := prices[sym]
 		if !ok || price <= 0 {
 			continue
@@ -904,29 +928,8 @@ func (e *engine) tickLocked(source string) string {
 		if stopLossReentryBlocked(st, sym, set) {
 			continue // 손절 후 당일 재진입 한도 초과
 		}
-		var past float64
-		hasPast := false
-		sum30, cnt30 := 0.0, 0
-		for _, pt := range st.Snapshots[sym] {
-			ts := int64(pt[0])
-			if ts <= nowUnix-720 && ts >= nowUnix-1500 {
-				past = pt[1] // 12~25분 전 중 가장 최근
-				hasPast = true
-			}
-			if ts >= nowUnix-1800 {
-				sum30 += pt[1]
-				cnt30++
-			}
-		}
-		if !hasPast || cnt30 < 8 {
-			continue
-		}
-		avg30 := sum30 / float64(cnt30)
-		momentum := (price - past) / past
-		if momentum < 0.003 || momentum > 0.03 {
-			continue // +0.3%~+3% 구간만
-		}
-		if price <= avg30 {
+		momentum, avg30, eligible := entryMetrics(st.Snapshots[sym], price, nowUnix)
+		if !eligible {
 			continue
 		}
 		deviation := (price - avg30) / avg30
@@ -982,6 +985,7 @@ func (e *engine) tickLocked(source string) string {
 		}()
 	}
 	e.recordSignal(&SignalRecord{
+		Reason:     fmt.Sprintf("15분 모멘텀 %s · 30분 평균 %s원보다 %.2f%% 높음 · %s %s (저점 대비 %+.2f%%p 회복) · 후보 중 모멘텀 최상위", pctString(best.momentum), fmtNum(best.avg30), best.deviation*100, index.Symbol, pctValueString(index.ChangeRate), index.RecoveryPP),
 		Indicators: metrics, Mode: mode, EntryID: sigID,
 		ID:             sigID,
 		Date:           today,

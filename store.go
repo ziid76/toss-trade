@@ -234,6 +234,12 @@ type UnknownOrder struct {
 }
 
 type PendingDecision struct {
+	Round           int         `json:"round,omitempty"`
+	ReviewContext   string      `json:"-"`
+	FinalRound      bool        `json:"-"`
+	MuseAction      string      `json:"muse_action,omitempty"`
+	MuseActionAt    int64       `json:"muse_action_at,omitempty"`
+	MuseHoldCount   int         `json:"muse_hold_count,omitempty"`
 	Indicators      *Indicators `json:"indicators,omitempty"`
 	TwoStage        bool        `json:"two_stage,omitempty"`
 	ReviewRevision  string      `json:"review_revision,omitempty"`
@@ -280,27 +286,28 @@ type State struct {
 	Positions []*Position `json:"positions"`
 	// Position은 구버전 단일 포지션 상태 파일 호환용입니다.
 	// 읽을 때 Positions로 마이그레이션하고, 저장할 때는 첫 포지션을 복사해 둡니다.
-	Position        *Position         `json:"position"`
-	Pending         *PendingOrder     `json:"pending"`
-	Unknown         *UnknownOrder     `json:"unknown"`
-	TradesToday     int               `json:"trades_today"`
-	RealizedToday   float64           `json:"realized_today"`
-	ForceClose      bool              `json:"force_close"`
-	Cooldown        map[string]int64  `json:"cooldown"`
-	StopLossCount   map[string]int    `json:"stop_loss_count,omitempty"` // 오늘 종목별 손절 청산 횟수(날짜 바뀌면 리셋)
-	AccountSeq      string            `json:"account_seq"`
-	LastRun         int64             `json:"last_run"`
-	LastBlock       string            `json:"last_block"`
-	HaltedDate      string            `json:"halted_date"`
-	AlertedDate     string            `json:"alerted_date"`
-	PendingDecision *PendingDecision  `json:"pending_decision"`
-	PendingSell     *PendingSell      `json:"pending_sell,omitempty"`
-	Approved        *ApprovedDecision `json:"approved_decision"`
-	LastDecisionID  string            `json:"last_decision_id"`
-	LastTickResult  string            `json:"last_tick_result,omitempty"`
-	LastSignalAt    int64             `json:"last_signal_at,omitempty"`
-	LastSignalSym   string            `json:"last_signal_symbol,omitempty"`
-	LastSignalMsg   string            `json:"last_signal_msg,omitempty"`
+	Position        *Position          `json:"position"`
+	Pending         *PendingOrder      `json:"pending"`
+	Unknown         *UnknownOrder      `json:"unknown"`
+	TradesToday     int                `json:"trades_today"`
+	RealizedToday   float64            `json:"realized_today"`
+	ForceClose      bool               `json:"force_close"`
+	Cooldown        map[string]int64   `json:"cooldown"`
+	StopLossCount   map[string]int     `json:"stop_loss_count,omitempty"` // 오늘 종목별 손절 청산 횟수(날짜 바뀌면 리셋)
+	AccountSeq      string             `json:"account_seq"`
+	LastRun         int64              `json:"last_run"`
+	LastBlock       string             `json:"last_block"`
+	HaltedDate      string             `json:"halted_date"`
+	AlertedDate     string             `json:"alerted_date"`
+	PendingDecision *PendingDecision   `json:"pending_decision"`
+	Rechecks        []*PendingDecision `json:"rechecks,omitempty"`
+	PendingSell     *PendingSell       `json:"pending_sell,omitempty"`
+	Approved        *ApprovedDecision  `json:"approved_decision"`
+	LastDecisionID  string             `json:"last_decision_id"`
+	LastTickResult  string             `json:"last_tick_result,omitempty"`
+	LastSignalAt    int64              `json:"last_signal_at,omitempty"`
+	LastSignalSym   string             `json:"last_signal_symbol,omitempty"`
+	LastSignalMsg   string             `json:"last_signal_msg,omitempty"`
 }
 
 func newState() *State {
@@ -374,6 +381,7 @@ type DecisionData struct {
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
 type SignalRecord struct {
+	Reason         string      `json:"reason,omitempty"`
 	Indicators     *Indicators `json:"indicators,omitempty"`
 	EntryID        string      `json:"entry_id,omitempty"`
 	Mode           string      `json:"mode,omitempty"`
@@ -447,9 +455,10 @@ type tokenCache struct {
 
 // store는 데이터 파일 접근을 직렬화합니다.
 type store struct {
-	quant sync.Map
-	dir   string
-	mu    sync.Mutex
+	screenQuotes dashboardQuotes
+	quant        sync.Map
+	dir          string
+	mu           sync.Mutex
 }
 
 func newStore(dir string) (*store, error) {

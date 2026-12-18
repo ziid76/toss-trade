@@ -695,7 +695,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
   </div>
 
   ` + s.store.gptPanel(csrf, st.PendingDecision) + `
-  ` + s.store.quantPanel() + `
+  ` + s.store.retryPanel() + s.store.quantPanel() + `
   ` + s.store.morningPanel() + `
   <section class="card">
     <div class="card-head">

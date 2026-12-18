@@ -139,7 +139,7 @@ func (s *store) quantPanel() string {
 	for _, t := range entries {
 		add(t.mode+" · 전체", t)
 	}
-	rows := s.loadModelJudgments()
+	rows := reportJudgments(s.loadModelJudgments())
 	seen := map[[2]string]bool{}
 	var details strings.Builder
 	count := 0

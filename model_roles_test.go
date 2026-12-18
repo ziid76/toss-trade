@@ -119,7 +119,8 @@ func TestObserverCannotTrade(t *testing.T) {
 	srv := server{store: s}
 	for _, model := range []string{"muse", c.Model} {
 		for _, action := range []string{"approve", "reject", "sell", "hold"} {
-			req := httptest.NewRequest("POST", "/toss-proxy/decision", strings.NewReader(`{"action":"`+action+`","decisionId":"sig","model":"`+model+`"}`))
+			// Independent signals: a final decision now suppresses follow-ups on the same ID.
+			req := httptest.NewRequest("POST", "/toss-proxy/decision", strings.NewReader(`{"action":"`+action+`","decisionId":"sig-`+action+`","model":"`+model+`"}`))
 			req.Header.Set("X-Proxy-Token", "observer")
 			w := httptest.NewRecorder()
 			srv.handleDecision(w, req)
