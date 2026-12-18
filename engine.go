@@ -16,10 +16,12 @@ import (
 )
 
 type engine struct {
-	quantMu sync.Mutex
-	volumes sync.Map
-	store   *store
-	toss    *tossClient
+	sampleLocks sync.Map
+	retryBusy   map[string]bool // guarded by store.mu
+	quantMu     sync.Mutex
+	volumes     sync.Map
+	store       *store
+	toss        *tossClient
 	// 틱 중복 실행 방지 (PHP flock 대응)
 	tickMu sync.Mutex
 }
@@ -786,7 +788,7 @@ func (e *engine) tickLocked(source string) string {
 		return "오늘 시세 없음"
 	}
 
-	e.processWatches(cfg, st, roles, set, universe, prices, times, nowUnix)
+	e.processWatches(st, roles, set, universe, nowUnix, true)
 	// 4-1) 주도 모델 판단 대기 중인 신호 처리
 	if st.PendingDecision != nil {
 		pd := st.PendingDecision

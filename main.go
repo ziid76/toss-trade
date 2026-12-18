@@ -78,6 +78,7 @@ func main() {
 
 	// 내장 스케줄러: 1분마다 엔진 틱 (별도 cron 불필요)
 	go eng.runScheduler()
+	go eng.runRetryScheduler()
 
 	bind := os.Getenv("BIND")
 	if bind == "" {

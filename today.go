@@ -1151,6 +1151,8 @@ function renderSignalFeed(d){
       '<div><small>신호가'+(a.Mode?' · '+modeLabel(a.Mode):'')+'</small><strong>'+(a.Price>0?fmtNum(a.Price)+'원':'—')+'</strong><small>'+(a.Qty?'신호 수량 '+fmtNum(a.Qty)+'주':'')+'</small></div>'+
       '<div>'+quote+'</div><div><small>AI 판단</small>'+(summary||'판단 기록 없음')+'</div>'+
       '<div><small>엔진 결정 · 체결</small>'+badge(a.Decision,a.Waiting?'warn':tone(a.Decision))+
+      (a.NextRetry?'<div class="num">'+esc(a.NextRetry)+'</div>':'')+
+      (a.RetryDelay?'<div style="color:var(--warn)">지연 · '+esc(a.RetryDelay)+'</div>':'')+
       (a.Expiry?'<small>'+esc(a.Expiry)+' 만료</small>':'')+'<div>'+esc(a.Fill)+'</div></div></div>'+
       '<div class="feed-reason"><b>발생 사유</b> '+esc(a.Reason)+'</div>'+
       '<details data-key="'+esc(a.ID)+'"'+(open.has(a.ID)?' open':'')+'><summary>판단 근거와 회차 이력</summary>'+details+'<small>신호 ID · '+esc(a.ID)+'</small></details></article>';

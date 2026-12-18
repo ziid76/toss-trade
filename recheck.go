@@ -91,11 +91,7 @@ func (p retryPolicy) trigger(last entryRound, n int, latest *Indicators, now int
 	if age < 60 {
 		return ""
 	}
-	delay := p.Every
-	if n == 1 {
-		delay = p.First
-	}
-	if age >= int64(delay*60) {
+	if now >= p.due(last, n) {
 		return "시간 경과"
 	}
 	if !p.Events || latest == nil || last.Indicators == nil || latest.Bar <= last.Indicators.Bar || latest.At <= last.At {
@@ -122,7 +118,7 @@ func (p retryPolicy) trigger(last entryRound, n int, latest *Indicators, now int
 }
 
 // Same 12–25 minute lookback and 30-minute sample requirements as the initial scan.
-func entryMetrics(points [][2]float64, price float64, now int64) (float64, float64, bool) {
+func entryHistory(points [][2]float64, now int64) (float64, float64, bool) {
 	var past, sum float64
 	count := 0
 	for _, pt := range points {
@@ -135,10 +131,21 @@ func entryMetrics(points [][2]float64, price float64, now int64) (float64, float
 			count++
 		}
 	}
-	if !positive(past) || count < 8 || !positive(price) {
+	if !positive(past) || count < 8 {
 		return 0, 0, false
 	}
 	avg := sum / float64(count)
+	return past, avg, positive(avg)
+}
+func retryHistoryReady(points [][2]float64, now int64) bool {
+	_, _, ok := entryHistory(points, now)
+	return ok
+}
+func entryMetrics(points [][2]float64, price float64, now int64) (float64, float64, bool) {
+	past, avg, ready := entryHistory(points, now)
+	if !ready || !positive(price) {
+		return 0, 0, false
+	}
 	momentum := (price - past) / past
 	return momentum, avg, positive(avg) && momentum >= 0.003 && momentum <= 0.03 && price > avg
 }
@@ -230,18 +237,18 @@ func (e *engine) pruneWatches(st *State, c gptSettings, set TradingSettings, now
 	st.Rechecks = kept
 }
 
-// Called under store.mu after exits and account-wide entry checks. Only the
-// normal entry path may consume an approval or place an order.
-func (e *engine) processWatches(cfg *Config, st *State, c gptSettings, set TradingSettings, universe []string, prices map[string]float64, times map[string]string, now int64) {
+// Only the entry tick (consume=true) can move an approval into the order path.
+func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, universe []string, now int64, consume bool) []retryJob {
+	var jobs []retryJob
 	if !c.rechecksEnabled() {
-		return
+		return nil
 	}
 	if len(st.Rechecks) == 0 && st.PendingDecision == nil {
-		return
+		return nil
 	}
 	policy := c.retryPolicy()
 	rows := e.store.comparisons()
-	if p := st.PendingDecision; p != nil && p.TwoStage && p.ReviewRevision == c.Revision {
+	if p := st.PendingDecision; p != nil && p.TwoStage && p.Mode == set.Mode && p.ReviewRevision == c.Revision {
 		r := rows.find(p.ID)
 		if r != nil && len(r.Rounds) > 0 && r.hasAbstention() && r.Used == "" && r.FinalDecision == "" && c.pick(r, now).Verdict == "" {
 			p.ExpiresAt = min(p.ExpiresAt, p.CreatedAt+int64(policy.TTL*60))
@@ -253,7 +260,7 @@ func (e *engine) processWatches(cfg *Config, st *State, c gptSettings, set Tradi
 		}
 	}
 	kept := st.Rechecks[:0]
-	var sampled *PendingDecision
+
 	for _, p := range st.Rechecks {
 		r := rows.find(p.ID)
 		if r != nil && (r.Used != "" || r.FinalDecision != "") {
@@ -274,14 +281,25 @@ func (e *engine) processWatches(cfg *Config, st *State, c gptSettings, set Tradi
 			continue
 		}
 		if v.Verdict == "approve" {
-			if st.PendingDecision == nil && (p.Mode == "paper" || r.Human == "approve") {
+			e.retryStatus(p, 0, "")
+			if consume && st.PendingDecision == nil && (p.Mode == "paper" || r.Human == "approve") {
 				st.PendingDecision = p
 				continue
 			}
 			kept = append(kept, p)
 			continue
 		}
+
+		last := r.Rounds[p.Round-1]
+		due := policy.due(last, p.Round)
 		if r.awaiting(now, c.Wait) {
+			reason := ""
+			if !r.hasAbstention() || p.Round > policy.Count {
+				due = 0
+			} else if now >= due {
+				reason = "주도·백업 모델 응답 대기"
+			}
+			e.retryStatus(p, due, reason)
 			kept = append(kept, p)
 			continue
 		}
@@ -289,57 +307,23 @@ func (e *engine) processWatches(cfg *Config, st *State, c gptSettings, set Tradi
 			e.finishWatch(st, p, "최종 유보 또는 응답 실패", now)
 			continue
 		}
-		last := r.Rounds[p.Round-1]
+		kept = append(kept, p)
+		if p.RetryDue != due || p.RetryDelay == "주도·백업 모델 응답 대기" {
+			e.retryStatus(p, due, "")
+		}
+		if e.retryBusy[p.ID] && now-p.RetryAttempt >= 10 {
+			e.retryStatus(p, due, "시세·지표 수집 응답 대기")
+		}
+		if consume || e.retryBusy[p.ID] {
+			continue
+		}
 		why := policy.trigger(last, p.Round, e.store.latestIndicators(p.Symbol, now), now)
-		if why == "" || sampled != nil {
-			kept = append(kept, p)
-			continue
+		if why != "" && now-p.RetryAttempt >= 10 {
+			jobs = append(jobs, retryJob{*p, why})
 		}
-		price := prices[p.Symbol]
-		if !freshRetryQuote(times[p.Symbol], now) || !positive(price) {
-			kept = append(kept, p)
-			continue
-		}
-		m, avg, ok := retryPrice(st, p, set, policy, price, now)
-		if !ok {
-			e.finishWatch(st, p, "추격 제한 또는 진입 조건 이탈", now)
-			continue
-		}
-		req := *p
-		req.Price = price
-		req.Avg30 = avg
-		req.Momentum = m
-		req.Avg30Deviation = price/avg - 1
-		idx, ok := e.checkIndex(cfg, st, p.Symbol, p.Market, p.ExpiresAt)
-		if !ok {
-			e.finishWatch(st, p, "시장 지수 검증 실패", now)
-			continue
-		}
-		req.IndexChangeRate = idx.ChangeRate
-		req.IndexRecoveryPP = idx.RecoveryPP
-		req.IndexTrend15m = idx.Trend15mRate
-		req.IndexFetchedAt = idx.FetchedAt
-		req.Indicators = e.store.latestIndicators(p.Symbol, time.Now().Unix())
-		if e.quantMu.TryLock() {
-			func() {
-				defer e.quantMu.Unlock()
-				if q := e.sample(cfg, p.Symbol); q != nil {
-					req.Indicators = q
-				}
-			}()
-		}
-		at := time.Now().Unix()
-		if req.Indicators != nil && req.Indicators.At > last.At && req.Indicators.Bar > 0 && at-req.Indicators.Bar <= 180 && freshRetryQuote(times[p.Symbol], at) && (last.Indicators == nil || req.Indicators.Bar > last.Indicators.Bar) && e.store.launchRecheck(c, req, at, why) {
-			p.Round++
-			e.log(fmt.Sprintf("GPT 매수 재판단 %d차 · %s · %s", p.Round, p.Symbol, why))
-		}
-		// Rotate even on missing bars so one illiquid symbol cannot starve the queue.
-		sampled = p
-	}
-	if sampled != nil {
-		kept = append(kept, sampled)
 	}
 	st.Rechecks = kept
+	return jobs
 }
 
 func freshRetryQuote(raw string, now int64) bool {

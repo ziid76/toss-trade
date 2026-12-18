@@ -234,6 +234,9 @@ type UnknownOrder struct {
 }
 
 type PendingDecision struct {
+	RetryDue        int64       `json:"retry_due,omitempty"`
+	RetryDelay      string      `json:"retry_delay,omitempty"`
+	RetryAttempt    int64       `json:"retry_attempt,omitempty"`
 	Round           int         `json:"round,omitempty"`
 	ReviewContext   string      `json:"-"`
 	FinalRound      bool        `json:"-"`

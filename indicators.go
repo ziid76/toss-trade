@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"sync"
 	"time"
 )
 
@@ -171,6 +172,12 @@ type volumeCache struct {
 }
 
 func (e *engine) sample(cfg *Config, sym string) *Indicators {
+	lock, _ := e.sampleLocks.LoadOrStore(sym, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	if !mu.TryLock() {
+		return e.store.latestIndicators(sym, time.Now().Unix())
+	}
+	defer mu.Unlock()
 	if e.toss == nil || cfg == nil || cfg.ClientID == "" {
 		return nil
 	}
@@ -197,7 +204,7 @@ func (e *engine) sample(cfg *Config, sym string) *Indicators {
 	return q
 }
 
-// The caller holds quantMu. Only completed regular-session bars are eligible.
+// The caller serializes samples per symbol. Only completed regular-session bars are eligible.
 func (e *engine) sampleAt(sym string, now time.Time, get func(string, url.Values) any) *Indicators {
 	start := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, kst)
 	end := now.Truncate(time.Minute).Add(-time.Minute)

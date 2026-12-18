@@ -94,6 +94,7 @@ func (s *server) signalQuotes(cfg *Config, st *State, symbols map[string]bool, n
 
 type dashboardVote struct{ Model, Role, Action, Reason, Round string }
 type dashboardSignal struct {
+	NextRetry, RetryDelay                                                       string
 	ID, Symbol, Name, Mode, Side, Time, Reason, Decision, Fill, QuoteAt, Expiry string
 	Price, Current, Change                                                      float64
 	Qty                                                                         int64
@@ -270,6 +271,13 @@ func (s *server) dashboardSignals(cfg *Config, st *State, signals []*SignalRecor
 				if p != nil && p.ID == a.ID {
 					x.Waiting = true
 					x.Decision = "재판단 대기"
+					if p.RetryDue > 0 {
+						x.NextRetry = retryScheduleText(p)
+						x.RetryDelay = p.RetryDelay
+						if x.RetryDelay == "" && now.Unix() >= p.RetryDue+20 {
+							x.RetryDelay = "예정 시각 경과 · 스케줄러 처리 대기"
+						}
+					}
 					x.Expiry = dashboardTime(p.ExpiresAt)
 					if r != nil && r.Verdict == "pending" {
 						x.Decision = "재판단 중"
@@ -279,6 +287,7 @@ func (s *server) dashboardSignals(cfg *Config, st *State, signals []*SignalRecor
 			if x.Waiting && r != nil {
 				pick := roles.pick(r, now.Unix()).Verdict
 				if pick != "" {
+					x.NextRetry, x.RetryDelay = "", ""
 					x.Decision = "엔진 반영 대기"
 				}
 				if a.Mode == "live" && (pick == "approve" || pick == "sell") {

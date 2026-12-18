@@ -51,7 +51,14 @@ func (s *store) retryPanel() string {
 	fmt.Fprintf(&b, "<p>관찰 중 %d건</p>", len(queue))
 	for _, p := range queue {
 		if p != nil {
-			fmt.Fprintf(&b, "<div>%s · %d차 · %s 만료</div>", h(p.Symbol), p.Round, clockQuant(p.ExpiresAt))
+			fmt.Fprintf(&b, "<div>%s · %d차 · %s 만료", h(p.Symbol), p.Round, clockQuant(p.ExpiresAt))
+			if p.RetryDue > 0 {
+				fmt.Fprintf(&b, " · %s", h(retryScheduleText(p)))
+			}
+			if p.RetryDelay != "" {
+				fmt.Fprintf(&b, " · 지연 · %s", h(p.RetryDelay))
+			}
+			b.WriteString("</div>")
 		}
 	}
 	b.WriteString(`<p class="card-sub">최초 주도 또는 백업 모델이 유보한 신호 기준입니다. 회차별 요청가에서 약 15분 뒤까지 수집한 시세로 가상 수익률과 최대 상승폭(MFE)·최대 하락폭(MAE)을 계산합니다. 비용 제외, 미관측은 평균과 승률에서 제외합니다. 회차별 표본이 다를 수 있습니다.</p>`)

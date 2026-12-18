@@ -56,7 +56,7 @@ func TestDeferredBuyRounds(t *testing.T) {
 	set := defaultTrading()
 	set.Mode = "paper"
 	set.RequireMuse = true
-	tick := func(at int64) { e.processWatches(nil, st, c, set, []string{p.Symbol, "000660"}, nil, nil, at) }
+	tick := func(at int64) { e.processWatches(st, c, set, []string{p.Symbol, "000660"}, at, true) }
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wait := func() {
@@ -116,7 +116,7 @@ func TestRetryConsentAndPriceLimit(t *testing.T) {
 	st := s.loadState()
 	p := &PendingDecision{ID: r.ID, Symbol: r.Symbol, Price: 100, Mode: r.Mode, CreatedAt: r.Created, ExpiresAt: 700, QtyEst: r.QtyEst, ReviewRevision: c.Revision, TwoStage: true}
 	st.Rechecks = []*PendingDecision{p}
-	tick := func() { e.processWatches(nil, st, c, defaultTrading(), []string{r.Symbol}, nil, nil, 300) }
+	tick := func() { e.processWatches(st, c, defaultTrading(), []string{r.Symbol}, 300, true) }
 	tick()
 	if st.PendingDecision != nil || !st.watching(r.Symbol) {
 		t.Fatal("live consent bypassed")
@@ -150,7 +150,7 @@ func TestLastAbstentionClosed(t *testing.T) {
 	s.saveComparisons(comparisons{r})
 	st := s.loadState()
 	st.Rechecks = []*PendingDecision{{ID: r.ID, Symbol: r.Symbol, Mode: r.Mode, CreatedAt: r.Created, ExpiresAt: 700, QtyEst: r.QtyEst, ReviewRevision: c.Revision}}
-	e.processWatches(nil, st, c, defaultTrading(), []string{r.Symbol}, nil, nil, 480)
+	e.processWatches(st, c, defaultTrading(), []string{r.Symbol}, 480, true)
 	if len(st.Rechecks) != 0 || st.PendingDecision != nil || s.comparisons().find(r.ID).FinalDecision != "reject" {
 		t.Fatal("last abstention not closed")
 	}
