@@ -230,8 +230,10 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				RequireMuse:  !form.Has("mechanical_entry"),
 				PrimaryModel: cfg.settings().PrimaryModel,
 				// 매도 방식(전량거래/부분거래/트레일링)과 파라미터. sell_mode.go 참조.
-				SellMode:        form.Get("sell_mode"),
-				PeriodicMinutes: &period, PeriodicLive: form.Has("periodic_live"),
+				SellMode:            form.Get("sell_mode"),
+				AllowSameDayReentry: form.Has("allow_same_day_reentry"),
+				DisableShadowReview: form.Has("disable_shadow_review"),
+				PeriodicMinutes:     &period, PeriodicLive: form.Has("periodic_live"),
 				PartialTakeProfitPct:  partialPct,
 				TrailingActivationPct: trailActPct,
 				TrailingDropPct:       trailDropPct,
@@ -799,7 +801,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 
   ` + s.store.gptPanel(csrf, st.PendingDecision) + `
   ` + s.store.retryPanel() + s.store.quantPanel() + `
-  ` + s.store.morningPanel(csrf) + s.store.performancePanel() + `
+  ` + s.store.morningPanel(csrf) + s.store.shadowPanel() + s.store.performancePanel() + `
   <section class="card">
     <div class="card-head">
       <h2 class="card-title">자동매매 엔진 설정</h2>
@@ -836,7 +838,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
           <input type="text" class="num" name="per_position_limit" value="` + strconv.FormatInt(set.PerPositionLimit, 10) + `">
         </div>
       </div>
-      <p class="card-sub">현재 종목당 투입 상한 ` + fmtNum(positionLimit(set)) + `원 · 이 금액으로 손절 1회 시 예상 손실 약 ` + fmtNum(stopLossEstimate(set, positionLimit(set))) + `원(비용 포함). 0(자동)이면 총 한도÷` + strconv.Itoa(maxPositions) + `과 "하루 손실 한도÷(손절폭+왕복 비용)" 중 작은 금액을 씁니다. 직접 입력한 상한이 커서 손절 1회 손실이 하루 손실 한도를 넘으면 한 번의 손절로 그날 진입이 끝납니다. 하루 손실 한도는 실현손익에 보유분 미실현 손실을 더해 판정합니다.</p>
+      <p class="card-sub">현재 종목당 투입 상한 ` + fmtNum(positionLimit(set)) + `원 · 이 금액으로 손절 1회 시 예상 손실 약 ` + fmtNum(stopLossEstimate(set, positionLimit(set))) + `원(비용 포함). 0(자동)이면 총 한도÷` + strconv.Itoa(maxPositions) + `과 "하루 손실 한도÷(손절폭+왕복 비용)" 중 작은 금액을 씁니다. 직접 입력한 상한이 커서 손절 1회 손실이 하루 손실 한도를 넘으면 한 번의 손절로 그날 진입이 끝납니다. 하루 손실 한도는 실현손익에 보유분 평가손익을 더해 판정하며, 한도에 닿으면 신규 진입을 멈추고 보유 포지션도 모두 청산합니다. 새 진입 금액은 보유 종목이 모두 손절돼도 한도를 넘지 않는 범위로 자동 축소됩니다.</p>
 
       <label class="field">손절·익절 기준</label>
       <div class="form-grid">
@@ -858,7 +860,10 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
       <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
         AI 판단 없이 기계적 진입 (주도 모델을 사용하려면 체크 해제)</label>
 
-      <label class="field">정기 보유 검토 간격 (분)<input type="text" inputmode="numeric" name="periodic_minutes" value="` + strconv.Itoa(set.reviewMinutes()) + `"></label>
+      <label class="check"><input type="checkbox" name="allow_same_day_reentry"` + checked(set.AllowSameDayReentry) + `>동일 종목 당일 재진입 허용 (기본 차단 · 허용 시에도 손절 제한 유지)</label>
+      <label class="check"><input type="checkbox" name="disable_shadow_review"` + checked(set.DisableShadowReview) + `>수익 보호 모의 재평가 끄기</label>
+      <p class="card-sub">모의 재평가는 주문 없이 기록만 합니다. GPT 활성 시 조건 충족 건에 추가 호출 비용이 발생합니다. 아래 기존 자동 매도 검토와 독립적입니다.</p>
+      <label class="field">기존 자동 매도용 정기 보유 검토 간격 (분)<input type="text" inputmode="numeric" name="periodic_minutes" value="` + strconv.Itoa(set.reviewMinutes()) + `"></label>
       <label class="check"><input type="checkbox" name="periodic_live"` + checked(set.PeriodicLive) + `>실거래에도 정기 검토 적용 · 주도 모델이 매도를 결정하면 자동 전량 매도</label>
       <p class="card-sub">0은 끄기, 5~120분 설정 가능. 기본 모의투자 15분. 기계적 진입을 끄면 가격과 무관하게 보유를 검토합니다. GPT 사용 시 모델별 비용이 발생합니다. 10분 무응답 시 보유를 유지합니다.</p>
       <label class="field">매도 방식 (현재 적용 중: ` + h(sellModeLabel(set.SellMode)) + `)</label>

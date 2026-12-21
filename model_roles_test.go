@@ -70,7 +70,7 @@ func setupRoles(t *testing.T) (*engine, *store, gptSettings) {
 	if err := s.saveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	msg := s.gptAdmin(url.Values{"gpt_action": {"save"}, "gpt_key": {"sk-example"}, "gpt_mode": {"internal"}, "gpt_model": {modelPresets[0]}, "backup_model": {modelPresets[1]}, "compare_model": {modelPresets[2]}, "gpt_wait": {"60"}})
+	msg := s.gptAdmin(url.Values{"gpt_action": {"save"}, "gpt_key": {"sk-example"}, "gpt_mode": {"internal"}, "gpt_model": {modelPresets[0]}, "backup_model": {modelPresets[1]}, "compare_model": {modelPresets[2]}, "gpt_wait": {"60"}, "solo_approve": {"1"}})
 	c := s.gptSettings()
 	if c.Mode != "internal" || len(c.reviewModels()) != 3 || c.reviewModels()[0] != c.Model {
 		t.Fatal(msg)

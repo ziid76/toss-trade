@@ -65,6 +65,7 @@ func (s *store) gptAdmin(f url.Values) string {
 		if c.MorningModel != "" && (!slices.Contains(modelPresets, c.MorningModel) || c.Key == "") {
 			return "오전 검토에 사용할 등록된 모델과 키를 확인하세요."
 		}
+		c.SoloApprove = f.Get("solo_approve") == "1"
 		c.Model = f.Get("gpt_model")
 		c.BackupModel = f.Get("backup_model")
 		c.FinalModel = f.Get("final_model")
@@ -198,6 +199,7 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 		return ""
 	}
 	fmt.Fprintf(&b, `<label><input type="checkbox" name="morning_include" value="1" %s> GPT 당일 종목을 엔진 후보에 편입 (모의)</label><br><label><input type="checkbox" name="morning_live" value="1" %s> 실거래에도 편입 (위 항목 필수)</label><p class="card-sub">실거래 편입 시 기존 주문 규칙이 적용됩니다. 종목과 뉴스의 정확성은 보장되지 않습니다.</p>`, check(c.MorningInclude), check(c.MorningLive))
+	fmt.Fprintf(&b, `<label><input type="checkbox" name="solo_approve" value="1" %s> 주도 모델 단독 승인으로 매수 진입 허용 (끄면 합의 필요)</label><p class="card-sub">꺼 두면(기본) 내부 GPT 모드에서 주도 모델이 승인해도, 승인한 모델이 2개 이상이고 승인 수가 거절·유보 수보다 많을 때만 진입합니다. 백업·비교 모델을 함께 지정해야 의미가 있으며, 모델이 하나뿐이면 그 모델의 승인만으로 진입합니다. 매도 판단과 Muse 주도 방식에는 영향이 없습니다.</p>`, check(c.SoloApprove))
 	b.WriteString(retryFields(c.retryPolicy()))
 	b.WriteString(`
  <p id="ai-count" class="card-sub" aria-live="polite">모델별로 API 요금이 발생하며 같은 모델은 회차별로 한 번만 호출합니다.</p>

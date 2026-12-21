@@ -16,11 +16,14 @@ type gptSettings struct {
 	Retry                       *retryPolicy `json:",omitempty"`
 	MorningInclude, MorningLive bool
 	MorningModel                string
-	FinalModel                  string
-	Key, Model, Mode, Revision  string
-	BackupModel                 string
-	CompareModels               []string
-	Wait                        int
+	// 내부 GPT 모드의 매수 승인 방식. false(기본): 주도 모델이 승인해도 다른 모델의 동의가 있어야 진입합니다.
+	// true: 주도 모델 단독 승인으로 진입(이전 동작).
+	SoloApprove                bool `json:",omitempty"`
+	FinalModel                 string
+	Key, Model, Mode, Revision string
+	BackupModel                string
+	CompareModels              []string
+	Wait                       int
 }
 
 func (s *store) gptSettings() gptSettings {

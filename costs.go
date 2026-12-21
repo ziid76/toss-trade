@@ -39,11 +39,25 @@ func positionLimit(set TradingSettings) float64 {
 	return per
 }
 
-// 이번 진입에 쓸 수 있는 금액: 잔여 총 한도와 종목당 상한 중 작은 값.
+// 이번 진입에 쓸 수 있는 금액: 잔여 총 한도, 종목당 상한, 남은 손실 여유 중 가장 작은 값.
+// 손실 여유 = 하루 손실 한도 - 오늘 실현손실 - 보유 중인 종목이 모두 손절될 때의 손실.
+// 새 포지션까지 손절돼도 하루 손실 한도를 넘지 않는 금액만 넣습니다.
 func entryBudget(set TradingSettings, st *State) float64 {
 	remaining := float64(set.Budget) - st.investedAmount()
-	return math.Max(0, math.Min(remaining, positionLimit(set)))
+	amount := math.Min(remaining, positionLimit(set))
+	room := float64(set.DailyLossLimit) + math.Min(0, st.RealizedToday)
+	for _, p := range st.positions() {
+		room -= stopLossEstimate(set, p.EntryPrice*float64(p.Qty))
+	}
+	return math.Max(0, math.Min(amount, room/(-set.stopLossRate()+roundTripCostRate)))
 }
+
+// 오늘 실현손익과 보유분 평가손익의 합이 하루 손실 한도에 닿았는지.
+func dailyLossHit(set TradingSettings, st *State, prices map[string]float64) bool {
+	return set.DailyLossLimit > 0 && st.RealizedToday+unrealizedPnL(st, prices) <= -float64(set.DailyLossLimit)
+}
+
+const lossLimitReason = "하루 손실 한도 청산"
 
 // 손절 한 번의 예상 손실(원). 종목당 상한을 직접 크게 잡았을 때 경고하는 데 씁니다.
 func stopLossEstimate(set TradingSettings, amount float64) float64 {

@@ -243,6 +243,20 @@ func tradeJSON(t *TradeRecord) map[string]any {
 			m["holdMinutes"] = (t.SellTime - t.BuyTime) / 60
 		}
 	}
+	if r := t.Shadow; r != nil {
+		v := map[string]any{"votes": len(r.Votes)}
+		if n := len(r.Votes); n > 0 {
+			last := r.Votes[n-1]
+			v["lastAction"], v["lastReason"] = last.Action, last.Reason
+		}
+		if r.Fill != nil {
+			v["fillTime"], v["fillPrice"] = unixText(r.Fill.At), r.Fill.Price
+		}
+		if t.Status == "CLOSED" {
+			v["pnl"], v["delta"] = r.pnl(t), r.pnl(t)-t.PnL
+		}
+		m["shadowReview"] = v
+	}
 	return m
 }
 
@@ -256,6 +270,7 @@ func rulesJSON(set TradingSettings) map[string]any {
 		"momentumMinPct": set.momentumMin() * 100, "momentumMaxPct": set.momentumMax() * 100,
 		"avg30DeviationCapPct": set.avg30DeviationCap() * 100, "approvalDriftPct": set.approvalDrift() * 100,
 		"indexCrashPct": set.indexCrashRate(), "indexRecoveryPP": set.indexRecoveryMin(),
+		"allowSameDayReentry": set.AllowSameDayReentry, "shadowReviewEnabled": !set.DisableShadowReview,
 		"stopLossCooldownMin": set.stopLossCooldownMin(), "stopLossReentryLimit": set.stopLossReentryLimit(),
 		"roundTripCostPct": roundTripCostRate * 100,
 		"signalRule":       "매 분 후보 종목 중 15분 모멘텀이 하한~상한 사이이고 현재가가 30분 평균보다 높으며 이격이 상한 이하인 종목 가운데 모멘텀이 가장 큰 1종목에 매수 신호. 지수 급락 구간이면 보류.",
@@ -508,6 +523,13 @@ func (s *server) llmPerformance(days int, mode string) map[string]any {
 	}
 	out := map[string]any{"from": from, "to": now.Format("2006-01-02"), "days": days, "modeFilter": mode, "total": total.json("전체"),
 		"maxDrawdown": maxDD, "note": "매도일 기준, 수수료·세금 반영 실현손익. 모드를 지정하지 않으면 모의와 실거래가 섞입니다. maxDrawdown은 누적 실현손익의 고점 대비 최대 하락(원)."}
+	shadow := map[string]shadowSummary{}
+	for _, m := range []string{"live", "paper"} {
+		if mode == "" || mode == m {
+			shadow[m] = compareShadow(closed, m)
+		}
+	}
+	out["shadowReview"] = shadow
 	if grossLoss > 0 {
 		out["profitFactor"] = grossWin / grossLoss
 	}

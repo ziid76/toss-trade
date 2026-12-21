@@ -33,7 +33,7 @@ func parsePicks(raw string) []pick {
 		}
 		started = true
 		a := strings.Split(line, "|")
-		if len(a) < 4 || len(out) >= 5 {
+		if len(a) < 4 || len(out) >= morningMaxPicks {
 			continue
 		}
 		code := strings.Trim(strings.TrimSpace(a[1]), "*`")

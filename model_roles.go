@@ -1,13 +1,58 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 )
 
 // Pausing or removing the key never delegates authority to an external caller.
 func (c gptSettings) internal() bool { return c.Mode == "internal" || c.Mode == "paused" }
 
+// 매수 승인 합의 검사 결과.
+const consensusModel = "합의 검사"
+
+// 적용할 판단을 고릅니다. 매수 승인은 합의 조건을 통과해야 합니다(SoloApprove가 꺼져 있을 때).
+// 조건: 승인한 모델이 2개 이상이고, 승인 수가 거절·유보 수보다 많을 것.
+// 오늘(2026-12-21) 손실 3건 중 2건이 다른 모델은 유보했는데 주도 모델만 승인한 신호였습니다.
+// Muse는 내부 모드에서 참고 전용이라 세지 않습니다.
 func (c gptSettings) pick(r *comparison, now int64) modelReview {
+	v := c.pickLead(r, now)
+	if v.Verdict != "approve" || r.Side != "BUY" || c.SoloApprove {
+		return v
+	}
+	reviews := r.reviews()
+	if len(reviews) < 2 {
+		return v // 모델이 하나뿐이면 합의를 볼 수 없습니다.
+	}
+	deadline := r.Created + int64(c.Wait)
+	if n := len(r.Rounds); n > 1 {
+		deadline = r.Rounds[n-1].At + int64(c.Wait)
+	}
+	approve, against, waiting := 0, 0, 0
+	for _, m := range reviews {
+		switch m.Verdict {
+		case "approve":
+			approve++
+		case "abstain", "reject", "error":
+			against++
+		default: // pending 또는 아직 응답 없음
+			if now < deadline {
+				waiting++
+			} else {
+				against++
+			}
+		}
+	}
+	switch {
+	case approve >= 2 && approve > against+waiting:
+		return v // 남은 응답과 무관하게 합의 성립
+	case waiting > 0:
+		return modelReview{} // 다른 모델의 응답을 기다립니다.
+	}
+	return modelReview{Model: consensusModel, opinion: opinion{"reject", fmt.Sprintf("매수 승인 합의 부족: 승인 %d, 거절·유보·무응답 %d (주도 모델 %s 단독 승인으로는 진입하지 않음)", approve, against, v.Model)}}
+}
+
+func (c gptSettings) pickLead(r *comparison, now int64) modelReview {
 	if r == nil || c.Mode != "internal" || c.Key == "" || c.Revision == "" || r.Revision != c.Revision || r.Model != c.Model || r.Created > now {
 		return modelReview{}
 	}
@@ -92,6 +137,9 @@ func (s *store) resolveInternal(c gptSettings, p roleSignal, now int64) string {
 		}
 	}
 	s.saveModelJudgments(judgments)
+	if v.Model == consensusModel {
+		s.engineLog("진입 보류 " + p.symbol + " · " + v.Reason)
+	}
 	s.engineLog("모델 판단 반영 " + p.symbol + " " + p.side + " · " + r.Used)
 	return action
 }

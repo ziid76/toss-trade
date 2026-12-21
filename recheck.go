@@ -224,7 +224,7 @@ func (e *engine) pruneWatches(st *State, c gptSettings, set TradingSettings, now
 		if p == nil {
 			continue
 		}
-		if c.Mode != "internal" || c.Key == "" || p.ConsentOnly || !c.rechecksEnabled() || p.ReviewRevision != c.Revision || !set.RequireMuse || p.Mode != set.Mode || !validSignal(p, now, set) || st.findPosition(p.Symbol) != nil {
+		if c.Mode != "internal" || c.Key == "" || p.ConsentOnly || !c.rechecksEnabled() || p.ReviewRevision != c.Revision || !set.RequireMuse || p.Mode != set.Mode || !validSignal(p, now, set) || st.findPosition(p.Symbol) != nil || e.reentryBlocked(st, set, p.Mode, p.Symbol) {
 			e.finishWatch(st, p, "만료 또는 설정·보유 변경", now.Unix())
 			continue
 		}

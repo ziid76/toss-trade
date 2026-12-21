@@ -153,7 +153,7 @@ func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opi
 		"return_pct":    pctString(ps.Price/ps.EntryPrice - 1),
 		"from_high_pct": pctString(ps.Price/math.Max(ps.HighPrice, ps.Price) - 1),
 	}
-	if ps.Reason == periodicReason {
+	if ps.Reason == periodicReason || ps.Reason == shadowReason {
 		values["holding_context"] = ps.Detail
 	}
 	if ps.Indicators != nil {
@@ -173,6 +173,9 @@ func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opi
 	}
 	if ps.Reason == periodicReason {
 		payload["instructions"] = "정기 보유 검토. 보유 시간, 현재 수익률, 고점 대비 하락, 단기 방향과 고저폭으로 손실 확대 위험과 자금이 묶이는 비용을 평가한다. 흐름 악화로 청산 근거가 충분하면 sell, 상승 지속 또는 비용 대비 보유가 유리하면 hold, 근거 부족은 abstain. 시간만으로 매도하지 말고 대체 기회나 거래 비용을 추측하지 않는다. 수치는 표시된 % 그대로 해석한다. 이유는 한국어 한 문장."
+	}
+	if ps.Reason == shadowReason {
+		payload["instructions"] = "수익 보호 모의 검토. 기본 hold. 일시적 눌림은 보유하고 단기 상승 근거가 여러 지표에서 무너지고 비용 차감 후 이익 보호가 유리할 때만 sell. 추가 관찰은 abstain. 누락된 정보는 추측하지 말고 이유는 한국어 한 문장."
 	}
 	switch c.Model {
 	case "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol":
@@ -317,7 +320,7 @@ func (s *store) sellOpinions(id string) []map[string]any {
 // 기계적 매도(판단 대기 없음)인지 여부. 손절·강제 청산은 Muse 검토를 기다리지 않습니다.
 func mechanicalSellReason(reason string) bool {
 	switch reason {
-	case "손절", "본전 손절", "수동 강제 청산", "전일 포지션 청산", "장 마감 전 강제 청산":
+	case "손절", "본전 손절", "수동 강제 청산", "전일 포지션 청산", "장 마감 전 강제 청산", lossLimitReason:
 		return true
 	}
 	return false

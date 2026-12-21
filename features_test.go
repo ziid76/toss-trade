@@ -316,3 +316,75 @@ func TestMCPServer(t *testing.T) {
 		t.Fatal("GET accepted")
 	}
 }
+
+// 주도 모델만 승인하고 다른 모델이 유보·거절하면 진입하지 않습니다.
+func TestBuyApprovalNeedsConsensus(t *testing.T) {
+	c := gptSettings{Mode: "internal", Key: "sk-x", Revision: "r", Model: "lead", BackupModel: "b", Wait: 60}
+	row := func(lead string, others ...string) *comparison {
+		r := &comparison{ID: "x", Side: "BUY", Model: "lead", Revision: "r", Created: 100, PrimaryAt: 110, BackupModel: "b", opinion: opinion{Verdict: lead}}
+		for i, v := range others {
+			r.Observers = append(r.Observers, modelReview{Model: []string{"b", "c"}[i], opinion: opinion{Verdict: v}})
+		}
+		return r
+	}
+	for name, tc := range map[string]struct {
+		r    *comparison
+		now  int64
+		want string
+	}{
+		"모두 승인":         {row("approve", "approve", "approve"), 120, "approve"},
+		"2대1 승인":        {row("approve", "approve", "abstain"), 120, "approve"},
+		"주도만 승인(유보 2)":  {row("approve", "abstain", "abstain"), 120, "reject"},
+		"주도만 승인(거절 1)":  {row("approve", "reject"), 120, "reject"},
+		"다른 모델 응답 대기":   {row("approve", "pending", "pending"), 120, ""},
+		"기한까지 무응답":      {row("approve", "pending", "pending"), 200, "reject"},
+		"주도 거절은 그대로":    {row("reject", "approve", "approve"), 120, "reject"},
+		"모델 하나면 단독 승인":  {row("approve"), 120, "approve"},
+		"응답 대기 중 이미 과반": {row("approve", "approve", "pending"), 120, "approve"},
+	} {
+		if got := c.pick(tc.r, tc.now).Verdict; got != tc.want {
+			t.Errorf("%s: got %q want %q", name, got, tc.want)
+		}
+	}
+	solo := c
+	solo.SoloApprove = true
+	if solo.pick(row("approve", "abstain", "abstain"), 120).Verdict != "approve" {
+		t.Error("solo approval setting ignored")
+	}
+	sell := row("sell", "hold", "hold")
+	sell.Side = "SELL"
+	if c.pick(sell, 120).Verdict != "sell" {
+		t.Error("consensus must not apply to sells")
+	}
+}
+
+// 보유 중 하루 손실 한도에 닿으면 남은 포지션을 청산하고, 새 진입 금액은 남은 손실 여유 안으로 줄입니다.
+func TestDailyLossLimitWhileHolding(t *testing.T) {
+	now := time.Date(2026, 12, 18, 10, 15, 0, 0, kst)
+	e, s, m := liveExitEngine(t, now)
+	m.holdings = map[string]int{"005930": 2}
+	m.prices = map[string]string{"005930": "99500"} // -0.5%: 손절선(-1.2%)에는 닿지 않음
+	st := heldState(now, 100000, "005930")
+	st.RealizedToday = -29500
+	s.saveState(st)
+	e.tickLocked("test")
+	if len(m.sells) != 1 || m.sells[0] != "SELL 005930 2" {
+		t.Fatalf("sells=%v logs=%v", m.sells, s.recentLogLines(5))
+	}
+	if p := s.loadState().Pending; p == nil || p.Reason != lossLimitReason {
+		t.Fatalf("%+v", p)
+	}
+
+	set := defaultTrading() // 한도 3만 원, 종목당 자동 상한 약 196만 원
+	empty := newState()
+	full := entryBudget(set, empty)
+	empty.RealizedToday = -21000
+	if got := entryBudget(set, empty); got >= full/2 || got <= 0 {
+		t.Fatalf("entry size ignores realized loss: %v of %v", got, full)
+	}
+	held := newState()
+	held.Positions = []*Position{{Symbol: "000660", Qty: 10, EntryPrice: 190000}} // 190만 원 보유: 손절 시 약 2.9만 원
+	if got := entryBudget(set, held); got > 100000 {
+		t.Fatalf("entry size ignores open risk: %v", got)
+	}
+}

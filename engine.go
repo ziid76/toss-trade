@@ -183,6 +183,8 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 		}
 		st.Positions = append(st.positions(), pos)
 	}
+	e.restoreEntries(st)
+	st.markEntered(mode, symbol)
 	st.TradesToday++
 
 	// 거래 이력(trades.json)에 매수 기록 추가
@@ -254,7 +256,7 @@ func (e *engine) closeOpenTrades(symbol, reason string, filledQty int64, avgPric
 				retRate = pnl / cost
 			}
 			closed := &TradeRecord{
-				Origin: tr.Origin, Follow: &followUp{At: nowUnix, Base: avgPrice}, EntryID: tr.EntryID, MFE: tr.MFE, MAE: tr.MAE, Tracked: tr.Tracked,
+				Shadow: tr.Shadow, Origin: tr.Origin, Follow: &followUp{At: nowUnix, Base: avgPrice}, EntryID: tr.EntryID, MFE: tr.MFE, MAE: tr.MAE, Tracked: tr.Tracked,
 				ID:         tr.ID + "-p" + randomHex(2),
 				Date:       tr.Date,
 				Symbol:     tr.Symbol,
@@ -576,6 +578,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		st.Snapshots = map[string][][2]float64{}
 		st.TradesToday = 0
 		st.StopLossCount = nil
+		st.Entered = nil
 		st.RealizedToday = 0
 		st.LastBlock = ""
 		for _, p := range st.positions() {
@@ -706,15 +709,24 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	e.store.trackAfter(now, nil, prices, times)
 	e.store.screenQuotes.record(prices, times, nowUnix)
 	if len(st.positions()) > 0 {
-		e.store.observeTrades(prices)
+		e.store.reviewShadow(st, set, prices, times, now)
 	}
 	e.store.markReviews(prices, nowUnix, times)
 	e.updatePendingSignals(prices, today, hm, nowUnix)
 	// 강제 청산(수동·전일 포지션·장 마감 전)은 시세가 없어도 시장가로 내야 합니다.
+	// 보유 중에 하루 손실 한도(실현 + 평가손익)에 닿으면 남은 포지션을 모두 정리합니다.
+	// 진입할 때만 한도를 보면, 이미 들고 있는 종목의 손절로 한도를 넘길 수 있습니다.
+	lossStop := len(st.positions()) > 0 && dailyLossHit(set, st, prices)
+	if lossStop {
+		e.alert("daily-loss-stop", fmt.Sprintf("하루 손실 한도(-%s원) 도달: 보유 포지션을 모두 청산합니다. 실현 %s원, 평가 포함 %s원",
+			fmtNum(float64(set.DailyLossLimit)), fmtNum(st.RealizedToday), fmtNum(st.RealizedToday+unrealizedPnL(st, prices))))
+	}
 	forcedReason := func(pos *Position) string {
 		switch {
 		case st.ForceClose:
 			return "수동 강제 청산"
+		case lossStop && hm >= "09:00" && hm < marketCloseTime:
+			return lossLimitReason
 		case pos.Date != today && hm >= "09:00":
 			return "전일 포지션 청산"
 		case hm >= forceCloseTime && hm < marketCloseTime:
@@ -1041,6 +1053,11 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			e.store.saveState(st)
 			return "판단 만료"
 		}
+		if e.reentryBlocked(st, set, mode, pd.Symbol) {
+			st.PendingDecision, st.Approved = nil, nil
+			e.store.saveState(st)
+			return "당일 재진입 제한: " + pd.Symbol
+		}
 		if pd.Mode != mode || !slices.Contains(universe, pd.Symbol) {
 			e.log("거래 모드 또는 후보 변경으로 판단 대기 신호를 취소합니다: " + e.label(pd.Symbol))
 			st.PendingDecision = nil
@@ -1180,7 +1197,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		if until, exists := st.Cooldown[sym]; exists && until > nowUnix {
 			continue
 		}
-		if stopLossReentryBlocked(st, sym, set) {
+		if e.reentryBlocked(st, set, mode, sym) || stopLossReentryBlocked(st, sym, set) {
 			continue // 손절 후 당일 재진입 한도 초과
 		}
 		momentum, avg30, eligible := entryMetrics(st.Snapshots[sym], price, nowUnix, set)
@@ -1291,6 +1308,9 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 // 진입 실행 (기계적 진입 또는 Muse 승인 후 재검증 통과 시). 호출자가 saveState 합니다.
 // 수량은 잔여 한도(총 한도 - 보유 투입액 합계) 안에서만 계산합니다.
 func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accountSeq string, universe []string, symbol string, price float64, mode string, nowUnix int64) string {
+	if e.reentryBlocked(st, set, mode, symbol) {
+		return "당일 재진입 제한: " + symbol
+	}
 	if st.findPosition(symbol) != nil {
 		return "이미 보유 중인 종목이라 중복 진입하지 않습니다: " + e.label(symbol)
 	}

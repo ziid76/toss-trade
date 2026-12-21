@@ -59,6 +59,9 @@ func universeNames() map[string]string {
 }
 
 type TradingSettings struct {
+	AllowSameDayReentry bool `json:"allow_same_day_reentry,omitempty"`
+	DisableShadowReview bool `json:"disable_shadow_review,omitempty"`
+
 	PeriodicMinutes *int   `json:"periodic_minutes,omitempty"`
 	PeriodicLive    bool   `json:"periodic_live,omitempty"`
 	Mode            string `json:"mode"`
@@ -337,6 +340,7 @@ type IndexWatch struct {
 }
 
 type State struct {
+	Entered         map[string]bool         `json:"entered_today,omitempty"`
 	IndexQuotes     map[string]*IndexQuote  `json:"index_quotes,omitempty"`
 	IndexFailStreak int                     `json:"index_fail_streak,omitempty"`
 	IndexWatch      map[string]*IndexWatch  `json:"index_watch,omitempty"`
@@ -494,6 +498,8 @@ type ModelJudgment struct {
 
 // TradeRecord는 매수부터 매도(또는 보유 중)까지의 개별 거래 이력입니다.
 type TradeRecord struct {
+	Shadow *shadowReview `json:"shadow_review,omitempty"`
+
 	Origin     string    `json:"origin,omitempty"`
 	Follow     *followUp `json:"follow,omitempty"`
 	EntryID    string    `json:"entry_id,omitempty"`
