@@ -23,24 +23,12 @@ func (s *store) signalProgress(p *PendingDecision) string {
 	return "주문 조건 재검증 대기"
 }
 
-// A nonzero deadline belongs to an existing signal, never a new scan.
-func entryWindow(now time.Time, deadline int64) bool {
-	hm := now.In(kst).Format("15:04")
-	if hm < entryStart || hm >= forceCloseTime {
-		return false
-	}
-	if deadline == 0 {
-		return hm <= entryEnd
-	}
-	return now.Unix() < deadline
-}
-
-func validSignal(p *PendingDecision, now time.Time) bool {
+func validSignal(p *PendingDecision, now time.Time, set TradingSettings) bool {
 	if p == nil || p.CreatedAt > now.Unix() || p.ExpiresAt <= 0 {
 		return false
 	}
 	created := time.Unix(p.CreatedAt, 0).In(kst)
-	return created.Format("2006-01-02") == now.In(kst).Format("2006-01-02") && entryWindow(created, 0) && entryWindow(now, min(p.ExpiresAt, p.CreatedAt+decisionWaitSeconds))
+	return created.Format("2006-01-02") == now.In(kst).Format("2006-01-02") && set.entryWindow(created, 0) && set.entryWindow(now, min(p.ExpiresAt, p.CreatedAt+decisionWaitSeconds))
 }
 
 func (c gptSettings) twoStage() bool { return c.Mode == "staged" || c.Mode == "both" }

@@ -193,7 +193,7 @@ func (e *engine) completeRetry(j retryJob, d retryData, now time.Time) {
 			continue
 		}
 		r := s.comparisons().find(p.ID)
-		if !validSignal(p, now) || !buyRole(p).matches(r, at) || r.Revision != c.Revision || r.Used != "" || r.FinalDecision != "" || r.Human != "" || c.pick(r, at).Verdict != "" || p.Round != len(r.Rounds) || p.Round < 1 || !r.hasAbstention() || r.awaiting(at, c.Wait) {
+		if !validSignal(p, now, set) || !buyRole(p).matches(r, at) || r.Revision != c.Revision || r.Used != "" || r.FinalDecision != "" || r.Human != "" || c.pick(r, at).Verdict != "" || p.Round != len(r.Rounds) || p.Round < 1 || !r.hasAbstention() || r.awaiting(at, c.Wait) {
 			return
 		}
 		if !set.RequireMuse || set.Mode != p.Mode || st.findPosition(p.Symbol) != nil || st.Cooldown[p.Symbol] > at || stopLossReentryBlocked(st, p.Symbol, set) || !slices.Contains(s.effectiveUniverse(now.Format("2006-01-02")), p.Symbol) {
@@ -217,7 +217,7 @@ func (e *engine) completeRetry(j retryJob, d retryData, now time.Time) {
 			delay = "모멘텀·평균가 계산용 시세 부족"
 		default:
 			m, avg, ok := retryPrice(st, p, set, c.retryPolicy(), d.price, at)
-			if pass, _ := evaluateIndexFilter(d.index); !pass {
+			if pass, _ := evaluateIndexFilter(d.index, set); !pass {
 				end = "시장 지수 진입 제한"
 			} else if !ok {
 				end = "추격 제한 또는 진입 조건 이탈"

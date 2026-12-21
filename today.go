@@ -185,6 +185,10 @@ type todayDashboardData struct {
 	MaxTrades        int                  `json:"maxTrades"`
 	MaxPositions     int                  `json:"maxPositions"`
 	DailyLossLimit   int64                `json:"dailyLossLimit"`
+	StopLossPct      float64              `json:"stopLossPct"`
+	TakeProfitPct    float64              `json:"takeProfitPct"`
+	StopLossAmount   int64                `json:"stopLossAmount"`
+	Rules            string               `json:"rules"`
 	TradesToday      int                  `json:"tradesToday"`
 	InvestedAmount   float64              `json:"investedAmount"`
 	RemainingBudget  float64              `json:"remainingBudget"`
@@ -627,6 +631,10 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		MaxTrades:        set.MaxTrades,
 		MaxPositions:     maxPositions,
 		DailyLossLimit:   set.DailyLossLimit,
+		StopLossPct:      -set.stopLossRate() * 100,
+		TakeProfitPct:    set.takeProfitRate() * 100,
+		StopLossAmount:   set.StopLossAmount,
+		Rules:            set.rulesSummary(),
 		TradesToday:      tradesToday,
 		InvestedAmount:   investedAmt,
 		RemainingBudget:  remainingBudget,
@@ -718,7 +726,7 @@ func (s *server) handleToday(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && cfg.AdminPasswordHash != "" {
 		r.ParseForm()
 		if r.PostForm.Has("login") {
-			if verifyPassword(r.PostForm.Get("password"), cfg.AdminPasswordHash) {
+			if s.checkLogin(r, r.PostForm.Get("password"), cfg.AdminPasswordHash) {
 				token := adminSessions.create()
 				secure := r.Header.Get("X-Forwarded-Proto") == "https" || r.TLS != nil
 				http.SetCookie(w, &http.Cookie{
@@ -1229,8 +1237,9 @@ function render(d) {
   } else {
     document.getElementById('posContainer').innerHTML = '<div class="pos-list">' + d.positions.map(p => {
       const rate = p.hasLivePrice ? p.unrealizedRate : 0;
-      // -1.2% ~ +2.0% 구간에서의 진행률
-      const pctBar = Math.max(0, Math.min(100, ((rate - (-1.2)) / (2.0 - (-1.2))) * 100));
+      // 손절선 ~ 익절선 구간에서의 진행률(설정값 기준)
+      const slPct = d.stopLossPct || 1.2, tpPct = d.takeProfitPct || 2.0;
+      const pctBar = Math.max(0, Math.min(100, ((rate + slPct) / (tpPct + slPct)) * 100));
       const barColor = rate >= 0 ? 'var(--pos)' : 'var(--neg)';
       const priceText = p.hasLivePrice ? fmtNum(p.currentPrice) + '원' : '시세 대기';
       const pnlMain = p.hasLivePrice ? fmtSignedNum(p.unrealizedPnL) + '원' : '-';
@@ -1255,7 +1264,7 @@ function render(d) {
             <div class="meta-box">매수 시각<strong class="num">${esc(p.entryTime)}</strong></div>
           </div>
           <div class="bar-wrap"><div class="bar-fill" style="width:${pctBar}%;background:${barColor}"></div></div>
-          <div class="bar-labels num"><span>손절 -1.2%</span><span>진입 0%</span><span>익절 +2.0%</span></div>
+          <div class="bar-labels num"><span>손절 -${slPct}%</span><span>진입 0%</span><span>익절 +${tpPct}%</span></div>
         </div>
       ` + "`" + `;
     }).join('') + '</div>';

@@ -107,7 +107,7 @@ func periodicContext(st *State, p *Position, prices map[string]float64, now int6
 	}
 	if ref > 0 {
 		detail += " · 약 5분 변화 " + pctString(prices[p.Symbol]/ref-1)
-		if entryWindow(time.Unix(now, 0), 0) {
+		if (TradingSettings{}).entryWindow(time.Unix(now, 0), 0) {
 			var best float64
 			count := 0
 			for _, sym := range universe {

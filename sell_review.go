@@ -350,7 +350,8 @@ func (e *engine) recordSellSignal(st *State, pos *Position, price float64, qty i
 }
 
 // 매도 실행 여부를 판단합니다. true면 이번 틱에 매도 주문을 진행합니다.
-// 내부 GPT 모드에서는 기한 내 유효한 매도 판단이 없으면 보유합니다.
+// 내부 GPT 모드에서도 기한 내 유효한 매도 판단이 없으면 익절·부분 익절·트레일링 매도는
+// 기계적으로 실행합니다(정기 보유 검토는 periodic.go에서 보유 유지).
 func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, reason, detail string, set TradingSettings, nowUnix int64) bool {
 	st.focusSell(pos.Symbol)
 	defer st.restoreSell()
@@ -393,8 +394,24 @@ func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, re
 				return false
 			}
 			action = e.store.internalSell(c, ps, nowUnix)
+			// 쓸 수 있는 판단이 없거나(일시 중지·키 삭제·설정 변경·호출 오류) 기한까지 답이 없으면
+			// '보유'로 치지 않습니다. 이익 보호 매도는 아래에서 기계적으로 실행합니다.
+			if action == "cancel" || action == "" && nowUnix >= ps.ExpiresAt {
+				action = "unavailable"
+			}
 		}
 		switch {
+		case action == "unavailable":
+			pos.TrailingReviewDone = true
+			e.store.updateSignalResult(ps.ID, "expired", 0, false)
+			if ps.Reason == trailingActivationReason {
+				// 활성화 검토는 '지금 익절할지'만 묻는 것이라, 답이 없으면 트레일링을 이어갑니다.
+				st.PendingSell = nil
+				e.log("주도 모델 판단이 없어 트레일링 보유를 이어갑니다: " + e.label(pos.Symbol) + " (기준선 도달 시 매도)")
+				return false
+			}
+			e.alert("sell-review-unavailable", "주도 모델의 매도 판단을 받지 못해 이익 보호 매도("+ps.Reason+")를 기계적으로 실행합니다: "+e.label(pos.Symbol))
+			return true
 		case action == "sell":
 			pos.TrailingReviewDone = true
 			e.log("주도 모델 매도 검토 승인으로 매도 실행: " + e.label(pos.Symbol))

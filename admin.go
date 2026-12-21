@@ -64,6 +64,12 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	cfg := s.store.loadConfig()
 	if cfg == nil {
+		// 설정 파일이 없을 때만 최초 설정으로 봅니다. 읽기 실패를 최초 실행으로 처리하면
+		// 비밀번호 설정 화면이 다시 열리고 저장된 키가 빈 설정으로 덮어써집니다.
+		if s.store.readFailure("config.json") != "" {
+			http.Error(w, "설정 파일을 읽지 못했습니다. 서버 로그를 확인하세요.", http.StatusServiceUnavailable)
+			return
+		}
 		cfg = &Config{Trading: defaultTrading()}
 	}
 	message := ""
@@ -133,12 +139,12 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 
 		// 로그인
 		case cfg.AdminPasswordHash != "" && form.Has("login"):
-			if verifyPassword(form.Get("password"), cfg.AdminPasswordHash) {
+			if s.checkLogin(r, form.Get("password"), cfg.AdminPasswordHash) {
 				sessionToken = adminSessions.create()
 				setSessionCookie(sessionToken)
 				loggedIn = true
 			} else {
-				message = "비밀번호가 올바르지 않습니다."
+				message = "비밀번호가 올바르지 않습니다. 5회 연속 틀리면 일정 시간 로그인이 잠깁니다."
 			}
 
 		case loggedIn && !s.validCSRF(r, sessionToken):
@@ -193,6 +199,7 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			budget, _ := strconv.ParseInt(strings.TrimSpace(form.Get("budget")), 10, 64)
 			maxTrades, _ := strconv.Atoi(strings.TrimSpace(form.Get("max_trades")))
 			lossLimit, _ := strconv.ParseInt(strings.TrimSpace(form.Get("daily_loss_limit")), 10, 64)
+			perPosition, _ := strconv.ParseInt(strings.TrimSpace(form.Get("per_position_limit")), 10, 64)
 			universe := strings.FieldsFunc(form.Get("universe"), func(c rune) bool {
 				return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r'
 			})
@@ -207,12 +214,18 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			stopCoolMin, _ := strconv.Atoi(strings.TrimSpace(form.Get("stop_loss_cooldown_min")))
 			stopReentry, _ := strconv.Atoi(strings.TrimSpace(form.Get("stop_loss_reentry_limit")))
 			devCapPct, _ := strconv.ParseFloat(strings.TrimSpace(form.Get("avg30_deviation_cap_pct")), 64)
+			pct := func(name string) float64 {
+				v, _ := strconv.ParseFloat(strings.TrimSpace(form.Get(name)), 64)
+				return v
+			}
+			stopAmount, _ := strconv.ParseInt(strings.TrimSpace(form.Get("stop_loss_amount")), 10, 64)
 			cfg.Trading = normalizeTrading(TradingSettings{
-				Mode:           mode,
-				Budget:         budget,
-				MaxTrades:      maxTrades,
-				DailyLossLimit: lossLimit,
-				Universe:       universe,
+				Mode:             mode,
+				Budget:           budget,
+				MaxTrades:        maxTrades,
+				DailyLossLimit:   lossLimit,
+				PerPositionLimit: perPosition,
+				Universe:         universe,
 				// 기본은 Muse 판단 대기 ON. '기계적 진입' 체크 시에만 판단 없이 진입합니다.
 				RequireMuse:  !form.Has("mechanical_entry"),
 				PrimaryModel: cfg.settings().PrimaryModel,
@@ -225,17 +238,61 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				StopLossCooldownMin:   &stopCoolMin,
 				StopLossReentryLimit:  &stopReentry,
 				Avg30DeviationCapPct:  devCapPct,
+				StopLossPct:           pct("stop_loss_pct"),
+				TakeProfitPct:         pct("take_profit_pct"),
+				StopLossAmount:        stopAmount,
+				MomentumMinPct:        pct("momentum_min_pct"),
+				MomentumMaxPct:        pct("momentum_max_pct"),
+				ApprovalDriftPct:      pct("approval_drift_pct"),
+				IndexCrashPct:         pct("index_crash_pct"),
+				IndexRecoveryPP:       pct("index_recovery_pp"),
+				EntryStart:            strings.TrimSpace(form.Get("entry_start")),
+				EntryEnd:              strings.TrimSpace(form.Get("entry_end")),
 			})
 			cfg.TradingSet = true
 			if s.store.saveConfig(cfg) == nil {
 				s.store.engineLog("관리 화면에서 거래 설정 변경: 모드=" + mode +
 					", 한도=" + fmtNum(float64(cfg.Trading.Budget)) + "원" +
-					", 매도 방식=" + sellModeLabel(cfg.Trading.SellMode))
+					", 매도 방식=" + sellModeLabel(cfg.Trading.SellMode) + ", " + cfg.Trading.rulesSummary())
 				if message == "" {
 					message = "거래 설정을 저장했습니다. 현재 모드: " + mode
 				}
 			} else {
 				message = "거래 설정을 저장하지 못했습니다. 데이터 폴더 쓰기 권한을 확인하세요."
+			}
+
+		// 명령 전용 토큰 만들기/해제. 설정하면 후보 전송·판단 명령·엔진 실행은 이 토큰만 받습니다.
+		case loggedIn && form.Has("command_token"):
+			if form.Get("command_token") == "clear" {
+				cfg.CommandToken = ""
+			} else {
+				cfg.CommandToken = randomHex(24)
+			}
+			if s.store.saveConfig(cfg) != nil {
+				message = "명령 토큰 설정을 저장하지 못했습니다."
+			} else if cfg.CommandToken == "" {
+				s.store.engineLog("관리 화면에서 명령 전용 토큰을 해제했습니다.")
+				message = "명령 전용 토큰을 해제했습니다. 후보 전송과 판단 명령은 다시 프록시 토큰으로 받습니다."
+			} else {
+				s.store.engineLog("관리 화면에서 명령 전용 토큰을 새로 만들었습니다.")
+				message = "명령 전용 토큰을 만들었습니다. 후보 전송·판단 명령을 보내는 쪽의 X-Proxy-Token 값을 이 토큰으로 바꿔야 합니다."
+			}
+
+		// 분석 토큰(외부 LLM 조회용, 읽기 전용) 만들기/해제.
+		case loggedIn && form.Has("analysis_token"):
+			if form.Get("analysis_token") == "clear" {
+				cfg.AnalysisToken = ""
+			} else {
+				cfg.AnalysisToken = randomHex(24)
+			}
+			if s.store.saveConfig(cfg) != nil {
+				message = "분석 토큰 설정을 저장하지 못했습니다."
+			} else if cfg.AnalysisToken == "" {
+				s.store.engineLog("관리 화면에서 분석 토큰을 해제했습니다.")
+				message = "분석 토큰을 해제했습니다. 이 토큰을 쓰던 도구는 더 이상 조회할 수 없습니다."
+			} else {
+				s.store.engineLog("관리 화면에서 분석 토큰을 새로 만들었습니다.")
+				message = "분석 토큰을 만들었습니다. 외부 LLM·분석 도구에는 이 토큰만 알려 주세요(조회 전용)."
 			}
 
 		// 킬스위치: 즉시 끄기 (신규 진입 중단, 보유분은 엔진이 계속 관리)
@@ -244,7 +301,13 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			trading.Mode = "off"
 			cfg.Trading = trading
 			cfg.TradingSet = true
-			s.store.saveConfig(cfg)
+			// 저장이 실패했는데 "껐습니다"라고 알리면 엔진은 계속 거래합니다. 다시 읽어 확인합니다.
+			err := s.store.saveConfig(cfg)
+			if saved := s.store.loadConfig(); err != nil || saved == nil || saved.settings().Mode != "off" {
+				s.store.alert("kill-switch-failed", "킬스위치 저장 실패: 거래가 꺼지지 않았습니다. 데이터 폴더 상태를 확인하세요.")
+				message = "거래를 끄지 못했습니다(설정 저장 실패). 엔진은 이전 모드로 계속 동작합니다. 서버의 데이터 폴더 권한과 용량을 확인하세요."
+				break
+			}
 			s.store.engineLog("킬스위치: 관리 화면에서 거래를 껐습니다.")
 			message = "거래를 껐습니다. 신규 진입은 중단되고, 보유분이 있으면 익절/손절/강제 청산 규칙은 계속 적용됩니다."
 
@@ -253,8 +316,13 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			s.store.mu.Lock()
 			st := s.store.loadState()
 			st.ForceClose = true
-			s.store.saveState(st)
+			err := s.store.saveState(st)
 			s.store.mu.Unlock()
+			if err != nil {
+				s.store.alert("force-close-failed", "강제 청산 요청 저장 실패: "+err.Error())
+				message = "강제 청산 요청을 저장하지 못했습니다. 청산이 예약되지 않았습니다: " + err.Error()
+				break
+			}
 			s.store.engineLog("관리 화면에서 보유분 강제 청산을 요청했습니다.")
 			message = "강제 청산을 요청했습니다. 다음 엔진 실행(최대 1분) 때 시장가로 매도합니다."
 
@@ -305,11 +373,11 @@ func (s *server) validCSRF(r *http.Request, sessionToken string) bool {
 // 로그인 폼(renderTodayLogin)을 쓰므로, 폼이 제출되는 모든 화면 핸들러가
 // 이 처리를 거쳐야 합니다. ParseForm 이후에 호출하세요.
 // 반환: 새 세션 토큰(성공 시), 로그인 시도 여부, 성공 여부.
-func tryLogin(w http.ResponseWriter, r *http.Request, cfg *Config) (string, bool, bool) {
+func (s *server) tryLogin(w http.ResponseWriter, r *http.Request, cfg *Config) (string, bool, bool) {
 	if r.Method != http.MethodPost || cfg.AdminPasswordHash == "" || !r.PostForm.Has("login") {
 		return "", false, false
 	}
-	if !verifyPassword(r.PostForm.Get("password"), cfg.AdminPasswordHash) {
+	if !s.checkLogin(r, r.PostForm.Get("password"), cfg.AdminPasswordHash) {
 		return "", true, false
 	}
 	token := adminSessions.create()
@@ -590,6 +658,27 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
       </form>
       <div class="sub-title">프록시 토큰 (공간 연결 화면에 입력)</div>
       <div><code>` + h(cfg.ProxyToken) + `</code></div>
+      <div class="sub-title">명령 전용 토큰 (선택)</div>
+      <p class="card-sub">만들면 후보 전송(candidates)·판단 명령(decision)·엔진 실행(engine)은 이 토큰만 받고, 위 프록시 토큰은 시세 중계와 상태·대시보드 조회에만 쓰입니다. 조회용 토큰이 노출돼도 주문을 움직이는 명령은 보낼 수 없게 됩니다. 만든 뒤에는 명령을 보내는 쪽의 X-Proxy-Token 값을 이 토큰으로 바꿔야 합니다.</p>
+      <div><code>` + h(commandTokenLabel(cfg)) + `</code></div>
+      <form method="post">` + csrf + `
+        <div class="btn-row">
+          <button type="submit" name="command_token" value="new">명령 토큰 만들기 (기존 값 무효화)</button>
+          <button type="submit" name="command_token" value="clear">사용 안 함</button>
+        </div>
+      </form>
+      <div class="sub-title">분석 토큰 · 외부 LLM 조회용 (읽기 전용)</div>
+      <p class="card-sub">Claude·ChatGPT·Gemini 같은 다른 LLM이나 분석 도구가 현재 상황, 일간 거래 결과, 신호·판단 기록, 성과, 로그를 읽을 때 쓰는 토큰입니다. 이 토큰으로는 주문·판단 명령·토스 API 중계를 할 수 없습니다.
+      조회 API <code>GET https://(이 서버 주소)/toss-proxy/api</code> · MCP <code>https://(이 서버 주소)/toss-proxy/mcp</code> · 헤더 <code>Authorization: Bearer 토큰</code>. 사용법은 README의 "외부 LLM 연동"을 보세요.</p>
+      <div><code>` + h(analysisTokenLabel(cfg)) + `</code></div>
+      <form method="post">` + csrf + `
+        <div class="btn-row">
+          <button type="submit" name="analysis_token" value="new">분석 토큰 만들기 (기존 값 무효화)</button>
+          <button type="submit" name="analysis_token" value="clear">사용 안 함</button>
+        </div>
+      </form>
+      <div class="sub-title">운영 경보</div>
+      <p class="card-sub">` + h(alertStatusLabel()) + `</p>
     </section>
 
     <section class="card">
@@ -673,7 +762,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 			fmt.Fprintf(&b, "<li>%s · %s</li>", h(origins[sym]), h(s.store.symbolLabel(sym)))
 		}
 		b.WriteString("</ul>")
-		b.WriteString(`<div class="sub-title">진입 지수 필터</div><p class="card-sub">전일 대비 −2% 이하이고 저점 대비 회복이 0.3%p 미만이면 해당 종목의 신규 진입을 10분간 보류합니다. 아래는 신호 확인 시점의 기록입니다.</p>`)
+		b.WriteString(`<div class="sub-title">진입 지수 필터</div><p class="card-sub">` + fmt.Sprintf("전일 대비 %.2g%% 이하이고 저점 대비 회복이 %.2g%%p 미만이면", set.indexCrashRate(), set.indexRecoveryMin()) + ` 해당 종목의 신규 진입을 10분간 보류합니다(기준은 아래 설정에서 조정). 아래는 신호 확인 시점의 기록입니다.</p>`)
 		for _, market := range []string{"KOSPI", "KOSDAQ"} {
 			q := st.IndexQuotes[market]
 			if q == nil {
@@ -710,15 +799,15 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 
   ` + s.store.gptPanel(csrf, st.PendingDecision) + `
   ` + s.store.retryPanel() + s.store.quantPanel() + `
-  ` + s.store.morningPanel() + s.store.performancePanel() + `
+  ` + s.store.morningPanel(csrf) + s.store.performancePanel() + `
   <section class="card">
     <div class="card-head">
       <h2 class="card-title">자동매매 엔진 설정</h2>
       <span class="card-sub">하드캡 초과 설정은 자동 제한됩니다</span>
     </div>
     <p class="warn">기본값은 꺼짐입니다. 실거래는 실제 돈으로 주문이 나갑니다.
-    총 투입 한도 2,000만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 20회, 하루 손실 한도 -3만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
-    익절 +2%, 손절 -1.2%(포지션별), 15:15 전 포지션 강제 청산, 신규 신호 09:10~14:30, 기존 신호는 발생 후 20분까지 검토 및 진입 가능, 평일만 동작합니다.</p>
+    총 투입 한도 2,000만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 20회, 하루 손실 한도 최대 100만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
+    현재 적용 중: ` + h(set.rulesSummary()) + `. 15:15 전 포지션 강제 청산, 기존 신호는 발생 후 20분까지 검토 및 진입 가능, 평일만 동작합니다.</p>
     <form method="post">` + csrf + `
       <label class="field">모드</label>
       <div class="radio-row">
@@ -739,10 +828,32 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
           <input type="text" class="num" name="max_trades" value="` + strconv.Itoa(set.MaxTrades) + `">
         </div>
         <div>
-          <label class="field">하루 누적 실현손실 한도 (원, 최대 30,000)</label>
+          <label class="field">하루 손실 한도 (원, 기본 30,000 · 최대 1,000,000)</label>
           <input type="text" class="num" name="daily_loss_limit" value="` + strconv.FormatInt(set.DailyLossLimit, 10) + `">
         </div>
+        <div>
+          <label class="field">종목당 투입 상한 (원, 0=자동)</label>
+          <input type="text" class="num" name="per_position_limit" value="` + strconv.FormatInt(set.PerPositionLimit, 10) + `">
+        </div>
       </div>
+      <p class="card-sub">현재 종목당 투입 상한 ` + fmtNum(positionLimit(set)) + `원 · 이 금액으로 손절 1회 시 예상 손실 약 ` + fmtNum(stopLossEstimate(set, positionLimit(set))) + `원(비용 포함). 0(자동)이면 총 한도÷` + strconv.Itoa(maxPositions) + `과 "하루 손실 한도÷(손절폭+왕복 비용)" 중 작은 금액을 씁니다. 직접 입력한 상한이 커서 손절 1회 손실이 하루 손실 한도를 넘으면 한 번의 손절로 그날 진입이 끝납니다. 하루 손실 한도는 실현손익에 보유분 미실현 손실을 더해 판정합니다.</p>
+
+      <label class="field">손절·익절 기준</label>
+      <div class="form-grid">
+        <div>
+          <label class="field">손절선 (%, 기본 1.2 · 0.3~10)</label>
+          <input type="text" class="num" name="stop_loss_pct" value="` + fnum(set.StopLossPct) + `">
+        </div>
+        <div>
+          <label class="field">종목당 손절 금액 (원, 0=사용 안 함)</label>
+          <input type="text" class="num" name="stop_loss_amount" value="` + strconv.FormatInt(set.StopLossAmount, 10) + `">
+        </div>
+        <div>
+          <label class="field">익절선 (%, 기본 2 · 0.3~20)</label>
+          <input type="text" class="num" name="take_profit_pct" value="` + fnum(set.TakeProfitPct) + `">
+        </div>
+      </div>
+      <p class="card-sub">손절선은 진입가 대비 하락률입니다. 손절 금액을 입력하면 한 종목의 평가손실이 그 금액에 닿을 때도 손절하며, 둘 중 먼저 닿는 쪽이 적용됩니다(금액 기준 손절선은 최소 0.2%). 손절선을 넓히면 자동 계산되는 종목당 투입 상한이 줄어듭니다. 이미 보유 중인 포지션에도 저장 즉시 새 기준이 적용됩니다. 트레일링 활성화선과 부분 익절선은 아래 매도 방식에서 따로 정합니다.</p>
 
       <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
         AI 판단 없이 기계적 진입 (주도 모델을 사용하려면 체크 해제)</label>
@@ -757,9 +868,9 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
         <label class="radio-pill"><input type="radio" name="sell_mode" value="trailing"` + checked(set.SellMode == sellModeTrailing) + `> 트레일링</label>
       </div>
       <ul class="list-clean">
-        <li><strong>전량거래</strong> (기본): 익절 +2% / 손절 -1.2%에 전량 매도합니다.</li>
-        <li><strong>부분거래</strong>: 부분 익절선 도달 시 절반(내림, 최소 1주)을 팔고, 나머지는 본전 손절로 보호한 뒤 +2% 익절 또는 본전 손절합니다. 보유 1주면 전량거래와 동일하게 동작합니다.</li>
-        <li><strong>트레일링</strong>: 활성화 수익률 도달 전에는 손절 -1.2%를 유지하고, 도달 후에는 진입 후 최고가 대비 추적 폭만큼 하락하면 전량 매도합니다. 기준선은 진입가 아래로 내려가지 않습니다.</li>
+        <li><strong>전량거래</strong> (기본): 위에서 정한 익절선 / 손절선에 전량 매도합니다.</li>
+        <li><strong>부분거래</strong>: 부분 익절선 도달 시 절반(내림, 최소 1주)을 팔고, 나머지는 본전 손절로 보호한 뒤 익절선 도달 또는 본전 손절로 매도합니다. 보유 1주면 전량거래와 동일하게 동작합니다.</li>
+        <li><strong>트레일링</strong>: 손절선은 계속 유지하고, 활성화 수익률 도달 후에는 진입 후 최고가 대비 추적 폭만큼 하락하면 전량 매도합니다. 기준선은 진입가 아래로 내려가지 않습니다.</li>
         <li>15:15 강제 청산·전일 포지션 청산·수동 강제 청산은 방식과 무관하게 전량 매도합니다.</li>
       </ul>
       <div class="form-grid">
@@ -797,6 +908,40 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
         </div>
       </div>
 
+      <label class="field">진입 신호 조건</label>
+      <p class="card-sub">매 분 후보 종목 중 아래 조건을 모두 만족하고 15분 모멘텀이 가장 큰 1종목에 신호를 냅니다: 신규 신호 시간 안 · 15분 모멘텀이 하한~상한 사이 · 현재가가 30분 평균보다 높음 · 30분 평균 이격이 상한 이하(위 진입 규칙) · 지수 필터 통과. 모멘텀·평균 계산 기간(15분·30분)은 고정입니다.</p>
+      <div class="form-grid">
+        <div>
+          <label class="field">15분 모멘텀 하한 (%, 기본 0.3)</label>
+          <input type="text" class="num" name="momentum_min_pct" value="` + fnum(set.MomentumMinPct) + `">
+        </div>
+        <div>
+          <label class="field">15분 모멘텀 상한 (%, 기본 3)</label>
+          <input type="text" class="num" name="momentum_max_pct" value="` + fnum(set.MomentumMaxPct) + `">
+        </div>
+        <div>
+          <label class="field">신규 신호 시작 (HH:MM, 기본 09:10)</label>
+          <input type="text" class="num" name="entry_start" value="` + h(set.entryStartHM()) + `">
+        </div>
+        <div>
+          <label class="field">신규 신호 종료 (HH:MM, 기본 14:30)</label>
+          <input type="text" class="num" name="entry_end" value="` + h(set.entryEndHM()) + `">
+        </div>
+        <div>
+          <label class="field">승인 후 허용 가격 이탈 (%, 기본 1.5)</label>
+          <input type="text" class="num" name="approval_drift_pct" value="` + fnum(set.ApprovalDriftPct) + `">
+        </div>
+        <div>
+          <label class="field">지수 급락 기준 (전일 대비 하락 %, 기본 2)</label>
+          <input type="text" class="num" name="index_crash_pct" value="` + fnum(set.IndexCrashPct) + `">
+        </div>
+        <div>
+          <label class="field">급락 시 진입 허용 회복폭 (%p, 기본 0.3)</label>
+          <input type="text" class="num" name="index_recovery_pp" value="` + fnum(set.IndexRecoveryPP) + `">
+        </div>
+      </div>
+      <p class="card-sub">하한을 낮추거나 상한·이격 상한을 높이면 신호가 늘고, 반대로 하면 줄어듭니다. 신호 시간은 09:00~15:00 안에서 정할 수 있습니다. 범위를 벗어난 값은 가장 가까운 허용값으로 저장됩니다.</p>
+
       <label class="field">관리자 관심종목 코드 (GPT 독립 선정과 별도)</label>
       <textarea name="universe" rows="2">` + h(strings.Join(set.Universe, ", ")) + `</textarea>
 
@@ -820,4 +965,25 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 </body>
 </html>`)
 	return b.String()
+}
+
+func analysisTokenLabel(cfg *Config) string {
+	if cfg.AnalysisToken == "" {
+		return "사용 안 함 (만들기 전에는 프록시 토큰·명령 토큰으로만 조회 가능)"
+	}
+	return cfg.AnalysisToken
+}
+
+func commandTokenLabel(cfg *Config) string {
+	if cfg.CommandToken == "" {
+		return "사용 안 함 (명령도 프록시 토큰으로 받는 중)"
+	}
+	return cfg.CommandToken
+}
+
+func alertStatusLabel() string {
+	if alertConfigured() {
+		return "외부 알림이 설정돼 있습니다. 청산 실패·주문 상태 불명·장 마감 후 잔여 포지션·상태 파일 읽기 실패 등이 발생하면 알림을 보냅니다."
+	}
+	return "외부 알림이 설정되지 않았습니다. 경보는 서버 로그에만 남습니다. 서버 환경 변수 ALERT_WEBHOOK_URL 또는 TELEGRAM_BOT_TOKEN과 TELEGRAM_CHAT_ID를 설정하세요(README 참조)."
 }

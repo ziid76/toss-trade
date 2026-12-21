@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -103,7 +104,8 @@ func (t *tossClient) apiCallContext(ctx context.Context, cfg *Config, method, pa
 	for attempt := 0; attempt < 2; attempt++ {
 		token, err := t.accessTokenContext(ctx, cfg, attempt > 0)
 		if err != nil {
-			return 0, nil, nil, err
+			// 토큰을 못 받아 본 요청은 아예 보내지 않았습니다.
+			return 0, nil, nil, &notSentError{err}
 		}
 		headers := map[string]string{"Authorization": "Bearer " + token}
 		if accountSeq != "" {
@@ -126,6 +128,13 @@ func (t *tossClient) apiCallContext(ctx context.Context, cfg *Config, method, pa
 	}
 	return 0, nil, nil, fmt.Errorf("알 수 없는 오류")
 }
+
+// notSentError는 요청이 서버로 나가기 전에 실패했음을 뜻합니다(토큰 발급 실패).
+// 주문에서는 '접수 여부 불명'이 아니라 '보내지 않음'으로 처리할 수 있습니다.
+type notSentError struct{ err error }
+
+func (e *notSentError) Error() string { return e.err.Error() }
+func (e *notSentError) Unwrap() error { return e.err }
 
 // 응답 래퍼(result)가 있으면 풀어서 반환합니다.
 func apiResult(data interface{}) interface{} {
@@ -360,6 +369,12 @@ func (e *engine) placeMarketOrder(cfg *Config, accountSeq, symbol, side string, 
 		"quantity":      strconv.FormatInt(qty, 10),
 	}
 	status, data, raw, err := e.toss.apiCall(cfg, "POST", "/api/v1/orders", nil, body, accountSeq)
+	var notSent *notSentError
+	if errors.As(err, &notSent) {
+		// 토큰 발급 단계에서 실패해 주문 요청이 나가지 않았습니다. 상태 불명으로 묶어 두지 않습니다.
+		e.store.engineLog(fmt.Sprintf("주문 미전송(%s %s %d주): %v", side, symbol, qty, err))
+		return "", "rejected"
+	}
 	if err != nil {
 		e.store.engineLog(fmt.Sprintf("주문 요청 연결 오류(%s %s %d주): %v", side, symbol, qty, err))
 		return "", "unknown"

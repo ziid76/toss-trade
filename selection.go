@@ -11,23 +11,42 @@ type pick struct{ Symbol, Name, Market string }
 
 var pickCode = regexp.MustCompile("^[0-9]{6}$")
 
+// 보고서에서 후보 줄(PICK|코드|종목명|시장)을 읽습니다.
+// 모델이 줄 앞뒤에 목록 기호·굵게 표시·인용 표시를 붙이거나 머리말을 먼저 쓰는 일이 잦아,
+// 그런 장식은 걷어 내고 읽습니다. 예전에는 한 줄만 형식이 어긋나도 후보 전체를 버렸습니다.
+// 처음 나오는 연속된 PICK 묶음만 후보로 봅니다. 본문(검색 문서 인용 포함)에 섞인 PICK 줄은 후보가 아닙니다.
+// 형식이 틀린 줄은 그 줄만 건너뜁니다. 종목이 실제로 맞는지는 토스 종목 정보로 따로 확인합니다(stock_info.go).
 func parsePicks(raw string) []pick {
 	var out []pick
 	seen := map[string]bool{}
+	started := false
 	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
+		line = strings.TrimLeft(strings.TrimSpace(line), "-*•>`#0123456789. \t")
+		if line == "" {
+			continue
+		}
 		if !strings.HasPrefix(line, "PICK|") {
+			if started {
+				break
+			}
 			continue
 		}
+		started = true
 		a := strings.Split(line, "|")
-		if len(a) != 4 || (a[3] != "KOSPI" && a[3] != "KOSDAQ") || !pickCode.MatchString(a[1]) || a[1] == "000000" || strings.TrimSpace(a[2]) == "" || len(a[2]) > 100 || strings.ContainsAny(a[2], "<>") || len(out) >= 5 {
-			return nil
-		}
-		if seen[a[1]] {
+		if len(a) < 4 || len(out) >= 5 {
 			continue
 		}
-		seen[a[1]] = true
-		out = append(out, pick{a[1], strings.TrimSpace(a[2]), a[3]})
+		code := strings.Trim(strings.TrimSpace(a[1]), "*`")
+		name := strings.Trim(strings.TrimSpace(a[2]), "*`")
+		market := ""
+		if f := strings.Fields(strings.ToUpper(a[3])); len(f) > 0 {
+			market = strings.TrimFunc(f[0], func(r rune) bool { return r < 'A' || r > 'Z' })
+		}
+		if (market != "KOSPI" && market != "KOSDAQ") || !pickCode.MatchString(code) || code == "000000" || name == "" || len(name) > 100 || strings.ContainsAny(name, "<>") || seen[code] {
+			continue
+		}
+		seen[code] = true
+		out = append(out, pick{code, name, market})
 	}
 	return out
 }
@@ -66,7 +85,8 @@ func (s *store) effectiveUniverse(day string) []string {
 	if t.Mode != "paper" && !(t.Mode == "live" && c.MorningLive) {
 		return list
 	}
-	for _, p := range s.dailyPicks(day) {
+	// 토스 종목 정보로 확인된 후보만 편입합니다(stock_info.go).
+	for _, p := range s.verifiedPicks(day) {
 		if !slices.Contains(list, p.Symbol) {
 			list = append(list, p.Symbol)
 		}

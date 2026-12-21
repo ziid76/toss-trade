@@ -13,14 +13,14 @@ import (
 func TestReviewWindow(t *testing.T) {
 	now := time.Date(2026, 12, 15, 14, 30, 2, 0, kst)
 	p := PendingDecision{CreatedAt: now.Unix(), ExpiresAt: now.Unix() + decisionWaitSeconds}
-	if !entryWindow(now, 0) || entryWindow(now.Add(time.Minute), 0) || !validSignal(&p, now.Add(19*time.Minute)) || validSignal(&p, now.Add(20*time.Minute)) {
+	if !defaultTrading().entryWindow(now, 0) || defaultTrading().entryWindow(now.Add(time.Minute), 0) || !validSignal(&p, now.Add(19*time.Minute), defaultTrading()) || validSignal(&p, now.Add(20*time.Minute), defaultTrading()) {
 		t.Fatal("cutoff")
 	}
 	p.CreatedAt += 60
-	if validSignal(&p, now.Add(2*time.Minute)) {
+	if validSignal(&p, now.Add(2*time.Minute), defaultTrading()) {
 		t.Fatal("late signal")
 	}
-	if entryWindow(time.Date(2026, 12, 15, 15, 15, 0, 0, kst), p.ExpiresAt+4000) {
+	if defaultTrading().entryWindow(time.Date(2026, 12, 15, 15, 15, 0, 0, kst), p.ExpiresAt+4000) {
 		t.Fatal("force close")
 	}
 }

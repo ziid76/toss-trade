@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force:
+        description: "장중(평일 08:50~15:40 KST)에도 배포합니다. 서비스 재시작으로 진행 중인 주문 처리가 끊길 수 있습니다."
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-ec2
@@ -13,6 +18,23 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
+      # 배포는 서비스를 재시작합니다. 장중 재시작은 주문 전송과 상태 저장 사이를 끊을 수 있어
+      # 평일 08:50~15:40 KST에는 수동 실행에서 force를 켠 경우에만 진행합니다.
+      - name: Block deploys during market hours
+        env:
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        run: |
+          dow=$(TZ=Asia/Seoul date +%u)
+          hm=$(TZ=Asia/Seoul date +%H%M)
+          if [ "$dow" -le 5 ] && [ "$hm" -ge 0850 ] && [ "$hm" -le 1540 ]; then
+            if [ "$FORCE" = "true" ]; then
+              echo "::warning::장중 배포를 force 옵션으로 진행합니다 (KST $hm)."
+            else
+              echo "::error::장중(평일 08:50~15:40 KST, 현재 $hm)에는 배포하지 않습니다. 장 마감 후 이 워크플로를 다시 실행하거나, 수동 실행에서 force를 켜세요."
+              exit 1
+            fi
+          fi
+
       - name: Setup SSH key
         run: |
           mkdir -p ~/.ssh

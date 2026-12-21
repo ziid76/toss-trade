@@ -160,7 +160,7 @@ func (s *store) quantPanel() string {
 			if virtual[group] == nil {
 				virtual[group] = &quantStats{}
 			}
-			virtual[group].add(&excursion{cost: 1, pnl: sig.OutcomeRate, mfe: sig.MaxFavRate, mae: sig.MaxAdvRate})
+			virtual[group].add(&excursion{cost: 1, pnl: netOfCosts(sig.OutcomeRate), mfe: sig.MaxFavRate, mae: sig.MaxAdvRate})
 		}
 		actual := "—"
 		if t != nil {
@@ -198,7 +198,7 @@ func (s *store) quantPanel() string {
 		b.WriteString(`<tr><td colspan="7">추적 완료된 거래가 없습니다.</td></tr>`)
 	}
 	b.WriteString(`</tbody></table></div><details><summary>매수 승인·거절별 가상 성과</summary>
- <p class="card-sub">결과 확정 전 판단한 신호를 신호가에 매수했다고 가정합니다. 거절 행도 매수 가정이며 수수료, 체결 지연, 자금 제약을 반영하지 않습니다.</p>
+ <p class="card-sub">결과 확정 전 판단한 신호를 신호가에 매수했다고 가정합니다. 거절 행도 매수 가정입니다. 평균 수익률은 왕복 거래 비용(약 0.33%: 수수료·거래세·시장가 미끄러짐 가정)을 뺀 값이며, 체결 지연과 자금 제약은 반영하지 않습니다.</p>
  <div style="overflow:auto"><table><thead><tr><th>모드 · 모델 · 판단</th><th>신호</th><th>상승 비율</th><th>평균 수익률</th><th>평균 MFE</th><th>평균 MAE</th></tr></thead><tbody>`)
 	keys = nil
 	for k := range virtual {

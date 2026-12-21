@@ -60,7 +60,13 @@ func (p roleSignal) matches(r *comparison, now int64) bool {
 func (s *store) resolveInternal(c gptSettings, p roleSignal, now int64) string {
 	rows := s.comparisons()
 	r := rows.find(p.id)
-	if !p.matches(r, now) || r.Revision != c.Revision || c.Mode != "internal" || c.Key == "" || r.Used != "" {
+	usable := p.matches(r, now) && r.Revision == c.Revision && c.Mode == "internal" && c.Key != ""
+	// 이미 반영한 '매도' 판단은 주문이 실제로 나갈 때까지 같은 답을 돌려줍니다.
+	// 첫 틱에 주문이 실패(보유 확인 실패·거부 등)해도 매도 판단이 사라지지 않게 합니다.
+	if usable && p.side == "SELL" && r.Used != "" && r.FinalDecision == "sell" {
+		return "sell"
+	}
+	if !usable || r.Used != "" {
 		return "cancel"
 	}
 	v := c.pick(r, now)
@@ -95,12 +101,11 @@ func (s *store) internalBuy(c gptSettings, p *PendingDecision, now int64) string
 	}
 	return s.resolveInternal(c, buyRole(p), now)
 }
+
+// 반환: sell | hold | ""(판단 대기) | cancel(쓸 수 있는 판단이 없음).
+// cancel은 모델의 '보유' 판단이 아닙니다. 호출자가 보유로 취급해 재신호를 막으면 안 됩니다.
 func (s *store) internalSell(c gptSettings, p *PendingSell, now int64) string {
-	action := s.resolveInternal(c, sellRole(p), now)
-	if action == "cancel" {
-		return "hold"
-	}
-	return action
+	return s.resolveInternal(c, sellRole(p), now)
 }
 
 func (s *store) changePrimary(model string, admin bool) string {

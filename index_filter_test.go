@@ -30,17 +30,17 @@ func TestIndexFilterSuppressesCrash(t *testing.T) {
 	if !q.OK {
 		t.Fatal("quote not OK")
 	}
-	if allow, _ := evaluateIndexFilter(q); allow {
+	if allow, _ := evaluateIndexFilter(q, defaultTrading()); allow {
 		t.Fatalf("crash zone should suppress: %+v", q)
 	}
 	// 경계: 정확히 -2.0%, 회복 0.2%포인트 → 억제
 	q = computeIndexQuote("KOSPI", 4900, 5000, 4890, 1)
-	if allow, _ := evaluateIndexFilter(q); allow {
+	if allow, _ := evaluateIndexFilter(q, defaultTrading()); allow {
 		t.Fatalf("boundary -2%% should suppress: %+v", q)
 	}
 	// 회복 0.29%포인트(기준 미만) → 억제
 	q = computeIndexQuote("KOSPI", 4764.5, 5000, 4750, 1)
-	if allow, _ := evaluateIndexFilter(q); allow {
+	if allow, _ := evaluateIndexFilter(q, defaultTrading()); allow {
 		t.Fatalf("recovery below 0.3pp should suppress: %+v", q)
 	}
 }
@@ -53,17 +53,17 @@ func TestIndexFilterAllowsRecovery(t *testing.T) {
 	if q.RecoveryPP < 0.3-1e-9 {
 		t.Fatalf("recovery = %v", q.RecoveryPP)
 	}
-	if allow, _ := evaluateIndexFilter(q); !allow {
+	if allow, _ := evaluateIndexFilter(q, defaultTrading()); !allow {
 		t.Fatalf("recovery at 0.3pp should allow: %+v", q)
 	}
 	// 저점 -4.51%에서 -4.09%로 회복(0.42%포인트) → 허용 (2026-12-15 실제 구간)
 	q = computeIndexQuote("KOSPI", 4795.5, 5000, 4774.5, 1)
-	if allow, _ := evaluateIndexFilter(q); !allow {
+	if allow, _ := evaluateIndexFilter(q, defaultTrading()); !allow {
 		t.Fatalf("recovery 0.42pp should allow: %+v", q)
 	}
 	// 낙폭 -1.5% → 허용
 	q = computeIndexQuote("KOSPI", 4925, 5000, 4900, 1)
-	if allow, _ := evaluateIndexFilter(q); !allow {
+	if allow, _ := evaluateIndexFilter(q, defaultTrading()); !allow {
 		t.Fatalf("mild decline should allow: %+v", q)
 	}
 }
@@ -105,7 +105,7 @@ func TestIndexQuoteInputs(t *testing.T) {
 		t.Fatal("stale note", staleNote)
 	}
 	for _, bad := range []*IndexQuote{nil, badKosdaq, badStale, badDaily, computeIndexQuote("KOSPI", 4830, 5000, 0, 1)} {
-		if ok, _ := evaluateIndexFilter(bad); ok {
+		if ok, _ := evaluateIndexFilter(bad, defaultTrading()); ok {
 			t.Fatal("bad input allowed", bad)
 		}
 	}
@@ -123,7 +123,8 @@ func TestIndexSignalInterfaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := server{store: s}
-	post := httptest.NewRequest("POST", "/candidates", strings.NewReader(`{"date":"2026-12-15","candidates":[{"symbol":"123456","market":"코스닥"}]}`))
+	// 후보는 당일 것만 유효하므로 고정 날짜를 쓰면 그 날짜가 지난 뒤 테스트가 실패합니다.
+	post := httptest.NewRequest("POST", "/candidates", strings.NewReader(`{"date":"`+time.Now().In(kst).Format("2006-01-02")+`","candidates":[{"symbol":"123456","market":"코스닥"}]}`))
 	post.Header.Set("X-Proxy-Token", "mock")
 	w := httptest.NewRecorder()
 	srv.handleCandidates(w, post)
@@ -273,7 +274,7 @@ func TestIndexQuoteDailyFutureTimestamp(t *testing.T) {
 	if !q.OK || q.RecoveryPP != 0 || !strings.Contains(note, "보수 계산") {
 		t.Fatalf("no today candle: %+v note=%q", q, note)
 	}
-	if allow, _ := evaluateIndexFilter(q); allow {
+	if allow, _ := evaluateIndexFilter(q, defaultTrading()); allow {
 		t.Fatal("crash with unknown low should suppress")
 	}
 }
@@ -295,7 +296,7 @@ func TestIndexRecoveryConfirmed(t *testing.T) {
 		{nil, false},
 	}
 	for i, c := range cases {
-		if got := indexRecoveryConfirmed(c.q); got != c.want {
+		if got := indexRecoveryConfirmed(c.q, defaultTrading()); got != c.want {
 			t.Fatalf("case %d: got %v want %v (%+v)", i, got, c.want, c.q)
 		}
 	}
@@ -305,16 +306,16 @@ func TestIndexRecoveryConfirmed(t *testing.T) {
 func TestRejectIsIndexRelated(t *testing.T) {
 	crash := &PendingDecision{IndexFetchedAt: 1, IndexChangeRate: -2.95}
 	mild := &PendingDecision{IndexFetchedAt: 1, IndexChangeRate: -0.5}
-	if !rejectIsIndexRelated(crash, "변동성 과다") {
+	if !rejectIsIndexRelated(crash, "변동성 과다", defaultTrading()) {
 		t.Fatal("crash-zone signal should be index related")
 	}
-	if rejectIsIndexRelated(mild, "과열·변동성 과다") {
+	if rejectIsIndexRelated(mild, "과열·변동성 과다", defaultTrading()) {
 		t.Fatal("stock-specific reject must keep 30min cooldown")
 	}
-	if !rejectIsIndexRelated(mild, "지수 급락 구간이라 거절") {
+	if !rejectIsIndexRelated(mild, "지수 급락 구간이라 거절", defaultTrading()) {
 		t.Fatal("explicit index reason should be index related")
 	}
-	if rejectIsIndexRelated(nil, "지수 급락") {
+	if rejectIsIndexRelated(nil, "지수 급락", defaultTrading()) {
 		t.Fatal("nil pending")
 	}
 }
@@ -344,7 +345,7 @@ func TestReleaseIndexWatches(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
-	// entryWindow(09:10~14:30) 안에서만 해제되므로 해제 시각을 장중으로 고정합니다.
+	// defaultTrading().entryWindow(09:10~14:30) 안에서만 해제되므로 해제 시각을 장중으로 고정합니다.
 	releaseAt := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, kst)
 	st := newState()
 	st.Cooldown["267260"] = releaseAt.Unix() + 1200

@@ -18,6 +18,34 @@ func TestIndependentUniverseAndReturns(t *testing.T) {
 	if s.saveConfig(cfg) != nil || writeJSONAtomic(s.path("morning.json"), r) != nil || writeJSONAtomic(s.path("gpt.json"), c) != nil {
 		t.Fatal("setup")
 	}
+	// 종목 정보로 확인되기 전에는 GPT 후보를 편입하지 않습니다.
+	if len(s.effectiveUniverse(day)) != 0 {
+		t.Fatal("unverified picks included")
+	}
+	ok := stockInfo{Market: "KOSPI", Type: "STOCK", Common: true, Active: true, Turnover: 5e9, TurnoverSet: true}
+	rows := map[string]stockInfo{"005930": ok, "000660": ok}
+	for sym, name := range map[string]string{"005930": "삼성전자", "000660": "SK하이닉스"} {
+		info := rows[sym]
+		info.Name = name
+		rows[sym] = info
+	}
+	if writeJSONAtomic(s.path("stock-info.json"), stockInfoFile{Day: day, Rows: rows}) != nil {
+		t.Fatal("stock info")
+	}
+	for name, bad := range map[string]stockInfo{
+		"이름 불일치": {Name: "삼성전자우", Market: "KOSPI", Type: "STOCK", Common: true, Active: true, Turnover: 5e9, TurnoverSet: true},
+		"ETF":    {Name: "삼성전자", Market: "KOSPI", Type: "ETF", Active: true, Turnover: 5e9, TurnoverSet: true},
+		"거래정지":   {Name: "삼성전자", Market: "KOSPI", Type: "STOCK", Common: true, Active: true, Suspended: true, Turnover: 5e9, TurnoverSet: true},
+		"시장 불일치": {Name: "삼성전자", Market: "KOSDAQ", Type: "STOCK", Common: true, Active: true, Turnover: 5e9, TurnoverSet: true},
+		"거래대금":   {Name: "삼성전자", Market: "KOSPI", Type: "STOCK", Common: true, Active: true, Turnover: 1e8, TurnoverSet: true},
+	} {
+		if pickProblem(pick{"005930", "삼성전자", "KOSPI"}, bad, true) == "" {
+			t.Fatal("accepted bad pick: " + name)
+		}
+	}
+	if got := parsePicks("PICK|005930|삼성전자|KOSPI\n본문\nPICK|000660|SK하이닉스|KOSPI"); len(got) != 1 {
+		t.Fatal("PICK line in the body was accepted")
+	}
 	if !slices.Equal(s.effectiveUniverse(day), []string{"005930", "000660"}) || len(s.effectiveUniverse("2026-12-19")) > 0 {
 		t.Fatal("independence or expiry")
 	}

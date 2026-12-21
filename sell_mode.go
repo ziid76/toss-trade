@@ -18,7 +18,7 @@ const (
 const trailingActivationReason = "트레일링 활성화(+2% 도달) 익절 검토"
 
 // 매도 파라미터 기본값(% 단위). 관리 화면에서 바꿀 수 있고, 아래 범위로 제한됩니다.
-// 익절 +2%(takeProfitRate)와 손절 -1.2%(stopLossRate)는 store.go의 코드 고정값입니다.
+// 익절선과 손절선도 관리 화면에서 조정합니다(rules.go, 기본 +2% / -1.2%).
 const (
 	defaultPartialTakeProfitPct  = 1.0 // 부분 익절 시작 수익률
 	defaultTrailingActivationPct = 2.0 // 트레일링 활성화 수익률
@@ -84,19 +84,19 @@ func evaluateExit(pos *Position, price float64, set TradingSettings) (exitDecisi
 	case sellModeTrailing:
 		return evaluateTrailingExit(pos, price, rate, set)
 	default:
-		return evaluateFullExit(pos, rate), ""
+		return evaluateFullExit(pos, rate, set), ""
 	}
 }
 
 // 전량거래(기존 방식).
-func evaluateFullExit(pos *Position, rate float64) exitDecision {
+func evaluateFullExit(pos *Position, rate float64, set TradingSettings) exitDecision {
 	switch {
-	case rate >= takeProfitRate:
+	case rate >= set.takeProfitRate():
 		return exitDecision{Reason: "익절", Qty: pos.Qty,
-			Detail: fmt.Sprintf("전량거래 익절선 %+.1f%% 도달", takeProfitRate*100)}
-	case rate <= stopLossRate:
+			Detail: fmt.Sprintf("전량거래 익절선 %+.1f%% 도달", set.takeProfitRate()*100)}
+	case rate <= set.stopRateFor(pos):
 		return exitDecision{Reason: "손절", Qty: pos.Qty,
-			Detail: fmt.Sprintf("전량거래 손절선 %+.1f%% 도달", stopLossRate*100)}
+			Detail: fmt.Sprintf("전량거래 손절선 %+.1f%% 도달", set.stopRateFor(pos)*100)}
 	}
 	return exitDecision{}
 }
@@ -111,18 +111,18 @@ func evaluatePartialExit(pos *Position, price, rate float64, set TradingSettings
 			stop = pos.EntryPrice
 		}
 		switch {
-		case rate >= takeProfitRate:
+		case rate >= set.takeProfitRate():
 			return exitDecision{Reason: "익절", Qty: pos.Qty,
-				Detail: fmt.Sprintf("부분거래 잔여분 익절선 %+.1f%% 도달", takeProfitRate*100)}, ""
+				Detail: fmt.Sprintf("부분거래 잔여분 익절선 %+.1f%% 도달", set.takeProfitRate()*100)}, ""
 		case price <= stop:
 			return exitDecision{Reason: "본전 손절", Qty: pos.Qty,
 				Detail: fmt.Sprintf("부분거래 잔여분 본전 손절선 %s원 도달", fmtNum(stop))}, ""
 		}
 		return exitDecision{}, ""
 	}
-	if rate <= stopLossRate {
+	if rate <= set.stopRateFor(pos) {
 		return exitDecision{Reason: "손절", Qty: pos.Qty,
-			Detail: fmt.Sprintf("부분거래 손절선 %+.1f%% 도달(부분 매도 전)", stopLossRate*100)}, ""
+			Detail: fmt.Sprintf("부분거래 손절선 %+.1f%% 도달(부분 매도 전)", set.stopRateFor(pos)*100)}, ""
 	}
 	if rate < set.PartialTakeProfitPct/100 {
 		return exitDecision{}, ""
@@ -133,9 +133,9 @@ func evaluatePartialExit(pos *Position, price, rate float64, set TradingSettings
 		if !pos.PartialSkipped {
 			pos.PartialSkipped = true
 			note = fmt.Sprintf("부분거래지만 보유 1주라 부분 매도가 불가능해 전량 방식으로 동작합니다: %s (익절 %+.1f%% / 손절 %+.1f%%)",
-				pos.Symbol, takeProfitRate*100, stopLossRate*100)
+				pos.Symbol, set.takeProfitRate()*100, set.stopRateFor(pos)*100)
 		}
-		dec := evaluateFullExit(pos, rate)
+		dec := evaluateFullExit(pos, rate, set)
 		if dec.Qty > 0 {
 			dec.Detail = "부분거래 1주 보유로 전량 방식 적용, " + dec.Detail
 		}
@@ -170,12 +170,18 @@ func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSetting
 			}
 			note = fmt.Sprintf("트레일링 활성화: %s 수익률 %+.2f%% (활성화선 %+.1f%%), 최고가 %s원, 매도 기준선 %s원(최고가 대비 -%.1f%%) - 익절 검토 신호 발생, 기준선 도달 시 매도 신호 발생",
 				pos.Symbol, rate*100, set.TrailingActivationPct, fmtNum(pos.HighPrice), fmtNum(trigger), set.TrailingDropPct)
-		} else if rate <= stopLossRate {
+		} else if rate <= set.stopRateFor(pos) {
 			return exitDecision{Reason: "손절", Qty: pos.Qty,
-				Detail: fmt.Sprintf("트레일링 활성화 전 손절선 %+.1f%% 도달", stopLossRate*100)}, ""
+				Detail: fmt.Sprintf("트레일링 활성화 전 손절선 %+.1f%% 도달", set.stopRateFor(pos)*100)}, ""
 		} else {
 			return exitDecision{}, ""
 		}
+	}
+	// 활성화 후에도 손절선은 유지합니다. 트레일링 매도는 모델 검토를 기다리거나 보유 판단으로
+	// 미뤄질 수 있어, 그 사이 급락하면 판단 대기 없이 손절로 끊습니다.
+	if rate <= set.stopRateFor(pos) {
+		return exitDecision{Reason: "손절", Qty: pos.Qty,
+			Detail: fmt.Sprintf("트레일링 활성화 후 손절선 %+.1f%% 도달", set.stopRateFor(pos)*100)}, note
 	}
 	trigger := pos.HighPrice * (1 - set.TrailingDropPct/100)
 	if trigger < pos.EntryPrice {

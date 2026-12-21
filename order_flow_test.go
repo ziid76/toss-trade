@@ -20,6 +20,7 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 			cfg.ClientSecret = "mock"
 			cfg.Trading.Mode = "live"
 			cfg.Trading.Budget = 210000
+			cfg.Trading.PerPositionLimit = 210000 // 이 테스트는 한 종목에 한도 전액(2주)을 씁니다.
 			s.saveConfig(cfg)
 			now := time.Date(2026, 12, 18, 10, 15, 0, 0, kst)
 			e.clock = func() time.Time { return now }
@@ -64,6 +65,8 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 					body = fmt.Sprintf(`{"result":[{"symbol":"KOSPI","lastPrice":"1000","timestamp":%q}]}`, stamp)
 				case "/api/v1/market-indicators/KOSPI/candles":
 					body = fmt.Sprintf(`{"result":{"candles":[{"timestamp":%q,"lowPrice":"999","closePrice":"1000"},{"timestamp":%q,"closePrice":"1000"}]}}`, stamp, now.AddDate(0, 0, -1).Format(time.RFC3339))
+				case "/api/v1/stocks":
+					body = `{"result":[{"symbol":"005930","name":"삼성전자","market":"KOSPI","securityType":"STOCK","isCommonShare":true,"status":"ACTIVE","koreanMarketDetail":{"krxTradingSuspended":false,"liquidationTrading":false}}]}`
 				case "/api/v1/holdings":
 					body = `{"result":{"items":[]}}`
 					if tc.side == "SELL" {
@@ -89,6 +92,10 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 					var d map[string]string
 					if req.Method != "POST" || req.Header.Get("X-Tossinvest-Account") != "mock-acct" || req.Header.Get("Authorization") != "Bearer mock" || json.NewDecoder(req.Body).Decode(&d) != nil || d["side"] != tc.side || d["symbol"] != "005930" || d["quantity"] != "2" || d["orderType"] != "MARKET" || d["timeInForce"] != "DAY" || d["clientOrderId"] == "" {
 						t.Fatalf("order: %v", d)
+					}
+					// 주문이 나가는 시점에 이미 같은 clientOrderId의 의도가 디스크에 있어야 합니다.
+					if u := s.loadState().Unknown; u == nil || u.ClientOrderID != d["clientOrderId"] || u.Side != tc.side || u.Qty != 2 {
+						t.Fatalf("order sent before intent was saved: %+v", u)
 					}
 					body = `{"result":{"orderId":"test-order"}}`
 					if tc.scenario == "reject" {

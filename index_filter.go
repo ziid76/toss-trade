@@ -78,13 +78,13 @@ func marketForSymbol(symbol string, candidateMarkets map[string]string) (string,
 }
 
 // 지수 필터 판정. allow=false면 신호를 만들지 않습니다.
-func evaluateIndexFilter(q *IndexQuote) (bool, string) {
+func evaluateIndexFilter(q *IndexQuote, set TradingSettings) (bool, string) {
 	if q == nil || !q.OK {
 		return false, "지수 조회에 실패해 진입 신호를 보류합니다."
 	}
-	if q.ChangeRate <= indexCrashRatePct+1e-9 && q.RecoveryPP < indexRecoveryMinPP-1e-9 { // 부동소수 경계 오차 허용
+	if q.ChangeRate <= set.indexCrashRate()+1e-9 && q.RecoveryPP < set.indexRecoveryMin()-1e-9 { // 부동소수 경계 오차 허용
 		return false, fmt.Sprintf("%s %.2f%% 급락 구간이고 장중 저점 대비 회복이 %.2f%%포인트로 %.1f%%포인트 미만(급락 진행/저점 부근)이라 진입 신호를 만들지 않습니다.",
-			q.Symbol, q.ChangeRate, q.RecoveryPP, indexRecoveryMinPP)
+			q.Symbol, q.ChangeRate, q.RecoveryPP, set.indexRecoveryMin())
 	}
 	return true, ""
 }
@@ -353,7 +353,16 @@ func (s *store) candidateMarkets() map[string]string {
 	}
 	if data := s.loadCandidates(); data != nil && candidatesActive(data, day) {
 		for _, c := range data.Candidates {
-			markets[c.Symbol] = c.Market
+			// 시장을 비워 보낸 후보가 이미 아는 시장을 지우지 않게 합니다.
+			if normalizeMarket(c.Market) != "" {
+				markets[c.Symbol] = c.Market
+			}
+		}
+	}
+	// 토스 종목 정보로 확인한 시장이 가장 우선입니다.
+	for sym, info := range s.loadStockInfo(day).Rows {
+		if normalizeMarket(info.Market) != "" {
+			markets[sym] = info.Market
 		}
 	}
 	return markets
@@ -362,11 +371,11 @@ func (s *store) candidateMarkets() map[string]string {
 // 거절이 지수 급락 때문인지 판정합니다. 신호 생성 시점 지수가 급락 구간이었거나
 // 거절 사유에 지수 급락이 명시된 경우만 회복 재신호 대상으로 봅니다.
 // 종목 자체 사유(과열·변동성 등) 거절은 기존 30분 쿨다운을 그대로 유지합니다.
-func rejectIsIndexRelated(pd *PendingDecision, reason string) bool {
+func rejectIsIndexRelated(pd *PendingDecision, reason string, set TradingSettings) bool {
 	if pd == nil {
 		return false
 	}
-	if pd.IndexFetchedAt > 0 && pd.IndexChangeRate <= indexCrashRatePct+1e-9 {
+	if pd.IndexFetchedAt > 0 && pd.IndexChangeRate <= set.indexCrashRate()+1e-9 {
 		return true
 	}
 	for _, kw := range []string{"지수 급락", "지수 하락", "급락 구간", "코스피 급락", "코스닥 급락", "지수 반등 미확인", "반등 방향 미확인"} {
@@ -402,14 +411,14 @@ func markIndexWatch(st *State, symbol, market string, now time.Time) bool {
 // 지수 회복 방향 확인. 저점 대비 회복이 억제 기준(0.3%포인트) 이상이고
 // 최근 15분 변화율이 양수이면 회복으로 봅니다. 15분 변화율을 확인할 수 없으면
 // 회복 폭이 0.8%포인트 이상이거나 급락 구간을 벗어난 경우에만 인정합니다.
-func indexRecoveryConfirmed(q *IndexQuote) bool {
-	if q == nil || !q.OK || q.RecoveryPP < indexRecoveryMinPP-1e-9 {
+func indexRecoveryConfirmed(q *IndexQuote, set TradingSettings) bool {
+	if q == nil || !q.OK || q.RecoveryPP < set.indexRecoveryMin()-1e-9 {
 		return false
 	}
 	if q.Trend15mRate != nil {
 		return *q.Trend15mRate > 0
 	}
-	return q.RecoveryPP >= indexRecoveryStrongPP-1e-9 || q.ChangeRate > indexCrashRatePct+1e-9
+	return q.RecoveryPP >= indexRecoveryStrongPP-1e-9 || q.ChangeRate > set.indexCrashRate()+1e-9
 }
 
 // 지수 1개 시장 조회+파싱. prices가 실패하거나 timestamp가 null이어도 1분봉으로
@@ -456,7 +465,8 @@ func (e *engine) fetchIndexQuote(cfg *Config, st *State, market string) (*IndexQ
 // 같은 시장은 틱당 한 번만 조회합니다. 해제된 종목은 이번 틱 신호 평가에
 // 포함되고, 신호가 만들어지면 지수 지표가 기존 경로대로 신호에 실립니다.
 func (e *engine) releaseIndexWatches(cfg *Config, st *State, now time.Time) {
-	if len(st.IndexWatch) == 0 || !entryWindow(now, 0) {
+	set := cfg.settings()
+	if len(st.IndexWatch) == 0 || !set.entryWindow(now, 0) {
 		return
 	}
 	nowUnix := now.Unix()
@@ -482,7 +492,7 @@ func (e *engine) releaseIndexWatches(cfg *Config, st *State, now time.Time) {
 			q, _ = e.fetchIndexQuote(cfg, st, market)
 			quotes[market] = q
 		}
-		if !indexRecoveryConfirmed(q) {
+		if !indexRecoveryConfirmed(q, set) {
 			continue
 		}
 		delete(st.Cooldown, symbol)
@@ -498,14 +508,25 @@ func (e *engine) releaseIndexWatches(cfg *Config, st *State, now time.Time) {
 }
 
 func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expiry int64) (*IndexQuote, bool) {
+	set := cfg.settings()
 	market = normalizeMarket(market)
 	fallback := false
 	if market == "" {
 		market, fallback = marketForSymbol(symbol, e.store.candidateMarkets())
 	}
+	if fallback {
+		// 시장을 확인하지 못한 종목은 코스피로 추정하되, 코스닥 지수도 통과해야 진입합니다.
+		// 코스닥 종목을 코스피 지수로만 걸러 코스닥 급락을 놓치는 일을 막습니다.
+		if other, _ := e.fetchIndexQuote(cfg, st, "KOSDAQ"); other != nil && other.OK {
+			if ok, why := evaluateIndexFilter(other, set); !ok {
+				e.blockLog(st, fmt.Sprintf("지수 필터 보류 %s (시장 미확인, 코스닥 기준) - %s", symbol, why))
+				return nil, false
+			}
+		}
+	}
 	q, parseNote := e.fetchIndexQuote(cfg, st, market)
 	now := e.now().In(kst)
-	allow, reason := evaluateIndexFilter(q)
+	allow, reason := evaluateIndexFilter(q, set)
 	if !allow {
 		if !q.OK && parseNote != "" {
 			reason += " (원인: " + parseNote + ")"
@@ -521,12 +542,12 @@ func (e *engine) checkIndex(cfg *Config, st *State, symbol, market string, expir
 		e.blockLog(st, fmt.Sprintf("지수 필터 보류 %s %s - %s", symbol, market, reason))
 		return nil, false
 	}
-	if !entryWindow(now, expiry) {
+	if !set.entryWindow(now, expiry) {
 		e.log("지수 확인 중 진입 시간 또는 승인 기한 만료: " + symbol)
 		return nil, false
 	}
 	if fallback {
-		e.log("후보 시장 정보 없음: " + symbol + " KOSPI 기준 적용")
+		e.log("후보 시장 정보 없음: " + symbol + " 코스피·코스닥 지수 모두 확인 후 KOSPI 기준 적용")
 	}
 	return q, true
 }

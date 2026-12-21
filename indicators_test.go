@@ -123,7 +123,7 @@ func TestQuantPartialCloseAndReport(t *testing.T) {
 	now := time.Now().In(kst)
 	sig := &SignalRecord{ID: "a", Date: now.Format("2006-01-02"), Mode: "paper", EntryID: "a", Side: "BUY", Symbol: "005930", SignalPrice: 100, Outcome: "PENDING"}
 	e.recordSignal(sig)
-	e.finalizeBuy(st, sig.Symbol, "paper", "", 10, 100)
+	e.finalizeBuy(st, sig.Symbol, "paper", "", 10, 100, 0)
 	s.observeTrades(map[string]float64{sig.Symbol: 96})
 	e.finalizeSell(st, sig.Symbol, "partial", 4, 110, 1, 1)
 	if len(closedEntries(s.loadTrades())) != 0 {

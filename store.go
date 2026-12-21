@@ -10,7 +10,10 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,9 +30,9 @@ const (
 	hardBudgetCap      = 20000000 // 총 투입 한도 (원, 전 포지션 합산)
 	hardMaxTrades      = 20       // 하루 최대 진입 횟수
 	maxPositions       = 3        // 동시 보유 종목 수 상한
-	hardDailyLossLimit = 30000    // 하루 누적 실현손실 한도 (원)
-	takeProfitRate     = 0.02     // 익절 +2%
-	stopLossRate       = -0.012   // 손절 -1.2%
+	hardDailyLossLimit = 1000000  // 하루 손실 한도로 설정할 수 있는 최대값 (원). 기본값은 rules.go
+	takeProfitRate     = 0.02     // 익절 기본값 +2% (설정으로 조정, rules.go)
+	stopLossRate       = -0.012   // 손절 기본값 -1.2% (설정으로 조정, rules.go)
 	entryStart         = "09:10"
 	entryEnd           = "14:30"
 	forceCloseTime     = "15:15"
@@ -56,15 +59,17 @@ func universeNames() map[string]string {
 }
 
 type TradingSettings struct {
-	PeriodicMinutes *int     `json:"periodic_minutes,omitempty"`
-	PeriodicLive    bool     `json:"periodic_live,omitempty"`
-	Mode            string   `json:"mode"`
-	Budget          int64    `json:"budget"`
-	MaxTrades       int      `json:"max_trades"`
-	DailyLossLimit  int64    `json:"daily_loss_limit"`
-	Universe        []string `json:"universe"`
-	RequireMuse     bool     `json:"require_muse"`
-	PrimaryModel    string   `json:"primary_model,omitempty"`
+	PeriodicMinutes *int   `json:"periodic_minutes,omitempty"`
+	PeriodicLive    bool   `json:"periodic_live,omitempty"`
+	Mode            string `json:"mode"`
+	Budget          int64  `json:"budget"`
+	MaxTrades       int    `json:"max_trades"`
+	DailyLossLimit  int64  `json:"daily_loss_limit"`
+	// 종목당 투입 상한(원). 0이면 자동(costs.go positionLimit 참조).
+	PerPositionLimit int64    `json:"per_position_limit,omitempty"`
+	Universe         []string `json:"universe"`
+	RequireMuse      bool     `json:"require_muse"`
+	PrimaryModel     string   `json:"primary_model,omitempty"`
 	// 매도 방식: full(전량거래, 기본) | partial(부분거래) | trailing(트레일링). sell_mode.go 참조.
 	SellMode string `json:"sell_mode,omitempty"`
 	// 매도 파라미터(% 단위). 비어 있으면 기본값(부분 익절 1, 트레일링 활성화 2, 추적 폭 1).
@@ -75,6 +80,17 @@ type TradingSettings struct {
 	StopLossCooldownMin  *int    `json:"stop_loss_cooldown_min,omitempty"`  // 손절 후 쿨다운(분, 기본 60)
 	StopLossReentryLimit *int    `json:"stop_loss_reentry_limit,omitempty"` // 손절 후 당일 재진입 허용 횟수(기본 1)
 	Avg30DeviationCapPct float64 `json:"avg30_deviation_cap_pct,omitempty"` // 30분 평균 이격 상한(%, 기본 1.0)
+	// 손절·익절 기준과 신호 조건(rules.go). 비어 있으면 기본값.
+	StopLossPct      float64 `json:"stop_loss_pct,omitempty"`      // 손절선(%, 기본 1.2)
+	TakeProfitPct    float64 `json:"take_profit_pct,omitempty"`    // 익절선(%, 기본 2.0)
+	StopLossAmount   int64   `json:"stop_loss_amount,omitempty"`   // 종목당 손절 금액(원, 0=사용 안 함)
+	MomentumMinPct   float64 `json:"momentum_min_pct,omitempty"`   // 15분 모멘텀 하한(%, 기본 0.3)
+	MomentumMaxPct   float64 `json:"momentum_max_pct,omitempty"`   // 15분 모멘텀 상한(%, 기본 3.0)
+	ApprovalDriftPct float64 `json:"approval_drift_pct,omitempty"` // 승인 후 허용 가격 이탈(%, 기본 1.5)
+	IndexCrashPct    float64 `json:"index_crash_pct,omitempty"`    // 지수 급락 기준(하락 %, 기본 2.0)
+	IndexRecoveryPP  float64 `json:"index_recovery_pp,omitempty"`  // 급락 구간 진입 허용 회복폭(%p, 기본 0.3)
+	EntryStart       string  `json:"entry_start,omitempty"`        // 신규 신호 시작(HH:MM, 기본 09:10)
+	EntryEnd         string  `json:"entry_end,omitempty"`          // 신규 신호 종료(HH:MM, 기본 14:30)
 }
 
 func defaultTrading() TradingSettings {
@@ -82,7 +98,7 @@ func defaultTrading() TradingSettings {
 		Mode:           "off",
 		Budget:         hardBudgetCap,
 		MaxTrades:      hardMaxTrades,
-		DailyLossLimit: hardDailyLossLimit,
+		DailyLossLimit: defaultDailyLossLimit,
 		Universe:       defaultUniverse(),
 		RequireMuse:    true, // 기본은 주모델 판단 대기 ON
 		PrimaryModel:   "muse",
@@ -120,6 +136,12 @@ func normalizeTrading(t TradingSettings) TradingSettings {
 	if t.DailyLossLimit > hardDailyLossLimit {
 		t.DailyLossLimit = hardDailyLossLimit
 	}
+	if t.PerPositionLimit < 0 {
+		t.PerPositionLimit = 0
+	}
+	if t.PerPositionLimit > t.Budget {
+		t.PerPositionLimit = t.Budget
+	}
 	seen := map[string]bool{}
 	clean := []string{}
 	for _, s := range t.Universe {
@@ -141,7 +163,7 @@ func normalizeTrading(t TradingSettings) TradingSettings {
 	t.StopLossCooldownMin = normalizeEntryInt(t.StopLossCooldownMin, defaultStopLossCooldownMin, 0, 480)
 	t.StopLossReentryLimit = normalizeEntryInt(t.StopLossReentryLimit, defaultStopLossReentryLimit, 0, 10)
 	t.Avg30DeviationCapPct = normalizeSellPct(t.Avg30DeviationCapPct, defaultAvg30DeviationCapPct, 0.1, 10)
-	return t
+	return normalizeRules(t)
 }
 
 func normalizeModelName(s string) string {
@@ -153,12 +175,25 @@ func normalizeModelName(s string) string {
 }
 
 type Config struct {
-	AdminPasswordHash string          `json:"admin_password_hash"`
-	ProxyToken        string          `json:"proxy_token"`
-	ClientID          string          `json:"client_id"`
-	ClientSecret      string          `json:"client_secret"`
-	Trading           TradingSettings `json:"trading"`
-	TradingSet        bool            `json:"trading_set"`
+	AdminPasswordHash string `json:"admin_password_hash"`
+	ProxyToken        string `json:"proxy_token"`
+	// 명령 전용 토큰(선택). 설정하면 후보 전송·판단 명령·엔진 실행은 이 토큰만 받고,
+	// 프록시 토큰은 조회(시세 중계·상태·대시보드)에만 쓰입니다.
+	CommandToken string `json:"command_token,omitempty"`
+	// 분석 토큰(선택). 외부 LLM·분석 도구가 조회 API와 MCP(llm_api.go)를 읽을 때만 쓰는 읽기 전용 토큰입니다.
+	AnalysisToken string          `json:"analysis_token,omitempty"`
+	ClientID      string          `json:"client_id"`
+	ClientSecret  string          `json:"client_secret"`
+	Trading       TradingSettings `json:"trading"`
+	TradingSet    bool            `json:"trading_set"`
+}
+
+// 설정을 읽지 못하면 기본값을 돌려줍니다(규칙 기준값 조회용).
+func (s *store) tradingSettings() TradingSettings {
+	if cfg := s.loadConfig(); cfg != nil {
+		return cfg.settings()
+	}
+	return defaultTrading()
 }
 
 func (c *Config) settings() TradingSettings {
@@ -177,6 +212,7 @@ type Position struct {
 	Date           string  `json:"date"`
 	Mode           string  `json:"mode"`
 	BuyOrderID     string  `json:"buy_order_id,omitempty"`
+	BuyFee         float64 `json:"buy_fee,omitempty"` // 매수 수수료 중 아직 손익에 반영하지 않은 금액
 	// 매도 방식용 상태(sell_mode.go). 구버전 상태 파일에는 없어도 됩니다.
 	HighPrice      float64 `json:"high_price,omitempty"`      // 진입 후 최고가(트레일링 기준)
 	PartialSold    bool    `json:"partial_sold,omitempty"`    // 부분 익절 완료 여부
@@ -222,6 +258,24 @@ type PendingOrder struct {
 	Reason        string  `json:"reason"`
 	RefPrice      float64 `json:"ref_price"`
 	ClientOrderID string  `json:"client_order_id"`
+	LookupFails   int     `json:"lookup_fails,omitempty"` // 주문 상태 조회 연속 실패 횟수
+}
+
+// orderSlot은 아직 정리되지 않은 주문 한 건입니다(Pending 또는 Unknown 중 하나).
+// 다른 종목의 기계적 청산 주문을 내야 할 때 기존 미해결 주문을 여기로 옮겨 둡니다.
+type orderSlot struct {
+	Pending *PendingOrder `json:"pending,omitempty"`
+	Unknown *UnknownOrder `json:"unknown,omitempty"`
+}
+
+func (o *orderSlot) symbol() string {
+	if o.Pending != nil {
+		return o.Pending.Symbol
+	}
+	if o.Unknown != nil {
+		return o.Unknown.Symbol
+	}
+	return ""
 }
 
 type UnknownOrder struct {
@@ -295,6 +349,7 @@ type State struct {
 	Position        *Position          `json:"position"`
 	Pending         *PendingOrder      `json:"pending"`
 	Unknown         *UnknownOrder      `json:"unknown"`
+	Parked          []*orderSlot       `json:"parked_orders,omitempty"` // 다른 종목 청산을 위해 옮겨 둔 미해결 주문
 	TradesToday     int                `json:"trades_today"`
 	RealizedToday   float64            `json:"realized_today"`
 	ForceClose      bool               `json:"force_close"`
@@ -387,6 +442,7 @@ type DecisionData struct {
 	Reason     string `json:"reason"`
 	Model      string `json:"model,omitempty"`
 	ReceivedAt int64  `json:"received_at"`
+	Scope      string `json:"scope,omitempty"` // "all": 전 포지션 청산 명령
 }
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
@@ -485,29 +541,79 @@ func newStore(dir string) (*store, error) {
 
 func (s *store) path(name string) string { return filepath.Join(s.dir, name) }
 
-// 원자적 쓰기: 임시 파일에 쓰고 rename. 권한 600.
+// 읽기에 실패했을 때 빈 값으로 덮어쓰면 안 되는 파일입니다.
+// 파일이 없는 것은 최초 실행이라 정상이고, 그 외 실패(I/O 오류·손상)는
+// 다음 읽기가 성공할 때까지 해당 파일 쓰기를 막습니다.
+var protectedFiles = map[string]bool{
+	"state.json": true, "config.json": true, "gpt.json": true,
+	"trades.json": true, "signals.json": true, "model_judgments.json": true,
+}
+
+// 마지막 읽기가 실패한 보호 파일. 경로 -> 오류 문자열
+var unreadable sync.Map
+
+// 원자적 쓰기: 같은 폴더의 고유한 임시 파일에 쓰고 fsync 후 rename. 권한 600.
 func writeJSONAtomic(path string, v interface{}) error {
+	if msg, bad := unreadable.Load(path); bad {
+		return fmt.Errorf("읽기에 실패한 %s 파일은 덮어쓰지 않습니다: %v", filepath.Base(path), msg)
+	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp%d", path, os.Getpid())
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
+	tmp := f.Name()
+	_, err = f.Write(append(data, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp, 0o600)
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	// rename이 전원 장애 뒤에도 남도록 폴더도 동기화합니다(지원하지 않는 OS는 무시).
+	if d, derr := os.Open(filepath.Dir(path)); derr == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }
 
 func readJSON(path string, v interface{}) bool {
 	data, err := os.ReadFile(path)
-	if err != nil {
-		return false
+	if err == nil {
+		err = json.Unmarshal(data, v)
 	}
-	return json.Unmarshal(data, v) == nil
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		unreadable.Delete(path)
+		return err == nil
+	}
+	if protectedFiles[filepath.Base(path)] {
+		if _, seen := unreadable.Swap(path, err.Error()); !seen {
+			log.Printf("경고: %s 읽기 실패 - 다시 읽힐 때까지 이 파일을 덮어쓰지 않습니다: %v", path, err)
+		}
+	}
+	return false
+}
+
+// 보호 파일의 마지막 읽기가 실패했으면 그 사유를 반환합니다. 정상이면 "".
+func (s *store) readFailure(name string) string {
+	if msg, bad := unreadable.Load(s.path(name)); bad {
+		return fmt.Sprint(msg)
+	}
+	return ""
 }
 
 func (s *store) loadConfig() *Config {

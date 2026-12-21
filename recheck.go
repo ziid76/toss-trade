@@ -136,21 +136,21 @@ func retryHistoryReady(points [][2]float64, now int64) bool {
 	_, _, ok := entryHistory(points, now)
 	return ok
 }
-func entryMetrics(points [][2]float64, price float64, now int64) (float64, float64, bool) {
+func entryMetrics(points [][2]float64, price float64, now int64, set TradingSettings) (float64, float64, bool) {
 	past, avg, ready := entryHistory(points, now)
 	if !ready || !positive(price) {
 		return 0, 0, false
 	}
 	momentum := (price - past) / past
-	return momentum, avg, positive(avg) && momentum >= 0.003 && momentum <= 0.03 && price > avg
+	return momentum, avg, positive(avg) && momentum >= set.momentumMin()-1e-12 && momentum <= set.momentumMax()+1e-12 && price > avg
 }
 func retryPrice(st *State, p *PendingDecision, set TradingSettings, policy retryPolicy, price float64, now int64) (float64, float64, bool) {
-	m, avg, ok := entryMetrics(st.Snapshots[p.Symbol], price, now)
+	m, avg, ok := entryMetrics(st.Snapshots[p.Symbol], price, now, set)
 	if !ok || !positive(p.Price) {
 		return 0, 0, false
 	}
 	drift := (price - p.Price) / p.Price
-	return m, avg, drift <= policy.ChasePct/100 && math.Abs(drift) <= 0.015 && (price-avg)/avg <= set.avg30DeviationCap()
+	return m, avg, drift <= policy.ChasePct/100 && math.Abs(drift) <= set.approvalDrift() && (price-avg)/avg <= set.avg30DeviationCap()
 }
 
 func (s *store) launchRecheck(c gptSettings, p PendingDecision, now int64, why string) bool {
@@ -224,7 +224,7 @@ func (e *engine) pruneWatches(st *State, c gptSettings, set TradingSettings, now
 		if p == nil {
 			continue
 		}
-		if c.Mode != "internal" || c.Key == "" || p.ConsentOnly || !c.rechecksEnabled() || p.ReviewRevision != c.Revision || !set.RequireMuse || p.Mode != set.Mode || !validSignal(p, now) || st.findPosition(p.Symbol) != nil {
+		if c.Mode != "internal" || c.Key == "" || p.ConsentOnly || !c.rechecksEnabled() || p.ReviewRevision != c.Revision || !set.RequireMuse || p.Mode != set.Mode || !validSignal(p, now, set) || st.findPosition(p.Symbol) != nil {
 			e.finishWatch(st, p, "만료 또는 설정·보유 변경", now.Unix())
 			continue
 		}

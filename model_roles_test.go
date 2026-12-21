@@ -187,8 +187,15 @@ func TestInternalLiveAutomaticOnce(t *testing.T) {
 		if got := s.resolveInternal(c, p, now); got != r.Verdict {
 			t.Fatal(side, got)
 		}
-		if got := s.resolveInternal(c, p, now); got != "cancel" {
-			t.Fatal("duplicate", got)
+		// 매수 승인은 한 번만 반영합니다. 매도 판단은 주문이 실제로 나갈 때까지 유지합니다
+		// (첫 틱에 주문이 실패해도 '매도'가 '보유'로 바뀌지 않도록). 중복 매도는 엔진의
+		// 미체결·보유 수량 확인이 막습니다.
+		want := "cancel"
+		if side == "SELL" {
+			want = "sell"
+		}
+		if got := s.resolveInternal(c, p, now); got != want {
+			t.Fatal("duplicate", side, got)
 		}
 	}
 }

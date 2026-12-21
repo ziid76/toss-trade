@@ -41,7 +41,15 @@ type modelSimStat struct {
 	SellAmount    float64 `json:"sellAmount"`
 	AvoidedLosses int     `json:"avoidedLosses"`
 	MissedWins    int     `json:"missedWins"`
+	// 평균 수익률의 95% 신뢰구간 반폭(%p). 표본 2건 미만이면 0.
+	AvgReturnCI float64 `json:"avgReturnCI"`
+	// 순위·추천에 쓸 만큼 표본이 쌓였는지(승인 후 결과가 나온 신호 backtestMinSample건 이상).
+	EnoughSample bool    `json:"enoughSample"`
+	sumSq        float64 // 수익률(%) 제곱합
 }
+
+// 모델 순위와 추천에 필요한 최소 표본 수. 이보다 적으면 우연과 구분하기 어렵습니다.
+const backtestMinSample = 30
 
 type signalModelVote struct {
 	Model   string `json:"model"`
@@ -393,6 +401,15 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 
 	// 시그널 결과 평가: 실제 체결 손익이 있으면 그 값을, 없으면 TP/SL 시뮬레이션을 씁니다.
 	// 금액 = 시그널 금액(시그널가 × 추정 수량, 수량 기록이 없으면 1주) × 수익률.
+	pathCache := map[string]signalPaths{}
+	pathsFor := func(day string) signalPaths {
+		if p, ok := pathCache[day]; ok {
+			return p
+		}
+		p := s.store.loadPaths(day)
+		pathCache[day] = p
+		return p
+	}
 	evalSignal := func(sig *simSignal) (rate float64, label string, has bool, amount float64) {
 		qty := sig.QtyEst
 		if qty <= 0 {
@@ -415,21 +432,32 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 		}
 		tp := tpPct / 100.0
 		sl := slPct / 100.0
+		// 가상 결과에는 왕복 거래 비용(costs.go)을 뺍니다. 실제 체결 손익과 같은 기준으로 비교하기 위해서입니다.
+		net := func(rate float64, label string) (float64, string, bool, float64) {
+			rate = netOfCosts(rate)
+			return rate, label, true, base * rate
+		}
+		// 신호 이후 가격 경로가 있으면 입력한 기준을 경로에 따라 다시 적용합니다.
+		if rate, label, ok := replayExit(pathsFor(sig.Date)[sig.ID], sig.SignalPrice, sig.CreatedAt, tp, sl); ok {
+			return net(rate, label)
+		}
+		// 경로가 없는 과거 신호: 기록된 최대 상승·하락폭으로 근사합니다. 이 값은 기본 기준
+		// (+2%/-1.2%)에 처음 닿은 뒤 갱신이 멈추므로, 기준을 바꾸면 부정확할 수 있어 표시합니다.
 		switch {
 		case sig.MaxFavRate >= tp && sig.MaxAdvRate > sl:
-			return tp, "익절", true, base * tp
+			return net(tp, "익절(근사)")
 		case sig.MaxAdvRate <= sl && sig.MaxFavRate < tp:
-			return sl, "손절", true, base * sl
+			return net(sl, "손절(근사)")
 		case sig.Outcome == "TP" && sig.MaxFavRate >= tp:
-			return tp, "익절", true, base * tp
+			return net(tp, "익절(근사)")
 		case sig.Outcome == "SL" && sig.MaxAdvRate <= sl:
-			return sl, "손절", true, base * sl
+			return net(sl, "손절(근사)")
 		}
-		label = "장마감"
+		label = "장마감(근사)"
 		if sig.Outcome == "OBS" {
 			label = "추적"
 		}
-		return sig.OutcomeRate, label, true, base * sig.OutcomeRate
+		return net(sig.OutcomeRate, label)
 	}
 
 	statsMap := map[string]*modelSimStat{}
@@ -473,7 +501,11 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 			}
 			if hasOut {
 				row.DecidedCount++
-				row.ResultAmount += amount
+				// 금액 합계는 매수 신호만 더합니다. 실현손익은 매수·매도 신호 양쪽에 기록되고,
+				// 실행되지 않은 매도 신호의 값은 손익이 아니라 신호 후 가격 변동이기 때문입니다.
+				if sig.Side != "SELL" {
+					row.ResultAmount += amount
+				}
 			}
 		}
 		for model, vote := range sig.Votes {
@@ -488,6 +520,7 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 					continue
 				}
 				st.ExecutedTrades++
+				st.sumSq += rate * rate * 10000
 				st.CumReturnPct += rate * 100
 				st.CumAmount += amount
 				if rate > 0 {
@@ -540,6 +573,11 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 		if st.ExecutedTrades > 0 {
 			st.AvgReturnPct = st.CumReturnPct / float64(st.ExecutedTrades)
 		}
+		if n := float64(st.ExecutedTrades); n >= 2 {
+			variance := (st.sumSq - n*st.AvgReturnPct*st.AvgReturnPct) / (n - 1)
+			st.AvgReturnCI = 1.96 * math.Sqrt(math.Max(0, variance)/n)
+		}
+		st.EnoughSample = st.ExecutedTrades >= backtestMinSample
 		decidedAll := st.ExecutedTrades + st.AvoidedLosses + st.MissedWins
 		if decidedAll > 0 {
 			st.DecisionAccuracy = float64(st.Wins+st.AvoidedLosses) / float64(decidedAll) * 100
@@ -548,11 +586,16 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 	}
 
 	sort.Slice(models, func(i, j int) bool {
+		// 표본이 충분한 모델을 먼저 두고, 비용을 뺀 신호당 평균 수익률(기대수익)로 순위를 매깁니다.
+		// 승률은 손익 크기를 반영하지 못해 순위 기준으로 쓰지 않습니다.
+		if models[i].EnoughSample != models[j].EnoughSample {
+			return models[i].EnoughSample
+		}
 		if models[i].ExecutedTrades > 0 != (models[j].ExecutedTrades > 0) {
 			return models[i].ExecutedTrades > 0
 		}
-		if models[i].WinRate != models[j].WinRate {
-			return models[i].WinRate > models[j].WinRate
+		if models[i].AvgReturnPct != models[j].AvgReturnPct {
+			return models[i].AvgReturnPct > models[j].AvgReturnPct
 		}
 		if models[i].CumReturnPct != models[j].CumReturnPct {
 			return models[i].CumReturnPct > models[j].CumReturnPct
@@ -563,12 +606,10 @@ func (s *server) runBacktestSimulation(tpPct, slPct float64) backtestReport {
 		return models[i].Model < models[j].Model
 	})
 
+	// 추천은 표본이 충분하고 평균 수익률의 신뢰구간 하한이 0보다 클 때만 표시합니다.
 	recommended := ""
-	for _, m := range models {
-		if m.ExecutedTrades > 0 || m.TotalJudgments > 0 {
-			recommended = m.Model
-			break
-		}
+	if len(models) > 0 && models[0].EnoughSample && models[0].AvgReturnPct-models[0].AvgReturnCI > 0 {
+		recommended = models[0].Model
 	}
 
 	symbolSummary := make([]symbolSummaryRow, 0, len(symbolMap))
@@ -712,8 +753,8 @@ func (s *server) handleBacktest(w http.ResponseWriter, r *http.Request) {
 		proxyAuth = subtle.ConstantTimeCompare([]byte(cfg.ProxyToken), []byte(given)) == 1
 	}
 
-	tpPct := takeProfitRate * 100
-	slPct := stopLossRate * 100
+	tpPct := cfg.settings().takeProfitRate() * 100
+	slPct := cfg.settings().stopLossRate() * 100
 	if v, err := strconv.ParseFloat(r.URL.Query().Get("tp"), 64); err == nil && v > 0 && v <= 20 {
 		tpPct = v
 	}
@@ -726,7 +767,7 @@ func (s *server) handleBacktest(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		r.ParseForm()
 		// 로그인 폼(renderTodayLogin)은 이 화면 주소로 제출되므로 여기서 처리합니다.
-		if _, attempted, ok := tryLogin(w, r, cfg); attempted {
+		if _, attempted, ok := s.tryLogin(w, r, cfg); attempted {
 			if ok {
 				http.Redirect(w, r, r.URL.Path, http.StatusFound)
 				return
@@ -915,7 +956,9 @@ td{padding:11px 8px;border-bottom:1px solid var(--line-soft);vertical-align:top}
     <ul class="footnote">
       <li>시그널 금액 = 시그널가 × 추정 수량입니다. 수량 기록이 없는 구버전 시그널은 1주 기준으로 계산하고 그렇게 표시합니다.</li>
       <li>결과 금액 = 시그널 금액 × 결과 수익률입니다. 실제 체결 손익이 기록된 시그널은 그 값을 그대로 쓰고 "실제손익"으로 표시합니다.</li>
-      <li>실제 손익이 없는 매수 시그널은 위 익절/손절 시뮬레이션 기준, 매도 시그널은 신호 이후 가격 변동 기준으로 표시합니다.</li>
+      <li>실제 손익이 없는 매수 시그널은 신호 이후 1분 간격 가격 경로에 위 익절/손절 기준을 적용하고 왕복 거래 비용(약 0.33%: 수수료·거래세·시장가 미끄러짐 가정)을 뺀 값입니다. 경로 기록이 없는 과거 신호는 "(근사)"로 표시하며 기준을 바꾸면 부정확할 수 있습니다. 매도 시그널은 신호 이후 가격 변동 기준입니다.</li>
+      <li>모델 순위는 승인한 신호의 비용 반영 평균 수익률 순입니다. 결과가 나온 승인 신호가 30건 미만이면 "표본 부족"으로 표시하고 추천하지 않습니다. ±값은 평균 수익률의 95% 신뢰구간입니다. 실행된 신호는 실제 체결 손익, 나머지는 가상 결과라 완전히 같은 조건의 비교는 아닙니다.</li>
+      <li>종목별 결과 금액 합계는 매수 시그널만 더합니다(같은 손익이 매도 시그널에도 기록되어 중복되기 때문).</li>
       <li>모델별 금액 합계는 승인한 매수 시그널 기준이며, 매도 판단 금액 합계는 매도 판단 후 실제 손익이 기록된 건만 더합니다. 같은 거래가 양쪽에 겹칠 수 있습니다.</li>
     </ul>
   </section>
@@ -953,7 +996,7 @@ if (!REPORT.models || !REPORT.models.length) {
 } else {
   const cards = '<div class="model-cards">' + REPORT.models.map((m, idx) => {
     const badges = (m.isPrimary ? '<span class="badge buy">주모델</span> ' : '') +
-      (idx === 0 && m.model === REPORT.recommendedModel ? '<span class="badge pos">승률 1위</span>' : '');
+      (idx === 0 && m.model === REPORT.recommendedModel ? '<span class="badge pos">기대수익 1위</span>' : '') + (m.enoughSample ? '' : ' <span class="badge idle">표본 부족</span>');
     return '<div class="model-card">' +
       '<div class="model-top"><div><strong>#' + (idx+1) + ' ' + esc(m.model) + '</strong> ' + badges + '</div>' +
       (m.isPrimary ? '' : selectForm(m.model)) + '</div>' +
@@ -971,7 +1014,7 @@ if (!REPORT.models || !REPORT.models.length) {
 
   const rows = REPORT.models.map((m, idx) => {
     const badges = (m.isPrimary ? '<span class="badge buy">주모델</span> ' : '') +
-      (idx === 0 && m.model === REPORT.recommendedModel ? '<span class="badge pos">추천</span>' : '');
+      (idx === 0 && m.model === REPORT.recommendedModel ? '<span class="badge pos">추천</span>' : '') + (m.enoughSample ? '' : ' <span class="badge idle">표본 부족</span>');
     return '<tr>' +
       '<td class="num"><strong>#' + (idx+1) + '</strong></td>' +
       '<td><strong>' + esc(m.model) + '</strong> ' + badges + '</td>' +
@@ -979,7 +1022,7 @@ if (!REPORT.models || !REPORT.models.length) {
       '<td class="td-right num">' + m.decisionAccuracy.toFixed(1) + '%</td>' +
       '<td class="td-right num ' + pnlClass(m.cumAmount) + '" style="font-weight:700">' + fmtSigned(m.cumAmount) + '원</td>' +
       '<td class="td-right num ' + pnlClass(m.cumReturnPct) + '">' + fmtPct(m.cumReturnPct) + '</td>' +
-      '<td class="td-right num ' + pnlClass(m.avgReturnPct) + '">' + fmtPct(m.avgReturnPct) + '</td>' +
+      '<td class="td-right num ' + pnlClass(m.avgReturnPct) + '">' + fmtPct(m.avgReturnPct) + ' <span class="card-sub">±' + m.avgReturnCI.toFixed(2) + '%p · ' + m.executedTrades + '건</span></td>' +
       '<td class="td-right num">' + m.approveCount + ' / ' + m.rejectCount + '</td>' +
       '<td class="td-right num">' + m.sellCount + ' / ' + m.holdCount + '</td>' +
       '<td class="td-right num ' + pnlClass(m.sellAmount) + '">' + fmtSigned(m.sellAmount) + '원</td>' +

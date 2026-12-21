@@ -38,8 +38,8 @@ func TestMultiPositionBuySell(t *testing.T) {
 	e := &engine{store: s}
 	st := newState()
 
-	e.finalizeBuy(st, "012330", "paper", "", 1, 500000) // 고가 종목 1주, 절반 남음
-	e.finalizeBuy(st, "005930", "paper", "", 2, 180000) // 잔여 한도로 추가 진입
+	e.finalizeBuy(st, "012330", "paper", "", 1, 500000, 0) // 고가 종목 1주, 절반 남음
+	e.finalizeBuy(st, "005930", "paper", "", 2, 180000, 0) // 잔여 한도로 추가 진입
 	if len(st.positions()) != 2 {
 		t.Fatalf("positions = %d", len(st.positions()))
 	}
@@ -134,8 +134,8 @@ func TestTodayDashboardAndTradeRecords(t *testing.T) {
 
 	e := &engine{store: s}
 	st := newState()
-	e.finalizeBuy(st, "005930", "paper", "", 2, 100000)
-	e.finalizeBuy(st, "000660", "paper", "", 1, 200000)
+	e.finalizeBuy(st, "005930", "paper", "", 2, 100000, 0)
+	e.finalizeBuy(st, "000660", "paper", "", 1, 200000, 0)
 	e.finalizeSell(st, "005930", "익절 (모의)", 2, 102000, 0, 0)
 	if err := s.saveState(st); err != nil {
 		t.Fatal(err)
@@ -285,8 +285,13 @@ func TestBacktestAndPrimaryModel(t *testing.T) {
 
 	srv := &server{store: s, engine: &engine{store: s}}
 	report := srv.runBacktestSimulation(2.0, -1.2)
-	if report.RecommendedModel != "gpt" {
-		t.Fatalf("expected recommended model gpt, got %s", report.RecommendedModel)
+	// 승인 1~2건으로는 추천하지 않습니다(표본 30건 이상 + 신뢰구간 하한 > 0일 때만 추천).
+	if report.RecommendedModel != "" || report.Models[0].EnoughSample {
+		t.Fatalf("recommended on a tiny sample: %q %+v", report.RecommendedModel, report.Models[0])
+	}
+	// 가상 결과에는 왕복 비용이 빠집니다: +2% 익절은 +2%보다 작아야 합니다.
+	if got := report.Models[0].AvgReturnPct; got >= 2.0 || got <= 2.0-roundTripCostRate*100-0.01 {
+		t.Fatalf("costs not applied to hypothetical outcome: %v", got)
 	}
 	if len(report.Models) != 3 || report.Models[0].Model != "gpt" || report.Models[0].WinRate != 100 {
 		t.Fatalf("unexpected model ranking: %+v", report.Models)

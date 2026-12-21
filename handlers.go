@@ -45,6 +45,20 @@ func (s *server) requireProxyToken(w http.ResponseWriter, r *http.Request) *Conf
 	return cfg
 }
 
+// 명령(후보 전송·판단·엔진 실행) 인증. 명령 전용 토큰이 설정돼 있으면 그 토큰만 받습니다.
+// 조회용 프록시 토큰이 새어 나가도 주문을 움직이는 명령은 보낼 수 없게 하기 위한 것입니다.
+func (s *server) requireCommandToken(w http.ResponseWriter, r *http.Request) *Config {
+	cfg := s.store.loadConfig()
+	if cfg == nil || cfg.CommandToken == "" {
+		return s.requireProxyToken(w, r)
+	}
+	if subtle.ConstantTimeCompare([]byte(cfg.CommandToken), []byte(r.Header.Get("X-Proxy-Token"))) != 1 {
+		writeError(w, 401, "명령 토큰이 올바르지 않습니다. 이 요청은 명령 전용 토큰이 필요합니다.")
+		return nil
+	}
+	return cfg
+}
+
 func readJSONBody(r *http.Request) (map[string]interface{}, bool) {
 	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
@@ -161,7 +175,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 // POST /toss-proxy/candidates.php — Muse 후보 목록 수신
 func (s *server) handleCandidates(w http.ResponseWriter, r *http.Request) {
-	if s.requireProxyToken(w, r) == nil {
+	if s.requireCommandToken(w, r) == nil {
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -247,7 +261,7 @@ func (s *server) handleCandidates(w http.ResponseWriter, r *http.Request) {
 
 // POST /toss-proxy/decision.php — Muse 판단 명령 수신
 func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
-	if s.requireProxyToken(w, r) == nil {
+	if s.requireCommandToken(w, r) == nil {
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -269,6 +283,14 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "approve/reject에는 decisionId가 필요합니다.")
 		return
 	}
+	// 전 포지션 청산은 decisionId 없이 보낸 sell(기존 방식) 또는 scope:"all"일 때만 합니다.
+	// 틀리거나 지난 decisionId가 붙은 sell이 전량 청산으로 번지면 안 됩니다.
+	idGiven := decisionID != ""
+	scopeAll := action == "sell" && (!idGiven || strings.EqualFold(strings.TrimSpace(toString(input["scope"])), "all"))
+	if len(decisionID) > 64 {
+		writeError(w, 400, "decisionId는 64자 이하여야 합니다.")
+		return
+	}
 	if decisionID == "" {
 		decisionID = "cmd" + time.Now().In(kst).Format("060102150405") + randomHex(3)
 	}
@@ -281,6 +303,9 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		Reason:     reason,
 		Model:      model,
 		ReceivedAt: nowUnix,
+	}
+	if scopeAll {
+		data.Scope = "all"
 	}
 
 	s.store.mu.Lock()
@@ -355,7 +380,12 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "duplicate": true, "applied": false, "decisionId": decisionID, "action": action, "model": model, "primaryModel": primaryModel})
 		return
 	}
-	if applied && side == "SELL" && (!sellMatch || time.Now().Unix() >= ps.ExpiresAt) {
+	if applied && action == "sell" && idGiven && !sellMatch && !scopeAll {
+		s.store.mu.Unlock()
+		writeError(w, 409, "일치하는 매도 검토 신호가 없습니다. 전 포지션 청산은 decisionId 없이 보내거나 scope를 all로 지정하세요.")
+		return
+	}
+	if applied && side == "SELL" && !scopeAll && (!sellMatch || time.Now().Unix() >= ps.ExpiresAt) {
 		s.store.mu.Unlock()
 		writeError(w, 409, "이미 종료된 매도 신호입니다.")
 		return
@@ -375,7 +405,7 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		markBuyDecision(pd, action, nowUnix)
 	}
 	if applied && (action == "approve" || action == "reject") && pd != nil && pd.TwoStage {
-		if cfg == nil || cfg.settings().Mode != pd.Mode || !cfg.settings().RequireMuse || !validSignal(pd, time.Now()) || !s.store.receiveReview(*pd, *data) {
+		if cfg == nil || cfg.settings().Mode != pd.Mode || !cfg.settings().RequireMuse || !validSignal(pd, time.Now(), cfg.settings()) || !s.store.receiveReview(*pd, *data) {
 			s.store.mu.Unlock()
 			writeError(w, 409, "만료, 설정 변경 또는 기존 판단과 충돌한 검토입니다.")
 			return
@@ -625,7 +655,11 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 
 // /toss-proxy/engine.php — 토큰 인증 후 엔진 1회 수동 실행 (PHP 웹 실행 대응)
 func (s *server) handleEngineRun(w http.ResponseWriter, r *http.Request) {
-	if s.requireProxyToken(w, r) == nil {
+	if s.requireCommandToken(w, r) == nil {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, 405, "POST만 허용합니다.")
 		return
 	}
 	writeJSON(w, 200, map[string]interface{}{

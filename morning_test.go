@@ -32,8 +32,9 @@ func TestMorningSelection(t *testing.T) {
 	s.mu.Lock()
 	s.scheduleMorning(set, tm.Add(-time.Minute))
 	s.scheduleMorning(set, tm.AddDate(0, 0, 2))
-	s.scheduleMorning(set, tm.Add(10*time.Minute))
-	if s.morningPanel() != "" {
+	s.scheduleMorning(set, tm.Add(61*time.Minute))
+	var none morningReport
+	if readJSON(s.path("morning.json"), &none) || calls.Load() != 0 {
 		t.Fatal("outside window")
 	}
 	s.scheduleMorning(set, tm)
@@ -41,7 +42,7 @@ func TestMorningSelection(t *testing.T) {
 	s.mu.Unlock()
 	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
 		s.mu.Lock()
-		panel := s.morningPanel()
+		panel := s.morningPanel("")
 		s.mu.Unlock()
 		if strings.Contains(panel, "검토 완료") {
 			if len(s.dailyPicks("2026-12-17")) != 1 || calls.Load() != 1 || !strings.Contains(panel, "example.org") || strings.Contains(panel, "javascript:") || strings.Contains(panel, "<script>") || s.loadCandidates() != nil {
@@ -58,7 +59,7 @@ func TestMorningRejectUnsourced(t *testing.T) {
 		data, _ := json.Marshal(map[string]any{"status": "completed", "output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": "no citation"}}}}})
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 	})}
-	if morningSearch(client, "sk-test", morningReport{}).Text != "" {
+	if morningSearch(client, "sk-test", morningReport{}, time.Time{}).Text != "" {
 		t.Fatal("missing citation accepted")
 	}
 }
