@@ -495,6 +495,9 @@ type SignalRecord struct {
 	FinalDecision  string      `json:"final_decision,omitempty"` // approve | reject | sell | hold | expired | mechanical
 	ResultPnL      float64     `json:"result_pnl,omitempty"`     // 실제 체결 기준 실현손익(원)
 	HasResult      bool        `json:"has_result,omitempty"`
+	// 강화 조건 모의 판정(signal_quality.go). 진입에는 쓰지 않고 기록만 합니다.
+	Strict     string `json:"strict,omitempty"` // pass | fail | unknown
+	StrictNote string `json:"strict_note,omitempty"`
 }
 
 // ModelJudgment는 각 AI 모델(muse, gpt, luna, terra 등)이 특정 신호에 대해 내린 판정 기록입니다.

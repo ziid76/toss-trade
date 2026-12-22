@@ -1456,6 +1456,13 @@ func (e *engine) recordSignal(sig *SignalRecord) {
 	signals := e.store.loadSignals()
 	if sig.Side == "BUY" {
 		sig.Origin = e.store.origins(sig.Date)[sig.Symbol]
+		sig.Strict, sig.StrictNote = strictVerdict(sig.Indicators, strictMinRS15, strictMinVsVWAP)
+		label := map[string]string{"pass": "통과", "fail": "미통과", "unknown": "판정 불가"}[sig.Strict]
+		msg := fmt.Sprintf("강화 조건 모의 판정(진입에는 영향 없음): %s %s", e.label(sig.Symbol), label)
+		if sig.StrictNote != "" {
+			msg += " - " + sig.StrictNote
+		}
+		e.log(msg)
 	} else if sig.FinalDecision == "hold" {
 		sig.Follow = &followUp{At: sig.CreatedAt, Base: sig.SignalPrice}
 	}

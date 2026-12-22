@@ -207,21 +207,21 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 	fmt.Fprintf(&b, `<form method="post" class="ai-block ai-tools">%s
  <label class="field">연결 테스트 모델<select name="test_model">%s</select></label>
  <button name="gpt_action" value="test">저장된 키 테스트 · 유료</button>
- <div class="billing" aria-live="polite">
+ <button class="danger" name="gpt_action" value="delete" onclick="return confirm('GPT 키를 삭제하고 기능을 끌까요?')">키 삭제</button></form>
+<div data-report="cost" data-title="AI 사용 비용"><section class="card ai"> <div class="billing" aria-live="polite">
    <span>이번 달 조직 사용액<strong id="monthCost">—</strong></span>
    <span>기준 이후 사용액<strong id="creditUsed">—</strong></span>
    <span>추정 선불 잔액<strong id="creditLeft">—</strong></span>
    <button type="button" id="refreshCost">비용 갱신</button>
  </div>
- <button class="danger" name="gpt_action" value="delete" onclick="return confirm('GPT 키를 삭제하고 기능을 끌까요?')">키 삭제</button></form>
  <div class="ai-block">
  <div class="billing-meta" id="costStatus" role="status">조직 비용 조회 중…</div>
  <a href="https://platform.openai.com/settings/organization/billing/overview" rel="noopener noreferrer" target="_blank">OpenAI 실제 잔액 확인 ↗</a>
  <details><summary>선불 기준 잔액 설정 · 충전 후 갱신</summary>
  <p class="card-sub">해당 조직의 현재 잔액을 입력하면 이후 조직 전체 사용액을 차감해 추정합니다. 무료 크레딧, 자동 충전, 만료, 환불, 비용 집계 지연으로 실제 잔액과 다를 수 있습니다. 충전 후 다시 입력하세요.</p>
  <form class="ai-tools" id="creditForm"><label>현재 잔액 (USD)<input type="number" name="balance" step="any" required></label>
- <button type="submit">기준 잔액 저장</button></form></details></div>
- <p class="ai-note">기계적 진입을 끄세요. 내부 GPT 모드는 매수·매도·정기 검토에 적용합니다. 주도 모델의 API 오류 또는 응답 시간 초과 시에만 백업을 적용합니다. 매수 유보 시 설정한 횟수만큼 재검토합니다. 실거래에서도 엔진이 조건을 재검증한 후 개별 확인 없이 자동 주문합니다. 손절과 강제 청산은 유지됩니다.</p>
+ <button type="submit">기준 잔액 저장</button></form></details></div></section></div>
+ <p class="ai-note">AI로 매수하려면 매수 조건에서 기계적 진입을 끄세요. 내부 GPT 모드는 매수·매도·정기 검토에 적용합니다. 주도 모델의 API 오류 또는 응답 시간 초과 시에만 백업을 적용합니다. 매수 유보 시 설정한 횟수만큼 재검토합니다. 실거래에서도 엔진이 조건을 재검증한 후 개별 확인 없이 자동 주문합니다. 손절과 강제 청산은 유지됩니다.</p>
  <script>
  (()=>{
  const f=document.getElementById('ai-settings'), field=n=>f.elements.namedItem(n).value;

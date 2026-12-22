@@ -91,6 +91,25 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		sessionToken = cookie.Value
 	}
 	loggedIn := adminSessions.valid(sessionToken)
+	if r.Method == http.MethodGet && r.URL.Query().Get("format") == "entry_shadow" {
+		if !loggedIn {
+			writeError(w, http.StatusUnauthorized, "관리자 로그인이 필요합니다.")
+			return
+		}
+		args := map[string]any{"limit": "1"}
+		for _, k := range []string{"from", "to", "filter", "wait", "horizon", "mode"} {
+			if value := r.URL.Query().Get(k); value != "" {
+				args[k] = value
+			}
+		}
+		result, err := s.llmQuery("entry_shadow", args)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
 	if r.Method == "GET" && r.URL.Query().Get("format") == "morning" {
 		if !loggedIn {
 			writeError(w, 401, "관리자 로그인이 필요합니다.")
@@ -626,17 +645,17 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 			return ""
 		}
 
-		b.WriteString(`<div class="wrap">
+		b.WriteString(`<div class="wrap console">
   <header class="topbar">
     <div class="brand">
       <span class="brand-dot ` + h(set.Mode) + `"></span>
       <div>
-        <h1>토스 프록시 · 엔진 관리</h1>
-        <div class="brand-sub">API 키 · 자동매매 설정 · 긴급 제어</div>
+<h1>자동매매 관리</h1>
+<div class="brand-sub">토스증권 · 거래 엔진</div>
       </div>
     </div>
     <div class="actions">
-      <span class="pill mode-` + h(set.Mode) + `">` + h(modeText) + ` · 주모델:` + h(set.PrimaryModel) + `</span>
+      <span class="pill mode-` + h(set.Mode) + `">` + h(modeText) + ` · 주도 모델 ` + h(set.PrimaryModel) + `</span>
       <a class="pill" href="today">퀀트 대시보드</a>
       <a class="pill" href="backtest">모델 백테스트</a>
       <a class="pill" href="?logout=1">로그아웃</a>
@@ -653,7 +672,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 			b.WriteString(`<div class="msg">엔진 실행 결과: ` + h(engineResult) + `</div>`)
 		}
 
-		b.WriteString(`<div id="morningAdmin">` + s.store.morningSummary(time.Now(), "") + `</div>
+		b.WriteString(adminNavigation + `<div data-report="morning" data-title="오전 종목 추천"><div id="morningAdmin">` + s.store.morningSummary(time.Now(), "") + `</div>
 <script>
 let lastMorningHTML='';
 setInterval(async function(){
@@ -673,24 +692,25 @@ setInterval(async function(){
 			lastRun = time.Unix(st.LastRun, 0).In(kst).Format("2006-01-02 15:04:05")
 		}
 
-		b.WriteString(`  <div class="grid-2">
+		b.WriteString(`  ` + s.store.morningPanel(csrf) + `</div><div data-view="access"><h2 class="page-name">API 키·토큰</h2><p class="page-intro">토스증권 연결과 외부 서비스의 조회·명령 권한을 관리합니다.</p>
     <section class="card">
       <div class="card-head">
-        <h2 class="card-title">API 키 · 프록시 토큰</h2>
+        <h2 class="card-title">토스증권 연결</h2>
         <span class="card-sub">서버 공인 IP: <code>` + h(ip) + `</code></span>
       </div>
       <p class="warn" style="margin-top:0">토스증권 WTS → Open API 허용 IP에 위 공인 IP를 등록하세요.</p>
       <form method="post">` + csrf + `
-        <label class="field">client_id</label>
+        <label class="field">클라이언트 ID (client_id)</label>
         <input type="text" name="client_id" placeholder="` + h(clientIDPlaceholder) + `">
-        <label class="field">client_secret</label>
+        <label class="field">클라이언트 비밀번호 (client_secret)</label>
         <input type="password" name="client_secret" placeholder="` + h(clientSecretPlaceholder) + `">
         <label class="check"><input type="checkbox" name="regen_token"> 프록시 토큰 새로 만들기 (기존 토큰 무효화)</label>
         <div class="btn-row">
-          <button class="primary" type="submit" name="save" value="1">저장</button>
+          <button class="primary" type="submit" name="save" value="1">연결 설정 저장</button>
           <button type="submit" name="test" value="1">연결 테스트</button>
         </div>
       </form>
+</section><section class="card"><h2 class="card-title">서비스별 접근 토큰</h2><div class="guide">조회만 필요한 서비스에는 분석 토큰을 사용하세요. 토큰을 다시 만들면 기존 연결 정보도 변경해야 합니다.</div>
       <div class="sub-title">프록시 토큰 (공간 연결 화면에 입력)</div>
       <div><code>` + h(cfg.ProxyToken) + `</code></div>
       <div class="sub-title">명령 전용 토큰 (선택)</div>
@@ -715,10 +735,11 @@ setInterval(async function(){
       <div class="sub-title">운영 경보</div>
       <p class="card-sub">` + h(alertStatusLabel()) + `</p>
     </section>
+</div><div data-view="overview">
 
     <section class="card">
       <div class="card-head">
-        <h2 class="card-title">현재 상태 · 긴급 제어</h2>
+        <h2 class="card-title">거래 현황</h2>
         <span class="card-sub num">마지막 실행: ` + h(lastRun) + `</span>
       </div>
       <div class="stat-grid">
@@ -728,17 +749,17 @@ setInterval(async function(){
         <div class="stat-box"><span>보유 / 잔여 한도</span><strong class="num">` + strconv.Itoa(len(st.positions())) + `종목 · ` + fmtNum(float64(set.Budget)-st.investedAmount()) + `원</strong></div>
         <div class="stat-box"><span>매도 방식</span><strong>` + h(sellModeLabel(set.SellMode)) + `</strong></div>
       </div>
-      <form method="post">` + csrf + `
-        <div class="btn-row" style="margin-top:0">
-          <button class="danger" type="submit" name="kill" value="1">킬스위치: 지금 끄기</button>
-          <button class="warn-btn" type="submit" name="force_close" value="1">보유분 강제 청산</button>
-          <button type="submit" name="run_engine" value="1">엔진 1회 실행</button>
-          <button type="submit" name="import_logs" value="1">로그에서 거래이력 복구</button>
-        </div>
-      </form>
+<div class="link-row"><button type="button" class="quick" data-open="candidates">매수 후보와 지수 보기</button><button type="button" class="quick" data-open="morning">오전 추천 보기</button><button type="button" class="quick" data-open="logs">엔진 로그 보기</button></div>
+
+
+
+
+
+
+
 `)
 		if pos := st.positions(); len(pos) > 0 {
-			b.WriteString(`<div class="sub-title">보유 포지션 (투입 합계 ` + fmtNum(st.investedAmount()) + `원)</div><ul class="list-clean">`)
+			b.WriteString(`<div class="sub-title">보유 종목 (투입 합계 ` + fmtNum(st.investedAmount()) + `원)</div><ul class="list-clean">`)
 			for _, p := range pos {
 				extra := ""
 				if p.PartialSold {
@@ -753,10 +774,10 @@ setInterval(async function(){
 			}
 			b.WriteString(`</ul>`)
 		} else {
-			b.WriteString(`<div class="sub-title">보유 포지션</div><p class="card-sub" style="margin:0">보유 포지션 없음</p>`)
+			b.WriteString(`<div class="sub-title">보유 종목</div><p class="card-sub" style="margin:0">보유 종목 없음</p>`)
 		}
 
-		b.WriteString(`<div class="sub-title">Muse 후보 목록</div>`)
+		b.WriteString(`<div data-report="candidates" data-title="매수 후보와 시장 지수"><section class="card"><div class="sub-title">Muse 후보 목록</div>`)
 		if cand := s.store.loadCandidates(); cand != nil {
 			today := time.Now().In(kst).Format("2006-01-02")
 			status := "만료됨 (진입 안 함)"
@@ -812,6 +833,7 @@ setInterval(async function(){
 			}
 			fmt.Fprintf(&b, `<p class="card-sub">%s · %s · %s</p>`, market, time.Unix(q.FetchedAt, 0).In(kst).Format("01/02 15:04:05"), summary)
 		}
+		b.WriteString(`</section></div>`)
 		if st.PendingDecision != nil {
 			pd := st.PendingDecision
 			b.WriteString(`<div class="warn" style="margin-top:12px;margin-bottom:0">` + h(s.store.signalProgress(pd)) + " · " + h(s.store.symbolLabel(pd.Symbol)) + `
@@ -829,30 +851,38 @@ setInterval(async function(){
 				h(s.store.symbolLabel(st.Pending.Symbol)) + ` ` +
 				strconv.FormatInt(st.Pending.Qty, 10) + `주</div>`)
 		}
-		b.WriteString(`    </section>
+		b.WriteString(`<div class="emergency" id="emergency"><h2 class="card-title">긴급 제어</h2><p class="card-sub">신규 매수를 중지해도 보유 종목의 매도 규칙은 유지됩니다. 실거래에서 전량 청산을 누르면 실제 매도 주문이 전송됩니다.</p>      <form method="post">` + csrf + `
+        <div class="btn-row" style="margin-top:0">
+          <button class="danger" type="submit" name="kill" value="1">신규 매수 중지</button>
+          <button class="warn-btn" type="submit" onclick="return confirm('보유 종목을 모두 강제 청산하시겠습니까?')" name="force_close"  value="1">보유 종목 전량 청산</button>
+          <button type="submit" name="run_engine" value="1">엔진 1회 실행</button>
+          <button type="submit" name="import_logs" value="1">로그에서 거래이력 복구</button>
+        </div>
+      </form></div></section>
   </div>
 
-  ` + s.store.gptPanel(csrf, st.PendingDecision) + `
-  ` + s.store.retryPanel() + s.store.quantPanel() + `
-  ` + s.store.morningPanel(csrf) + s.store.shadowPanel() + s.store.performancePanel() + `
-  <section class="card">
+<div data-view="models"><h2 class="page-name">AI 모델</h2><p class="page-intro">매수·매도 판단을 맡길 모델과 재검토 방식을 설정합니다.</p><div class="link-row"><button type="button" class="quick" data-open="cost">AI 사용 비용 보기</button><button type="button" class="quick" data-open="retry">재검토 기록 보기</button><button type="button" class="quick" data-open="morning">오전 추천 보기</button></div>` + s.store.gptPanel(csrf, st.PendingDecision) + `</div>
+<div data-report="retry" data-title="매수 재검토">` + s.store.retryPanel() + `</div><div data-report="quant" data-title="매수 지표와 체결 성과">` + s.store.quantPanel() + `</div><div data-report="shadow" data-title="수익 보호 모의 평가">` + s.store.shadowPanel() + `</div><div data-report="performance" data-title="거래 성과">` + s.store.performancePanel() + `</div>
+<div data-view="limits entry exit">
+<form method="post" id="trade-form">` + csrf + `<div data-view="limits"><h2 class="page-name">거래 모드·한도</h2><p class="page-intro">주문 방식과 하루에 사용할 수 있는 금액을 설정합니다.</p><section class="card">
     <div class="card-head">
-      <h2 class="card-title">자동매매 엔진 설정</h2>
-      <span class="card-sub">하드캡 초과 설정은 자동 제한됩니다</span>
+<h2 class="card-title">거래 모드</h2>
+<button type="button" class="quick" data-open="performance">거래 성과 보기</button>
     </div>
     <p class="warn">기본값은 꺼짐입니다. 실거래는 실제 돈으로 주문이 나갑니다.
     총 투입 한도 2,000만 원(전 포지션 합산), 동시 보유 최대 3종목, 하루 최대 20회, 하루 손실 한도 최대 100만 원은 코드에서 고정된 상한이라 더 늘릴 수 없습니다.
-    현재 적용 중: ` + h(set.rulesSummary()) + `. 15:15 전 포지션 강제 청산, 기존 신호는 발생 후 20분까지 검토 및 진입 가능, 평일만 동작합니다.</p>
-    <form method="post">` + csrf + `
-      <label class="field">모드</label>
+    평일에만 동작하며 15:15에 보유 종목을 모두 청산합니다.</p><details class="guide"><summary>현재 적용 중인 규칙</summary>` + h(set.rulesSummary()) + `</details>
+
+
       <div class="radio-row">
         <label class="radio-pill"><input type="radio" name="mode" value="off"` + checked(set.Mode == "off") + `> 꺼짐</label>
         <label class="radio-pill"><input type="radio" name="mode" value="paper"` + checked(set.Mode == "paper") + `> 모의 (가상 체결)</label>
         <label class="radio-pill"><input type="radio" name="mode" value="live"` + checked(set.Mode == "live") + `> 실거래</label>
       </div>
-      <label class="check"><input type="checkbox" name="confirm_live" value="1">
-        실거래 위험을 확인했습니다. 원금 손실이 발생할 수 있음을 이해합니다.</label>
 
+
+
+</section><section class="card"><h2 class="card-title">투입 한도와 손실 한도</h2>
       <div class="form-grid">
         <div>
           <label class="field">총 투입 한도 (원, 최대 20,000,000)</label>
@@ -871,9 +901,10 @@ setInterval(async function(){
           <input type="text" class="num" name="per_position_limit" value="` + strconv.FormatInt(set.PerPositionLimit, 10) + `">
         </div>
       </div>
-      <p class="card-sub">현재 종목당 투입 상한 ` + fmtNum(positionLimit(set)) + `원 · 이 금액으로 손절 1회 시 예상 손실 약 ` + fmtNum(stopLossEstimate(set, positionLimit(set))) + `원(비용 포함). 0(자동)이면 총 한도÷` + strconv.Itoa(maxPositions) + `과 "하루 손실 한도÷(손절폭+왕복 비용)" 중 작은 금액을 씁니다. 직접 입력한 상한이 커서 손절 1회 손실이 하루 손실 한도를 넘으면 한 번의 손절로 그날 진입이 끝납니다. 하루 손실 한도는 실현손익에 보유분 평가손익을 더해 판정하며, 한도에 닿으면 신규 진입을 멈추고 보유 포지션도 모두 청산합니다. 새 진입 금액은 보유 종목이 모두 손절돼도 한도를 넘지 않는 범위로 자동 축소됩니다.</p>
+      <p class="card-sub">현재 종목당 투입 상한 ` + fmtNum(positionLimit(set)) + `원 · 이 금액으로 손절 1회 시 예상 손실 약 ` + fmtNum(stopLossEstimate(set, positionLimit(set))) + `원(비용 포함). 0(자동)이면 총 한도÷` + strconv.Itoa(maxPositions) + `과 "하루 손실 한도÷(손절폭+왕복 비용)" 중 작은 금액을 씁니다. 직접 입력한 상한이 커서 손절 1회 손실이 하루 손실 한도를 넘으면 한 번의 손절로 그날 진입이 끝납니다. 하루 손실 한도는 실현손익에 보유분 평가손익을 더해 판정하며, 한도에 닿으면 신규 진입을 멈추고 보유 종목도 모두 청산합니다. 새 진입 금액은 보유 종목이 모두 손절돼도 한도를 넘지 않는 범위로 자동 축소됩니다.</p>
+</section></div><div data-view="exit"><h2 class="page-name">매도·손실 관리</h2><p class="page-intro">손실을 제한하는 기준과 수익이 났을 때 매도할 방식을 정합니다.</p><div class="link-row"><button type="button" class="quick" data-open="performance">매도 성과 보기</button><button type="button" class="quick" data-open="shadow">모의 평가 보기</button></div><section class="card">
 
-      <label class="field">손절·익절 기준</label>
+      <h3 class="report-head">손절·익절 기준</h3>
       <div class="form-grid">
         <div>
           <label class="field">손절선 (%, 기본 1.2 · 0.3~10)</label>
@@ -890,7 +921,7 @@ setInterval(async function(){
       </div>
       <p class="card-sub">손절선은 진입가 대비 하락률입니다. 손절 금액을 입력하면 한 종목의 평가손실이 그 금액에 닿을 때도 손절하며, 둘 중 먼저 닿는 쪽이 적용됩니다(금액 기준 손절선은 최소 0.2%). 손절선을 넓히면 자동 계산되는 종목당 투입 상한이 줄어듭니다. 이미 보유 중인 포지션에도 저장 즉시 새 기준이 적용됩니다. 트레일링 활성화선과 부분 익절선은 아래 매도 방식에서 따로 정합니다.</p>
 
-      <label class="field">손절 타이밍 보완</label>
+      <h3 class="report-head">수익 보호와 변동성 연동 손절</h3>
       <div class="form-grid">
         <div>
           <label class="field">수익 보호 시작 (%, 기본 1 · 0=끄기)</label>
@@ -904,22 +935,24 @@ setInterval(async function(){
           <label class="field">변동성 연동 손절 최소 폭 (%, 기본 0.8)</label>
           <input type="text" class="num" name="stop_loss_min_pct" value="` + fnum(set.stopLossMinPct()) + `">
         </div>
-        <div>
-          <label class="field">진입 직전 거래량 하한 (배, 기본 1 · 0=끄기)</label>
-          <input type="text" class="num" name="min_rel_volume" value="` + fnum(set.minRelVolume()) + `">
-        </div>
+
+
+
+
       </div>
-      <p class="card-sub"><b>수익 보호</b>: 진입 후 이 수익률까지 오른 포지션은 손절선을 본전(진입가 + 왕복 비용 약 0.33%)으로 올립니다. 그 뒤 본전선으로 되돌아오면 "본전 손절"로 바로 매도합니다. <b>변동성 연동 손절</b>: 배수를 넣으면 손절 폭을 승인 시점의 1분봉 ATR(14) × 배수로 종목마다 정합니다. 최소 폭과 위의 손절선(%) 사이로 제한되며(손절선이 최대 폭), 폭이 넓은 종목은 그만큼 수량을 줄여 손절 한 번의 손실 금액을 비슷하게 맞춥니다. 진입 때 정한 폭은 그 포지션에 유지됩니다. <b>거래량 하한</b>: 승인된 신호라도 최근 5분 거래량이 직전 5거래일 같은 시각 평균의 이 배수보다 적으면 진입하지 않습니다. ATR·거래량 지표를 받지 못한 경우와 기계적 진입에는 두 규칙이 적용되지 않습니다. 손절 뒤 가격 흐름은 성과 화면의 "매도 · 보유 사후 평가"와 조회 API의 stopLossFollowUp에서 확인합니다.</p>
+      <p class="card-sub"><b>수익 보호</b>: 진입 후 이 수익률까지 오른 포지션은 손절선을 본전(진입가 + 왕복 비용 약 0.33%)으로 올립니다. 그 뒤 본전선으로 되돌아오면 "본전 손절"로 바로 매도합니다. <b>변동성 연동 손절</b>: 배수를 넣으면 손절 폭을 승인 시점의 1분봉 ATR(14) × 배수로 종목마다 정합니다. 최소 폭과 위의 손절선(%) 사이로 제한되며(손절선이 최대 폭), 폭이 넓은 종목은 그만큼 수량을 줄여 손절 한 번의 손실 금액을 비슷하게 맞춥니다. 진입 때 정한 폭은 그 포지션에 유지됩니다.  ATR 지표가 없거나 기계적 진입을 사용하면 변동성 연동 손절이 적용되지 않습니다.</p>
 
-      <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
-        AI 판단 없이 기계적 진입 (주도 모델을 사용하려면 체크 해제)</label>
 
-      <label class="check"><input type="checkbox" name="allow_same_day_reentry"` + checked(set.AllowSameDayReentry) + `>동일 종목 당일 재진입 허용 (기본 차단 · 허용 시에도 손절 제한 유지)</label>
-      <label class="check"><input type="checkbox" name="disable_shadow_review"` + checked(set.DisableShadowReview) + `>수익 보호 모의 재평가 끄기</label>
-      <p class="card-sub">모의 재평가는 주문 없이 기록만 합니다. GPT 활성 시 조건 충족 건에 추가 호출 비용이 발생합니다. 아래 기존 자동 매도 검토와 독립적입니다.</p>
-      <label class="field">기존 자동 매도용 정기 보유 검토 간격 (분)<input type="text" inputmode="numeric" name="periodic_minutes" value="` + strconv.Itoa(set.reviewMinutes()) + `"></label>
+
+
+
+</section><section class="card"><h2 class="card-title">보유 종목 재검토</h2>
+      <label class="check"><input type="checkbox" name="disable_shadow_review"` + checked(set.DisableShadowReview) + `>수익 보호 모의 평가 끄기</label>
+      <p class="card-sub">모의 평가는 실제 주문 없이 매도 결과를 비교합니다. GPT 활성 시 조건 충족 건에 추가 호출 비용이 발생합니다. 보유 종목 재검토와 별도로 동작합니다.</p>
+      <label class="field">보유 종목 재검토 간격 (분)<input type="text" inputmode="numeric" name="periodic_minutes" value="` + strconv.Itoa(set.reviewMinutes()) + `"></label>
       <label class="check"><input type="checkbox" name="periodic_live"` + checked(set.PeriodicLive) + `>실거래에도 정기 검토 적용 · 주도 모델이 매도를 결정하면 자동 전량 매도</label>
       <p class="card-sub">0은 끄기, 5~120분 설정 가능. 기본 모의투자 15분. 기계적 진입을 끄면 가격과 무관하게 보유를 검토합니다. GPT 사용 시 모델별 비용이 발생합니다. 10분 무응답 시 보유를 유지합니다.</p>
+</section><section class="card">
       <label class="field">매도 방식 (현재 적용 중: ` + h(sellModeLabel(set.SellMode)) + `)</label>
       <div class="radio-row">
         <label class="radio-pill"><input type="radio" name="sell_mode" value="full"` + checked(set.SellMode == sellModeFull) + `> 전량거래</label>
@@ -961,14 +994,18 @@ setInterval(async function(){
       <p class="card-sub">트레일링 익절 검토는 활성화 때 한 번 열리고, 그 뒤에는 직전 검토 때 수익률보다 위 간격만큼 더 오를 때마다 다시 열립니다(예: +2.2% 검토 후 +4.2%, +6.2%…). 재검토에서 보유를 택하면 트레일링을 이어가고, 매도를 택하면 그 시점에 익절합니다. 재검토 중에도 기준선(최고가 대비 하락 폭)과 손절선은 그대로 동작합니다. 내부 GPT 사용 시 재검토마다 호출 비용이 발생합니다.</p>
       <p class="card-sub">트레일링 익절 검토에서 매도 판단이 나오면 위 비율만큼만 팔고(1주 보유는 전량), 나머지는 모델 검토 없이 잔여분 추적 폭(최고가 대비 하락, 본전 아래로는 내려가지 않음)에 닿을 때 자동 매도합니다. 검토 모델은 보유를 기본으로 하고 구체적 반전 근거가 있을 때만 매도하며, 급등·급락 직후 지표가 현재가보다 늦으면 다음 분봉이 완성될 때까지(최대 2분 30초) 검토를 미룹니다.</p>
 
-      <label class="field">진입 규칙</label>
+</section></div><div data-view="entry"><h2 class="page-name">매수 조건</h2><p class="page-intro">매수할 종목과 신호 발생 시점, 재진입 제한을 설정합니다.</p><div class="link-row"><button type="button" class="quick" data-open="candidates">매수 후보와 지수 보기</button><button type="button" class="quick" data-open="simulation">매수 전략 모의 비교</button><button type="button" class="quick" data-open="quant">지표별 성과 보기</button><button type="button" class="quick" data-open="retry">재검토 기록 보기</button></div><section class="card"><h2 class="card-title">매수 판단 방식</h2>      <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
+        AI 판단 없이 조건 충족 시 매수 (기계적 진입)</label>
+
+      <label class="check"><input type="checkbox" name="allow_same_day_reentry"` + checked(set.AllowSameDayReentry) + `>동일 종목 당일 재진입 허용 (기본 차단 · 허용 시에도 손절 제한 유지)</label>
+      <h3 class="report-head">재진입과 가격 제한</h3>
       <ul class="list-clean">
-        <li><strong>손절 후 재진입 제한</strong>: 손절(본전 손절 포함) 청산 종목은 아래 쿨다운 뒤에만, 당일 정해진 횟수까지만 재진입합니다. 두 번째 손절 후에는 그날 재진입하지 않습니다(기본 쿨다운 60분, 재진입 1회).</li>
+        <li><strong>손절 후 재진입 제한</strong>: 손절(본전 손절 포함) 청산 종목은 설정한 대기 시간이 지난 뒤에만, 당일 정해진 횟수까지만 재진입합니다. 두 번째 손절 후에는 그날 재진입하지 않습니다(기본 대기 시간 60분, 재진입 1회).</li>
         <li><strong>30분 평균 이격 상한</strong>: 현재가가 30분 평균 대비 상한을 초과하면 진입 신호를 내지 않습니다(기본 1.0%).</li>
       </ul>
       <div class="form-grid">
         <div>
-          <label class="field">손절 후 쿨다운 (분, 기본 60)</label>
+          <label class="field">손절 후 대기 시간 (분, 기본 60)</label>
           <input type="text" class="num" name="stop_loss_cooldown_min" value="` + strconv.Itoa(set.stopLossCooldownMin()) + `">
         </div>
         <div>
@@ -981,7 +1018,8 @@ setInterval(async function(){
         </div>
       </div>
 
-      <label class="field">진입 신호 조건</label>
+</section><section class="card">
+      <h3 class="report-head">매수 신호 조건</h3><div class="guide"><strong>지표 읽는 법</strong>모멘텀은 15분 전과 비교한 가격 변화율입니다. 이격은 현재가가 30분 평균가보다 얼마나 높은지를 나타냅니다. 지수 회복폭은 오늘 최저 등락률에서 올라온 차이입니다.</div>
       <p class="card-sub">매 분 후보 종목 중 아래 조건을 모두 만족하고 15분 모멘텀이 가장 큰 1종목에 신호를 냅니다: 신규 신호 시간 안 · 15분 모멘텀이 하한~상한 사이 · 현재가가 30분 평균보다 높음 · 30분 평균 이격이 상한 이하(위 진입 규칙) · 지수 필터 통과. 모멘텀·평균 계산 기간(15분·30분)은 고정입니다.</p>
       <div class="form-grid">
         <div>
@@ -1012,17 +1050,26 @@ setInterval(async function(){
           <label class="field">급락 시 진입 허용 회복폭 (%p, 기본 0.3)</label>
           <input type="text" class="num" name="index_recovery_pp" value="` + fnum(set.IndexRecoveryPP) + `">
         </div>
+        <div>
+          <label class="field">진입 직전 거래량 하한 (배, 기본 1 · 0=끄기)</label>
+          <input type="text" class="num" name="min_rel_volume" value="` + fnum(set.minRelVolume()) + `">
+        </div>
       </div>
+<p class="card-sub"><b>거래량 하한</b>: 승인된 신호라도 최근 5분 거래량이 직전 5거래일 같은 시각 평균의 이 배수보다 적으면 진입하지 않습니다.  거래량 지표가 없거나 기계적 진입을 사용하면 이 조건이 적용되지 않습니다.</p>
       <p class="card-sub">하한을 낮추거나 상한·이격 상한을 높이면 신호가 늘고, 반대로 하면 줄어듭니다. 신호 시간은 09:00~15:00 안에서 정할 수 있습니다. 범위를 벗어난 값은 가장 가까운 허용값으로 저장됩니다.</p>
 
       <label class="field">관리자 관심종목 코드 (GPT 독립 선정과 별도)</label>
       <textarea name="universe" rows="2">` + h(strings.Join(set.Universe, ", ")) + `</textarea>
 
+</section></div><div class="save-bar">      <label class="check"><input type="checkbox" name="confirm_live" value="1">
+        실거래 위험을 확인했습니다. 원금 손실이 발생할 수 있음을 이해합니다.</label>
       <div class="btn-row">
+<span id="save-scope" aria-live="polite">거래 설정 3개 메뉴가 함께 저장됩니다.</span>
         <button class="primary" type="submit" name="save_trading" value="1">거래 설정 저장</button>
       </div>
+</div>
     </form>
-  </section>
+</div><div data-report="logs" data-title="엔진 로그">
 
   <section class="card">
     <div class="card-head">
@@ -1032,7 +1079,7 @@ setInterval(async function(){
     ` + renderLogTable(s.store.recentLogLines(50), true) + `
     <p class="card-sub" style="margin-top:10px">날짜별 로그는 <a href="today">퀀트 대시보드</a>에서 날짜를 골라 표로 볼 수 있습니다.</p>
   </section>
-</div>`)
+</div>` + adminController + `</div>`)
 	}
 	b.WriteString(`
 </body>

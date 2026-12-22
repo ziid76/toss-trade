@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -34,6 +35,13 @@ type llmParam struct {
 }
 
 var llmTools = []llmTool{
+	{Name: "signal_paths", Description: "매수 신호 이후 1분 관측 가격·경과초·등락률과 구간 수익률. 날짜별 조회, nextOffset으로 계속.", Params: pathParams},
+	{Name: "entry_shadow", Description: "기존 매수 신호와 관찰 후 다음 분 진입을 같은 경로로 모의 비교. 주문 없음. 집계는 전체, 상세만 페이지 적용.", Params: append(pathParams,
+		llmParam{Name: "from", Type: "string", Description: "시작일 YYYY-MM-DD (date 대신, 최대 120일)"},
+		llmParam{Name: "to", Type: "string", Description: "종료일 YYYY-MM-DD (기본 오늘)"},
+		llmParam{Name: "wait", Type: "integer", Description: "관찰 분 3(기본), 5"},
+		llmParam{Name: "horizon", Type: "integer", Description: "신호 후 평가 종료 분 10, 15, 30(기본), 60"},
+		llmParam{Name: "filter", Type: "string", Description: "trend(기본): 신호가 상회·최근 2구간 비하락·마지막 상승. reference: 추가로 신호 VWAP·EMA5 이상. volume: 추가로 RVOL5 ≥ 1.2. adaptive: 100점 평가·상대강도·재관찰·연속 손절 제한·시간 청산"})},
 	{Name: "status", Description: "현재 상황: 거래 모드, 적용 중인 손절·익절·신호 규칙, 한도, 보유 포지션과 평가손익, 오늘 실현손익, 판단 대기 중인 매수·매도 신호, 진입 후보, 지수 상태, 엔진 최근 실행 결과."},
 	{Name: "daily", Description: "하루 거래 결과 평가용 자료: 그날의 요약(매수·매도 건수, 실현손익, 승패), 거래 목록, 신호별 모델 판단과 최종 결정, 신호 이후 최대 상승·하락폭, 경고 로그, 오전 후보 보고서.",
 		Params: []llmParam{{Name: "date", Type: "string", Description: "YYYY-MM-DD. 생략하면 오늘(KST)."}}},
@@ -45,6 +53,10 @@ var llmTools = []llmTool{
 		Params: []llmParam{{Name: "days", Type: "integer", Description: "최근 며칠(기본 30, 최대 365)."}, {Name: "mode", Type: "string", Description: "paper 또는 live. 생략하면 전체."}}},
 	{Name: "logs", Description: "엔진 로그. 신호 발생·억제 사유, 주문, 경고가 시간순으로 남습니다. 신호가 왜 안 나왔는지 확인할 때 씁니다.",
 		Params: []llmParam{{Name: "date", Type: "string", Description: "YYYY-MM-DD. 생략하면 오늘."}, {Name: "category", Type: "string", Description: "오류·경고 | 거절·보류 | 승인 | 설정 | 매도 | 매수 | 지수 | 신호 | 기타 중 하나. 생략하면 전체."}, {Name: "contains", Type: "string", Description: "이 문자열이 들어 있는 줄만."}, {Name: "limit", Type: "integer", Description: "최대 줄 수(기본 200, 최대 1000). 최신순."}}},
+	{Name: "signal_quality", Description: "매수 신호 품질 검증: 신호가에 샀다고 가정한 5·15·30·60분 뒤와 장 마감 수익률, +1%/-1% 중 먼저 닿은 쪽, 60분 내 최대 상승·하락을 손절·익절 설정과 무관한 같은 잣대로 계산해 전체·승인/거절별·날짜별·지표 구간별(모멘텀, 30분 평균 이격, 상대 거래량, 시장 대비 강도, VWAP 대비, EMA 간격, 5분 수익률, 시간대)·강화 조건(모의) 통과 여부별로 집계합니다.",
+		Params: []llmParam{{Name: "from", Type: "string", Description: "시작일 YYYY-MM-DD. 생략하면 30일 전."}, {Name: "to", Type: "string", Description: "종료일 YYYY-MM-DD. 생략하면 오늘."}, {Name: "mode", Type: "string", Description: "paper 또는 live. 생략하면 전체."},
+			{Name: "minRs15", Type: "number", Description: "강화 조건의 시장 대비 강도 하한(%p, 기본 0.6). 다른 기준을 가정해 볼 때."}, {Name: "minVsVwap", Type: "number", Description: "강화 조건의 VWAP 대비 하한(%, 기본 0)."},
+			{Name: "rows", Type: "boolean", Description: "true면 신호별 결과 행(최대 500건)도 돌려줍니다."}}},
 	{Name: "settings", Description: "현재 거래 설정 전체(손절·익절선, 신호 조건, 매도 방식, 한도)와 GPT 모델 구성. 키·토큰은 포함하지 않습니다."},
 	{Name: "morning", Description: "오전 8시 GPT 후보 보고서: 실행 상태, 실패 원인, 선정 종목, 종목 정보 확인 결과, 출처, 점검 항목.",
 		Params: []llmParam{{Name: "date", Type: "string", Description: "YYYY-MM-DD. 생략하면 가장 최근 보고서."}}},
@@ -166,6 +178,8 @@ func (s *server) llmQuery(name string, args map[string]any) (any, error) {
 		}
 		return map[string]any{"from": from, "to": to, "total": total, "returned": len(rows), "trades": rows,
 			"note": "pnl은 수수료·세금을 뺀 실현손익(원), returnRatePct는 매수 금액 대비 %. mfePct·maePct는 보유 중 최대 상승·하락폭(%)."}, nil
+	case "signal_paths", "entry_shadow":
+		return s.entryAnalysis(args, today, name == "entry_shadow")
 	case "signals":
 		from, err := argDate(args, "from", "")
 		if err != nil {
@@ -218,6 +232,42 @@ func (s *server) llmQuery(name string, args map[string]any) (any, error) {
 			}
 		}
 		return map[string]any{"date": date, "total": total, "returned": len(rows), "order": "최신순", "logs": rows}, nil
+	case "signal_quality":
+		from, err := argDate(args, "from", now.AddDate(0, 0, -30).Format("2006-01-02"))
+		if err != nil {
+			return nil, err
+		}
+		to, err := argDate(args, "to", today)
+		if err != nil {
+			return nil, err
+		}
+		num := func(key string, def float64) (float64, error) {
+			v := argString(args, key)
+			if v == "" {
+				return def, nil
+			}
+			x, err := strconv.ParseFloat(v, 64)
+			if err != nil || math.IsNaN(x) || math.IsInf(x, 0) || math.Abs(x) > 20 {
+				return 0, errors.New(key + "는 -20~20 사이 숫자여야 합니다.")
+			}
+			return x, nil
+		}
+		minRS15, err := num("minRs15", strictMinRS15)
+		if err != nil {
+			return nil, err
+		}
+		minVWAP, err := num("minVsVwap", strictMinVsVWAP)
+		if err != nil {
+			return nil, err
+		}
+		withRows := false
+		switch v := args["rows"].(type) {
+		case bool:
+			withRows = v
+		case string:
+			withRows = v == "true" || v == "1"
+		}
+		return s.store.signalQuality(from, to, mode, minRS15, minVWAP, withRows), nil
 	case "settings":
 		return s.llmSettings(), nil
 	case "morning":
@@ -387,6 +437,7 @@ func (s *server) llmSignals(from, to string) []map[string]any {
 			row["momentumPct"], row["avg30"], row["avg30DeviationPct"] = sig.Momentum*100, sig.Avg30, sig.Avg30Deviation*100
 			row["outcome"], row["outcomeRatePct"], row["outcomeTime"] = sig.Outcome, sig.OutcomeRate*100, unixText(sig.OutcomeTime)
 			row["maxFavorablePct"], row["maxAdversePct"] = sig.MaxFavRate*100, sig.MaxAdvRate*100
+			row["strictFilter"], row["strictNote"] = sig.Strict, sig.StrictNote
 		} else {
 			row["entrySignalId"] = sig.EntryID
 		}
@@ -446,6 +497,7 @@ func (s *server) llmDaily(date string) map[string]any {
 			"signals[].outcome은 승인 여부와 무관하게 신호가에 샀을 때의 가상 결과입니다. 거절한 신호가 TP였는지, 승인한 신호가 SL이었는지로 판단 품질을 볼 수 있습니다.",
 			"trades[].mfePct/maePct로 익절·손절선이 적절했는지(조금 더 버텼다면, 더 일찍 끊었다면)를 볼 수 있습니다.",
 			"trades[].afterExit는 매도 뒤 5·15·30·60분 가격 변화(매도가 대비 %)와 그 사이 최고·최저입니다. recoveredEntry가 true면 손절 뒤 진입가 위로 반등한 것입니다. performance의 stopLossFollowUp에 손절 건의 집계가 있습니다.",
+			"signals[].strictFilter는 강화 조건(시장 대비 강도 +0.6%p 이상, VWAP 위) 모의 판정입니다. 진입에는 쓰지 않습니다. 신호 품질 전체 집계는 signal_quality를 보세요.",
 			"blockedOrHeld는 신호가 억제되거나 진입이 보류된 사유입니다. 신호가 적은 날은 여기와 logs를 보세요.",
 			"모의(paper) 손익에는 수수료 0.015%, 매도 거래세 0.20%, 미끄러짐 0.05% 가정이 들어 있습니다.",
 		},
