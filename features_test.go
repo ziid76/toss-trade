@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -386,5 +387,161 @@ func TestDailyLossLimitWhileHolding(t *testing.T) {
 	held.Positions = []*Position{{Symbol: "000660", Qty: 10, EntryPrice: 190000}} // 190만 원 보유: 손절 시 약 2.9만 원
 	if got := entryBudget(set, held); got > 100000 {
 		t.Fatalf("entry size ignores open risk: %v", got)
+	}
+}
+
+// 보호선까지 오른 포지션은 본전선으로 되돌아오면 손절선에 닿기 전에 정리합니다(2026-12-22 현대차 사례).
+func TestProfitProtection(t *testing.T) {
+	for _, mode := range []string{sellModeFull, sellModeTrailing, sellModePartial} {
+		set := normalizeTrading(TradingSettings{SellMode: mode, StopLossPct: 2.5, TakeProfitPct: 5, TrailingActivationPct: 2, PartialTakeProfitPct: 3})
+		pos := &Position{Symbol: "005380", Qty: 2, EntryPrice: 322000}
+		if dec, _ := evaluateExit(pos, 325000, set); dec.Qty != 0 || pos.Protected {
+			t.Fatalf("%s: protected too early %+v", mode, dec)
+		}
+		dec, note := evaluateExit(pos, 327000, set) // +1.55%
+		if dec.Qty != 0 || !pos.Protected || pos.StopPrice <= pos.EntryPrice || !strings.Contains(note, "수익 보호 시작") {
+			t.Fatalf("%s: %+v %q %+v", mode, dec, note, pos)
+		}
+		if dec, _ := evaluateExit(pos, 324000, set); dec.Qty != 0 {
+			t.Fatalf("%s: sold above the break-even line %+v", mode, dec)
+		}
+		dec, _ = evaluateExit(pos, 322500, set)
+		if dec.Reason != "본전 손절" || dec.Qty != 2 || !mechanicalSellReason(dec.Reason) {
+			t.Fatalf("%s: %+v", mode, dec)
+		}
+	}
+	// 끄면 이전처럼 손절선까지 보유합니다.
+	off := normalizeTrading(TradingSettings{SellMode: sellModeTrailing, ProfitProtectPct: floatPtr(0)})
+	pos := &Position{Symbol: "005380", Qty: 2, EntryPrice: 322000}
+	evaluateExit(pos, 327000, off)
+	if dec, _ := evaluateExit(pos, 319000, off); dec.Qty != 0 || pos.Protected {
+		t.Fatalf("protection not disabled: %+v", dec)
+	}
+	if dec, _ := evaluateExit(pos, 318000, off); dec.Reason != "손절" {
+		t.Fatalf("%+v", dec)
+	}
+	// 구버전 설정(값 없음)은 기본 +1%로 켜집니다.
+	if got := normalizeTrading(TradingSettings{}).profitProtectRate(); got != 0.01 {
+		t.Fatal(got)
+	}
+}
+
+// 손절 폭을 ATR 배수로 정하고, 폭이 넓으면 수량을 줄입니다.
+func TestVolatilityStop(t *testing.T) {
+	q := func(atr float64) *Indicators { return &Indicators{Values: map[string]float64{"atr_pct": atr}} }
+	set := normalizeTrading(TradingSettings{Budget: 2000000, DailyLossLimit: 30000, StopLossPct: 2.5, StopAtrMult: 3})
+	for atr, want := range map[float64]float64{0.1: 0.8, 0.5: 1.5, 0.74: 2.22, 2: 2.5} {
+		if got := set.atrStopPct(q(atr)); math.Abs(got-want) > 1e-9 {
+			t.Errorf("atr %.2f: got %v want %v", atr, got, want)
+		}
+	}
+	if set.atrStopPct(nil) != 0 || set.atrStopPct(&Indicators{Values: map[string]float64{}}) != 0 {
+		t.Error("missing ATR must fall back to the fixed stop")
+	}
+	narrow := &Position{Symbol: "A", Qty: 10, EntryPrice: 10000, StopPct: 1.5}
+	if got := set.stopRateFor(narrow); math.Abs(got+0.015) > 1e-9 {
+		t.Fatal(got)
+	}
+	if got := set.stopRateFor(&Position{Symbol: "A", Qty: 10, EntryPrice: 10000, StopPct: 9}); got != -0.025 {
+		t.Fatal("wider than the configured stop", got)
+	}
+	off := set
+	off.StopAtrMult = 0
+	if off.atrStopPct(q(0.5)) != 0 || off.stopRateFor(narrow) != -0.025 {
+		t.Fatal("disabled multiplier must use the fixed stop")
+	}
+	// 수량: 보유 1종목(66만 원, 손절 폭 2.5%)이 있을 때 남은 손실 여유를 손절 폭으로 나눕니다.
+	st := newState()
+	st.Positions = []*Position{{Symbol: "B", Qty: 66, EntryPrice: 10000}}
+	wide, tight := entryBudgetFor(set, st, 2.5), entryBudgetFor(set, st, 1.8)
+	if wide <= 0 || tight <= wide*1.2 || tight > positionLimit(set) {
+		t.Fatalf("size must grow as the stop narrows: wide %v tight %v", wide, tight)
+	}
+	if loss := tight * (0.018 + roundTripCostRate); math.Abs(loss-wide*(0.025+roundTripCostRate)) > 1 {
+		t.Fatalf("loss per stop must stay the same: %v", loss)
+	}
+}
+
+func TestLowVolumeEntryFilter(t *testing.T) {
+	q := func(v float64) *Indicators { return &Indicators{Values: map[string]float64{"rvol5": v}} }
+	set := normalizeTrading(TradingSettings{})
+	if _, low := lowRelVolume(set, q(0.83)); !low {
+		t.Error("0.83x must be blocked by the default 1.0x floor")
+	}
+	if _, low := lowRelVolume(set, q(2.66)); low {
+		t.Error("2.66x must pass")
+	}
+	if _, low := lowRelVolume(set, nil); low {
+		t.Error("missing indicators must not block")
+	}
+	if _, low := lowRelVolume(set, &Indicators{Values: map[string]float64{}}); low {
+		t.Error("missing rvol must not block")
+	}
+	off := normalizeTrading(TradingSettings{MinRelVolume: floatPtr(0)})
+	if _, low := lowRelVolume(off, q(0.1)); low {
+		t.Error("0 turns the filter off")
+	}
+}
+
+// 손절 뒤 반등 여부를 API에서 볼 수 있습니다.
+func TestStopLossFollowUp(t *testing.T) {
+	rebound := &TradeRecord{Status: "CLOSED", SellReason: "손절", BuyPrice: 322000, SellPrice: 318000,
+		Follow: &followUp{At: 100, Base: 318000, Prices: [4]float64{319000, 321000, 323000, 325000}, High: 326000, Low: 317500}}
+	fell := &TradeRecord{Status: "CLOSED", SellReason: "손절 (모의)", BuyPrice: 81300, SellPrice: 80200,
+		Follow: &followUp{At: 100, Base: 80200, Prices: [4]float64{80000, 79800, 79500, 0}, High: 80400, Low: 79300}}
+	profit := &TradeRecord{Status: "CLOSED", SellReason: "익절", BuyPrice: 100, Follow: &followUp{At: 100, Base: 102, High: 105, Low: 101}}
+	old := &TradeRecord{Status: "CLOSED", SellReason: "손절", BuyPrice: 100, Follow: &followUp{At: 100, Base: 98, Prices: [4]float64{99, 99, 99, 0}}}
+	got := stopLossFollowUp([]*TradeRecord{rebound, fell, profit, old})
+	if got["stopLossExits"] != 2 || got["recoveredAboveEntry"] != 1 || got["lowerAfter30m"] != 1 {
+		t.Fatalf("%+v", got)
+	}
+	a := afterExitJSON(rebound)
+	if a["recoveredEntry"] != true || math.Abs(a["pct60m"].(float64)-(325000.0/318000-1)*100) > 1e-9 || afterExitJSON(fell)["recoveredEntry"] != false {
+		t.Fatalf("%+v", a)
+	}
+	if _, ok := afterExitJSON(fell)["pct60m"]; ok || afterExitJSON(&TradeRecord{Status: "OPEN"}) != nil {
+		t.Fatal("missing observations must be left out")
+	}
+}
+
+// 트레일링 보유 중 계속 오르면 익절 검토를 다시 엽니다(2026-12-22 지니너스: +2.2% 검토 뒤 +6.3%까지 검토 없음).
+func TestTrailingRecheckOnFurtherRise(t *testing.T) {
+	set := normalizeTrading(TradingSettings{SellMode: sellModeTrailing, TrailingPartialPct: floatPtr(0)})
+	pos := &Position{Symbol: "389030", Qty: 245, EntryPrice: 2700}
+	if dec, _ := evaluateExit(pos, 2760, set); dec.Reason != trailingActivationReason || pos.ReviewCount != 0 {
+		t.Fatalf("activation: %+v", dec)
+	}
+	pos.TrailingReviewDone = true // 1차 검토: 보유
+	if dec, _ := evaluateExit(pos, 2800, set); dec.Qty != 0 {
+		t.Fatalf("+3.7%% is below the next step: %+v", dec)
+	}
+	dec, note := evaluateExit(pos, 2815, set) // +4.26% ≥ +2.22% + 2%p
+	if dec.Reason != trailingActivationReason || dec.Qty != 245 || pos.ReviewCount != 1 || !strings.Contains(dec.Detail, "추가 상승 재검토 1회차") || !strings.Contains(note, "추가 상승 재검토") {
+		t.Fatalf("recheck: %+v %q", dec, note)
+	}
+	// 검토가 끝날 때까지 같은 신호를 유지하고, 회차는 늘지 않습니다.
+	if dec, _ := evaluateExit(pos, 2830, set); dec.Reason != trailingActivationReason || pos.ReviewCount != 1 {
+		t.Fatalf("pending recheck: %+v", dec)
+	}
+	pos.TrailingReviewDone = true // 2차 검토: 보유
+	if dec, _ := evaluateExit(pos, 2860, set); dec.Qty != 0 {
+		t.Fatalf("%+v", dec)
+	}
+	if dec, _ := evaluateExit(pos, 2870, set); dec.Reason != trailingActivationReason || pos.ReviewCount != 2 {
+		t.Fatalf("second recheck at +6.3%%: %+v", dec)
+	}
+	// 재검토 대기 중에도 기준선에 닿으면 트레일링 매도가 우선합니다.
+	if dec, _ := evaluateExit(pos, 2840, set); dec.Reason != "트레일링 매도" {
+		t.Fatalf("%+v", dec)
+	}
+	// 재배포 전에 활성화된 포지션(기록 없음)은 활성화선을 직전 검토 수익률로 봅니다.
+	old := &Position{Symbol: "389030", Qty: 245, EntryPrice: 2700, HighPrice: 2760, TrailingActive: true, TrailingReviewDone: true}
+	if dec, _ := evaluateExit(old, 2870, set); dec.Reason != trailingActivationReason || old.ReviewCount != 1 {
+		t.Fatalf("legacy position: %+v", dec)
+	}
+	off := normalizeTrading(TradingSettings{SellMode: sellModeTrailing, TrailingRecheckPct: floatPtr(0)})
+	quiet := &Position{Symbol: "389030", Qty: 245, EntryPrice: 2700, HighPrice: 2760, TrailingActive: true, TrailingReviewDone: true}
+	if dec, _ := evaluateExit(quiet, 2870, off); dec.Qty != 0 {
+		t.Fatalf("disabled: %+v", dec)
 	}
 }

@@ -243,6 +243,9 @@ func tradeJSON(t *TradeRecord) map[string]any {
 			m["holdMinutes"] = (t.SellTime - t.BuyTime) / 60
 		}
 	}
+	if v := afterExitJSON(t); v != nil {
+		m["afterExit"] = v
+	}
 	if r := t.Shadow; r != nil {
 		v := map[string]any{"votes": len(r.Votes)}
 		if n := len(r.Votes); n > 0 {
@@ -273,7 +276,9 @@ func rulesJSON(set TradingSettings) map[string]any {
 		"allowSameDayReentry": set.AllowSameDayReentry, "shadowReviewEnabled": !set.DisableShadowReview,
 		"stopLossCooldownMin": set.stopLossCooldownMin(), "stopLossReentryLimit": set.stopLossReentryLimit(),
 		"roundTripCostPct": roundTripCostRate * 100,
-		"signalRule":       "매 분 후보 종목 중 15분 모멘텀이 하한~상한 사이이고 현재가가 30분 평균보다 높으며 이격이 상한 이하인 종목 가운데 모멘텀이 가장 큰 1종목에 매수 신호. 지수 급락 구간이면 보류.",
+		"profitProtectPct": set.profitProtectRate() * 100, "stopAtrMult": set.StopAtrMult, "stopLossMinPct": set.stopLossMinPct(), "minRelVolume": set.minRelVolume(), "trailingRecheckPct": set.trailingRecheckRate() * 100,
+		"trailingPartialPct": set.trailingPartialPct(), "trailingRestDropPct": set.trailingRestDropPct(),
+		"signalRule": "매 분 후보 종목 중 15분 모멘텀이 하한~상한 사이이고 현재가가 30분 평균보다 높으며 이격이 상한 이하인 종목 가운데 모멘텀이 가장 큰 1종목에 매수 신호. 지수 급락 구간이면 보류.",
 	}
 }
 
@@ -288,7 +293,7 @@ func (s *server) llmStatus() map[string]any {
 	for _, p := range st.positions() {
 		row := map[string]any{"symbol": p.Symbol, "name": names[p.Symbol], "qty": p.Qty, "entryPrice": p.EntryPrice,
 			"entryTime": unixText(p.EntryTime), "mode": p.Mode, "invested": p.EntryPrice * float64(p.Qty),
-			"highPrice": p.HighPrice, "stopLossPct": set.stopRateFor(p) * 100, "trailingActive": p.TrailingActive, "partialSold": p.PartialSold}
+			"highPrice": p.HighPrice, "stopLossPct": set.stopRateFor(p) * 100, "trailingActive": p.TrailingActive, "partialSold": p.PartialSold, "protected": p.Protected, "stopPrice": p.StopPrice}
 		for _, v := range d.Positions {
 			if v.Symbol == p.Symbol && v.HasLivePrice {
 				row["currentPrice"], row["unrealizedPnL"], row["unrealizedRatePct"] = v.CurrentPrice, v.UnrealizedPnL, v.UnrealizedRate
@@ -440,6 +445,7 @@ func (s *server) llmDaily(date string) map[string]any {
 			"summary.realizedPnL은 그날 매도한 거래의 실현손익(수수료·세금 반영) 합계입니다.",
 			"signals[].outcome은 승인 여부와 무관하게 신호가에 샀을 때의 가상 결과입니다. 거절한 신호가 TP였는지, 승인한 신호가 SL이었는지로 판단 품질을 볼 수 있습니다.",
 			"trades[].mfePct/maePct로 익절·손절선이 적절했는지(조금 더 버텼다면, 더 일찍 끊었다면)를 볼 수 있습니다.",
+			"trades[].afterExit는 매도 뒤 5·15·30·60분 가격 변화(매도가 대비 %)와 그 사이 최고·최저입니다. recoveredEntry가 true면 손절 뒤 진입가 위로 반등한 것입니다. performance의 stopLossFollowUp에 손절 건의 집계가 있습니다.",
 			"blockedOrHeld는 신호가 억제되거나 진입이 보류된 사유입니다. 신호가 적은 날은 여기와 logs를 보세요.",
 			"모의(paper) 손익에는 수수료 0.015%, 매도 거래세 0.20%, 미끄러짐 0.05% 가정이 들어 있습니다.",
 		},
@@ -530,6 +536,7 @@ func (s *server) llmPerformance(days int, mode string) map[string]any {
 		}
 	}
 	out["shadowReview"] = shadow
+	out["stopLossFollowUp"] = stopLossFollowUp(closed)
 	if grossLoss > 0 {
 		out["profitFactor"] = grossWin / grossLoss
 	}

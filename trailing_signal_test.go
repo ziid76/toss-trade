@@ -7,6 +7,7 @@ import "testing"
 func TestTrailingActivationReviewFlow(t *testing.T) {
 	set := defaultTrading()
 	set.SellMode = sellModeTrailing
+	set.TrailingPartialPct = floatPtr(0) // 분할 익절은 TestTrailingPartialSell에서 봅니다
 	set.RequireMuse = true
 	pos := &Position{Symbol: "058470", Qty: 2, EntryPrice: 53900, Date: "2026-12-17", Mode: "live"}
 
@@ -80,6 +81,7 @@ func TestTrailingActivationReviewFlow(t *testing.T) {
 func TestTrailingActivationReviewExistingPosition(t *testing.T) {
 	set := defaultTrading()
 	set.SellMode = sellModeTrailing
+	set.TrailingPartialPct = floatPtr(0) // 분할 익절은 TestTrailingPartialSell에서 봅니다
 	set.RequireMuse = true
 	pos := &Position{Symbol: "058470", Qty: 1, EntryPrice: 53900, HighPrice: 55300,
 		TrailingActive: true, Date: "2026-12-17", Mode: "live"}
@@ -108,6 +110,7 @@ func TestTrailingActivationReviewExistingPosition(t *testing.T) {
 func TestTrailingActivationReviewExpiry(t *testing.T) {
 	set := defaultTrading()
 	set.SellMode = sellModeTrailing
+	set.TrailingPartialPct = floatPtr(0) // 분할 익절은 TestTrailingPartialSell에서 봅니다
 	set.RequireMuse = true
 	pos := &Position{Symbol: "005930", Qty: 1, EntryPrice: 100000, Mode: "live"}
 	e, _ := testEngine(t)
@@ -130,6 +133,7 @@ func TestTrailingActivationReviewExpiry(t *testing.T) {
 func TestTrailingActivationReviewMechanicalMode(t *testing.T) {
 	set := defaultTrading()
 	set.SellMode = sellModeTrailing
+	set.TrailingPartialPct = floatPtr(0) // 분할 익절은 TestTrailingPartialSell에서 봅니다
 	set.RequireMuse = false
 	pos := &Position{Symbol: "005930", Qty: 1, EntryPrice: 100000, Mode: "live"}
 	e, _ := testEngine(t)
@@ -160,6 +164,7 @@ func TestTrailingActivationReviewMechanicalMode(t *testing.T) {
 func TestTrailingActivationReviewAlongsideOtherPending(t *testing.T) {
 	set := defaultTrading()
 	set.SellMode = sellModeTrailing
+	set.TrailingPartialPct = floatPtr(0) // 분할 익절은 TestTrailingPartialSell에서 봅니다
 	set.RequireMuse = true
 	pos := &Position{Symbol: "058470", Qty: 1, EntryPrice: 53900, Mode: "live"}
 	e, s := testEngine(t)

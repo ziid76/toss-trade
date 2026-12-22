@@ -17,6 +17,7 @@ type morningReport struct {
 	Detail                    string `json:",omitempty"` // 실패 원인(API 오류 메시지 등)
 	Raw                       string `json:",omitempty"` // 실패한 응답의 본문 앞부분(원인 확인용, 후보로 쓰지 않음)
 	Attempts                  int    `json:",omitempty"` // 오늘 시도 횟수
+	FinishedAt                int64  `json:"finishedAt,omitempty"`
 	StartedAt                 int64  `json:",omitempty"` // 마지막 시도 시작 시각
 	Picks                     []pick
 	Links                     []string
@@ -108,6 +109,7 @@ func (s *store) startMorning(c gptSettings, now time.Time, attempt int) bool {
 			result.Status = morningCancelled
 			result.Detail = "검색 중에 GPT 설정이 저장되어 결과를 버렸습니다. 관리 화면에서 다시 실행하세요."
 		}
+		result.FinishedAt = time.Now().Unix()
 		if writeJSONAtomic(s.path("morning-"+day+".json"), result) != nil {
 			s.engineLog("오전 이력 저장 실패")
 		}
@@ -290,7 +292,7 @@ func (s *store) morningPanel(csrf string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `<section class="card ai"><div class="card-head"><h2 class="card-title">오전 8시 관찰 후보 · %s</h2><span class="ai-badge">%s</span></div><p class="card-sub">%s · %s · 검색 시점과 출처를 직접 확인하세요. 후보 편입 여부는 GPT 설정을 따릅니다.</p>`, h(r.Date), h(r.Status), h(r.Model), r.Usage.label())
 	if r.Attempts > 0 {
-		fmt.Fprintf(&b, `<p class="card-sub">오늘 %d번째 시도 · 시작 %s</p>`, r.Attempts, time.Unix(r.StartedAt, 0).In(kst).Format("15:04:05"))
+		fmt.Fprintf(&b, `<p class="card-sub">%d번째 시도 · 시작 %s</p>`, r.Attempts, time.Unix(r.StartedAt, 0).In(kst).Format("15:04:05"))
 	}
 	if r.Detail != "" {
 		fmt.Fprintf(&b, `<p class="warn">%s</p>`, h(r.Detail))

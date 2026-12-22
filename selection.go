@@ -112,13 +112,21 @@ type basket struct {
 	Day  string
 	Rows map[string]*sample
 }
+
+// 매도(또는 보유 판단) 뒤의 가격 추적. Prices는 5·15·30·60분 뒤 가격,
+// High/Low는 추적 시간(60분, 당일 장중) 동안 관측한 최고·최저가입니다.
+// 손절 뒤 반등했는지(High가 진입가를 넘었는지)를 여기서 봅니다.
 type followUp struct {
 	At     int64
 	Base   float64
-	Prices [3]float64
+	Prices [4]float64
+	High   float64 `json:",omitempty"`
+	Low    float64 `json:",omitempty"`
 }
 
-var horizons = [3]int64{300, 900, 1800}
+var horizons = [4]int64{300, 900, 1800, 3600}
+
+const followWindow = 3600 + 120 // 마지막 관측 시점 + 허용 지연(초)
 
 func (f *followUp) observe(ts int64, price float64) bool {
 	if f == nil || !positive(price) {
@@ -132,13 +140,22 @@ func (f *followUp) observe(ts int64, price float64) bool {
 	if !positive(f.Base) {
 		return false
 	}
+	changed := false
+	if ts > f.At && ts < f.At+followWindow {
+		if price > f.High {
+			f.High, changed = price, true
+		}
+		if f.Low == 0 || price < f.Low {
+			f.Low, changed = price, true
+		}
+	}
 	for i, delta := range horizons {
 		if ts >= f.At+delta && ts < f.At+delta+120 && f.Prices[i] == 0 {
 			f.Prices[i] = price
 			return true
 		}
 	}
-	return false
+	return changed
 }
 func (s *store) sampleDay(now time.Time, prices map[string]float64, times map[string]string) {
 	day := now.Format("2006-01-02")
@@ -183,7 +200,7 @@ func (s *store) sampleDay(now time.Time, prices map[string]float64, times map[st
 func (s *store) trackAfter(now time.Time, add func(string), prices map[string]float64, times map[string]string) {
 	day := now.Format("2006-01-02")
 	visit := func(sym string, f *followUp) bool {
-		if f == nil || now.Unix()-f.At >= 1920 || time.Unix(f.At, 0).In(kst).Format("2006-01-02") != day {
+		if f == nil || now.Unix()-f.At >= followWindow || time.Unix(f.At, 0).In(kst).Format("2006-01-02") != day {
 			return false
 		}
 		if add != nil {

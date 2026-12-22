@@ -93,6 +93,8 @@ func TestSellModePartialStopAndSingleShare(t *testing.T) {
 // 검토 완료 후에는 최고가 대비 -1%에서 매도.
 func TestSellModeTrailing(t *testing.T) {
 	set := sellSettings(sellModeTrailing)
+	set.TrailingRecheckPct = floatPtr(0) // 추가 상승 재검토는 TestTrailingRecheckOnFurtherRise에서 따로 봅니다
+	set.TrailingPartialPct = floatPtr(0) // 분할 익절은 TestTrailingPartialSell에서 봅니다
 	pos := &Position{Symbol: "005930", Qty: 2, EntryPrice: 100000}
 
 	if dec, _ := evaluateExit(pos, 98800, set); dec.Reason != "손절" || dec.Qty != 2 {

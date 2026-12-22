@@ -94,6 +94,17 @@ type TradingSettings struct {
 	IndexRecoveryPP  float64 `json:"index_recovery_pp,omitempty"`  // 급락 구간 진입 허용 회복폭(%p, 기본 0.3)
 	EntryStart       string  `json:"entry_start,omitempty"`        // 신규 신호 시작(HH:MM, 기본 09:10)
 	EntryEnd         string  `json:"entry_end,omitempty"`          // 신규 신호 종료(HH:MM, 기본 14:30)
+	// 손절 타이밍 보완(protect.go). 포인터는 구버전 설정(없음=기본값)과 0(끄기)을 구분합니다.
+	ProfitProtectPct *float64 `json:"profit_protect_pct,omitempty"` // 이 수익률(%)에 닿으면 손절선을 본전으로 올림(기본 1.0, 0=끄기)
+	StopAtrMult      float64  `json:"stop_atr_mult,omitempty"`      // 손절 폭 = 1분봉 ATR(14) × 배수(0=끄기, 고정 손절선 사용)
+	StopLossMinPct   float64  `json:"stop_loss_min_pct,omitempty"`  // ATR 손절의 최소 폭(%, 기본 0.8). 최대 폭은 손절선(%)
+	MinRelVolume     *float64 `json:"min_rel_volume,omitempty"`     // 진입 직전 5분 상대 거래량 하한(배, 기본 1.0, 0=끄기)
+	// 트레일링 보유 중 추가 상승 재검토 간격(%p). 직전 검토 때 수익률보다 이만큼 더 오르면 익절 검토를 다시 엽니다(기본 2, 0=끄기).
+	TrailingRecheckPct *float64 `json:"trailing_recheck_pct,omitempty"`
+	// 트레일링 익절 검토에서 매도 판단이 나오면 이 비율(%)만 팔고 나머지는 모델 검토 없이
+	// 넓힌 기준선(TrailingRestDropPct)으로 기계적 트레일링을 이어갑니다(기본 50, 0=전량 매도).
+	TrailingPartialPct  *float64 `json:"trailing_partial_pct,omitempty"`
+	TrailingRestDropPct float64  `json:"trailing_rest_drop_pct,omitempty"` // 잔여분 추적 폭(%, 기본 1.5)
 }
 
 func defaultTrading() TradingSettings {
@@ -228,6 +239,11 @@ type Position struct {
 	SignalID           string  `json:"signal_id,omitempty"`       // 진입을 만든 매수 시그널 ID(성과 연결용)
 	SellHoldUntil      int64   `json:"sell_hold_until,omitempty"` // Muse 보유 판단 후 매도 재신호 억제 기한
 	SellHoldHigh       float64 `json:"sell_hold_high,omitempty"`  // 보유 판단 시점 최고가(새 고점 시 재신호)
+	StopPct            float64 `json:"stop_pct,omitempty"`        // 진입 때 변동성(ATR)으로 정한 손절 폭(%). 0이면 설정의 손절선
+	Protected          bool    `json:"protected,omitempty"`       // 수익 보호로 손절선을 본전으로 올렸는지
+	ReviewRate         float64 `json:"review_rate,omitempty"`     // 마지막 트레일링 익절 검토를 연 시점의 수익률(비율)
+	ReviewCount        int     `json:"review_count,omitempty"`    // 추가 상승 재검토 횟수
+	ReviewWait         int64   `json:"review_wait,omitempty"`     // 지표가 현재가보다 늦어 익절 검토를 미루기 시작한 시각
 }
 
 // PendingSell은 매도 신호(트레일링·익절 등)에 대한 GPT 1차 판단과
@@ -359,6 +375,7 @@ type State struct {
 	ForceClose      bool               `json:"force_close"`
 	Cooldown        map[string]int64   `json:"cooldown"`
 	StopLossCount   map[string]int     `json:"stop_loss_count,omitempty"` // 오늘 종목별 손절 청산 횟수(날짜 바뀌면 리셋)
+	StopPlan        map[string]float64 `json:"stop_plan,omitempty"`       // 승인 시점에 정한 종목별 손절 폭(%). 체결되면 포지션으로 옮깁니다
 	AccountSeq      string             `json:"account_seq"`
 	LastRun         int64              `json:"last_run"`
 	LastBlock       string             `json:"last_block"`

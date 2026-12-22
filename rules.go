@@ -55,6 +55,7 @@ func normalizeRules(t TradingSettings) TradingSettings {
 	t.ApprovalDriftPct = normalizeSellPct(t.ApprovalDriftPct, defaultApprovalDriftPct, 0.3, 5)
 	t.IndexCrashPct = normalizeSellPct(t.IndexCrashPct, defaultIndexCrashPct, 0.5, 10)
 	t.IndexRecoveryPP = normalizeSellPct(t.IndexRecoveryPP, defaultIndexRecoveryPP, 0.05, 3)
+	t = normalizeProtect(t)
 	// 신규 신호는 09:00~15:00 사이에서만 만들 수 있습니다(15:15 강제 청산 전 여유).
 	t.EntryStart = normalizeHM(t.EntryStart, entryStart, "09:00", "14:55")
 	t.EntryEnd = normalizeHM(t.EntryEnd, entryEnd, "09:05", "15:00")
@@ -85,6 +86,10 @@ func (t TradingSettings) takeProfitRate() float64 {
 // 손절선(%) 중 먼저 닿는 쪽(0에 가까운 쪽)을 씁니다.
 func (t TradingSettings) stopRateFor(pos *Position) float64 {
 	rate := t.stopLossRate()
+	// 진입 때 변동성으로 정한 폭이 있으면 그 폭을 씁니다. 설정의 손절선보다 넓어지지는 않습니다.
+	if pos != nil && pos.StopPct > 0 && t.StopAtrMult > 0 && -pos.StopPct/100 > rate {
+		rate = -pos.StopPct / 100
+	}
 	if t.StopLossAmount > 0 && pos != nil && pos.Qty > 0 && pos.EntryPrice > 0 {
 		byAmount := -float64(t.StopLossAmount) / (pos.EntryPrice * float64(pos.Qty))
 		if byAmount > -minStopRate {
@@ -144,6 +149,15 @@ func (t TradingSettings) rulesSummary() string {
 	s := fmt.Sprintf("익절 +%.2g%%, 손절 -%.2g%%", t.takeProfitRate()*100, -t.stopLossRate()*100)
 	if t.StopLossAmount > 0 {
 		s += fmt.Sprintf(" 또는 종목당 손실 %s원", fmtNum(float64(t.StopLossAmount)))
+	}
+	if t.StopAtrMult > 0 {
+		s += fmt.Sprintf(" (변동성 연동: ATR×%.2g, %.2g%%~%.2g%%)", t.StopAtrMult, t.stopLossMinPct(), -t.stopLossRate()*100)
+	}
+	if r := t.profitProtectRate(); r > 0 {
+		s += fmt.Sprintf(", +%.2g%% 도달 시 본전 보호", r*100)
+	}
+	if v := t.minRelVolume(); v > 0 {
+		s += fmt.Sprintf(", 진입 거래량 %.2g배 이상", v)
 	}
 	return s + fmt.Sprintf(", 신규 신호 %s~%s, 15분 모멘텀 +%.2g%%~+%.2g%%, 30분 평균 이격 상한 %.2g%%",
 		t.entryStartHM(), t.entryEndHM(), t.momentumMin()*100, t.momentumMax()*100, t.avg30DeviationCap()*100)

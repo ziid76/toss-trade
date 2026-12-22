@@ -168,6 +168,7 @@ func renderLogTable(lines []string, newestFirst bool) string {
 }
 
 type todayDashboardData struct {
+	MorningHTML      string               `json:"morningHTML"`
 	Signals          []dashboardSignal    `json:"signals"`
 	MuseBuys         []string             `json:"museBuys"`
 	InternalGPT      bool                 `json:"internalGPT"`
@@ -614,6 +615,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 	}
 
 	return todayDashboardData{
+		MorningHTML:      s.store.morningSummary(now, selectedDate),
 		Signals:          s.dashboardSignals(cfg, st, signals, rawTrades, selectedDate, now),
 		MuseBuys:         s.store.museBuySummary(selectedDate),
 		InternalGPT:      s.store.gptSettings().internal(),
@@ -1004,6 +1006,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
 .feed-row summary{cursor:pointer;color:var(--primary);font-weight:600;margin-top:5px}
 .feed-explain{border-left:3px solid var(--line);padding:4px 10px;margin:8px 0}
 @media(max-width:760px){.feed-main{grid-template-columns:1fr 1fr;gap:8px}.feed-main>div:first-child{grid-column:span 2;display:flex;align-items:center;flex-wrap:wrap;gap:6px}.feed-main strong{font-size:14px}}
+` + morningCSS + `
 </style>
 </head>
 <body>
@@ -1026,6 +1029,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     </div>
   </header>
 
+  <div id="morningDashboard"></div>
   <section class="card" style="padding:14px 18px">
     <div class="date-nav">
       <a class="pill" id="prevDateLink" href="today">← 이전 날</a>
@@ -1172,6 +1176,7 @@ document.getElementById('feedTabs').addEventListener('click',event=>{
   document.querySelectorAll('#feedTabs button').forEach(b=>{b.classList.toggle('active',b===target);b.setAttribute('aria-pressed',String(b===target));});
   renderSignalFeed(currentData);document.getElementById('signalFeed').scrollTop=0;
 });
+let lastMorningHTML;
 function render(d) {
   renderSignalFeed(d);
   currentData = d;
@@ -1188,6 +1193,14 @@ function render(d) {
   const badge = document.getElementById('modeBadge');
   badge.className = 'pill mode-' + d.mode;
   badge.textContent = modeLabel(d.mode) + (!d.requireMuse ? ' · 기계적진입' : d.internalGPT ? ' · GPT 주도' : ' · 주모델 검토');
+  const morning=document.getElementById('morningDashboard');
+  const html=d.morningHTML||'';
+  if(lastMorningHTML!==html){
+    const expanded=morning.querySelector('details[open]');
+    morning.innerHTML=html;
+    lastMorningHTML=html;
+    if(expanded && morning.querySelector('details'))morning.querySelector('details').open=true;
+  }
   const museBuys=d.museBuys||[];
   document.getElementById('museBuyCard').hidden=!museBuys.length;
   document.getElementById('museBuys').innerHTML=museBuys.map(x=>'<div>'+esc(x)+'</div>').join('');

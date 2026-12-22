@@ -4,7 +4,10 @@ package main
 // 관리 화면에서 고르고, 기본값은 전량거래라 설정하지 않으면 기존 동작 그대로입니다.
 // 강제 청산(15:15)·전일 포지션 청산·수동 강제 청산은 방식과 무관하게 전량 매도합니다.
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // 매도 방식 값. config.json의 trading.sell_mode에 저장됩니다.
 const (
@@ -77,15 +80,29 @@ func evaluateExit(pos *Position, price float64, set TradingSettings) (exitDecisi
 		pos.HighPrice = price
 	}
 	rate := (price - pos.EntryPrice) / pos.EntryPrice
+	protectNote := protectProfit(pos, set)
 
+	var dec exitDecision
+	note := ""
 	switch normalizeSellMode(set.SellMode) {
 	case sellModePartial:
-		return evaluatePartialExit(pos, price, rate, set)
+		dec, note = evaluatePartialExit(pos, price, rate, set)
 	case sellModeTrailing:
-		return evaluateTrailingExit(pos, price, rate, set)
+		dec, note = evaluateTrailingExit(pos, price, rate, set)
 	default:
-		return evaluateFullExit(pos, rate, set), ""
+		dec = evaluateFullExit(pos, rate, set)
 	}
+	// 수익 보호: 한 번 보호선까지 올랐던 포지션이 본전선으로 되돌아오면 손실로 바뀌기 전에 정리합니다.
+	// 부분 매도 후 잔여분은 부분거래 규칙이 이미 본전 손절로 보호합니다.
+	if dec.Qty == 0 && pos.Protected && !pos.PartialSold && pos.StopPrice > 0 && price <= pos.StopPrice {
+		dec = exitDecision{Reason: "본전 손절", Qty: pos.Qty,
+			Detail: fmt.Sprintf("수익 보호선 %s원 도달(최고가 %s원 %+.2f%%까지 오른 뒤 되돌림, 진입가 %s원)",
+				fmtNum(pos.StopPrice), fmtNum(pos.HighPrice), (pos.HighPrice/pos.EntryPrice-1)*100, fmtNum(pos.EntryPrice))}
+	}
+	if note == "" {
+		note = protectNote
+	}
+	return dec, note
 }
 
 // 전량거래(기존 방식).
@@ -161,9 +178,14 @@ func evaluatePartialExit(pos *Position, price, rate float64, set TradingSettings
 // 첫 틱에 검토 신호가 한 번 발생합니다.
 func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSettings) (exitDecision, string) {
 	note := ""
+	if pos.PartialSold && pos.TrailingActive {
+		// 분할 익절 뒤 잔여분은 모델 검토 없이 넓힌 기준선으로만 따라갑니다(trailing_split.go).
+		return evaluateTrailingRest(pos, price, rate, set), ""
+	}
 	if !pos.TrailingActive {
 		if rate >= set.TrailingActivationPct/100 {
 			pos.TrailingActive = true
+			pos.ReviewRate = rate
 			trigger := pos.HighPrice * (1 - set.TrailingDropPct/100)
 			if trigger < pos.EntryPrice {
 				trigger = pos.EntryPrice
@@ -192,10 +214,28 @@ func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSetting
 			Detail: fmt.Sprintf("트레일링 기준선 %s원 도달(최고가 %s원 대비 -%.1f%%, 진입가 %s원)",
 				fmtNum(trigger), fmtNum(pos.HighPrice), set.TrailingDropPct, fmtNum(pos.EntryPrice))}, note
 	}
+	// 추가 상승 재검토: 직전 검토 때보다 설정 폭만큼 더 올랐으면 익절 검토를 다시 엽니다.
+	if step := set.trailingRecheckRate(); step > 0 && pos.TrailingReviewDone {
+		if last := math.Max(pos.ReviewRate, set.TrailingActivationPct/100); rate >= last+step {
+			pos.TrailingReviewDone = false
+			pos.ReviewRate = rate
+			pos.ReviewCount++
+			note = fmt.Sprintf("트레일링 추가 상승 재검토: %s 수익률 %+.2f%% (직전 검토 %+.2f%%에서 %.1f%%p 이상 상승), 최고가 %s원, 매도 기준선 %s원",
+				pos.Symbol, rate*100, last*100, step*100, fmtNum(pos.HighPrice), fmtNum(trigger))
+		}
+	}
 	if !pos.TrailingReviewDone {
-		return exitDecision{Reason: trailingActivationReason, Qty: pos.Qty,
-			Detail: fmt.Sprintf("트레일링 활성화선 %+.1f%% 도달(현재 수익률 %+.2f%%), 최고가 %s원, 매도 기준선 %s원(최고가 대비 -%.1f%%) - 지금 익절할지 트레일링으로 보유를 이어갈지 검토",
-				set.TrailingActivationPct, rate*100, fmtNum(pos.HighPrice), fmtNum(trigger), set.TrailingDropPct)}, note
+		qty := trailingReviewQty(pos, set)
+		// 보유를 이어가도 기준선이 지키는 최소 수익률. 검토 프롬프트가 하락 위험이 제한돼 있음을 알게 합니다.
+		floor := fmt.Sprintf("매도 기준선 %s원(최고가 대비 -%.1f%%, 확보 수익률 %+.2f%%)",
+			fmtNum(trigger), set.TrailingDropPct, (trigger/pos.EntryPrice-1)*100)
+		head := fmt.Sprintf("트레일링 활성화선 %+.1f%% 도달(현재 수익률 %+.2f%%)", set.TrailingActivationPct, rate*100)
+		if pos.ReviewCount > 0 {
+			head = fmt.Sprintf("추가 상승 재검토 %d회차: 활성화 후에도 상승이 이어져 현재 수익률 %+.2f%%", pos.ReviewCount, rate*100)
+		}
+		return exitDecision{Reason: trailingActivationReason, Qty: qty,
+			Detail: fmt.Sprintf("%s, 최고가 %s원, %s - 지금 익절할지 트레일링으로 보유를 이어갈지 검토(%s)",
+				head, fmtNum(pos.HighPrice), floor, trailingPortionNote(pos, qty, set))}, note
 	}
 	return exitDecision{}, note
 }

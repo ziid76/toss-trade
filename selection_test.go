@@ -126,15 +126,19 @@ func TestAfterPartial(t *testing.T) {
 		t.Fatal(rows)
 	}
 	f := rows[1].Follow
-	if f.observe(f.At+299, 99) || f.observe(f.At+420, 99) {
-		t.Fatal("out of window")
+	// 관측 시점 밖의 시세는 시점별 가격을 채우지 않고 최고·최저가만 갱신합니다.
+	if !f.observe(f.At+299, 99) || f.observe(f.At+420, 99) || f.Prices != [4]float64{} || f.Low != 99 || f.High != 99 {
+		t.Fatal("out of window", f)
 	}
 	for i, d := range horizons {
-		if !f.observe(f.At+d, 101+float64(i)) || f.observe(f.At+d+1, 102) {
+		if !f.observe(f.At+d, 101+float64(i)) || f.observe(f.At+d+1, 100) {
 			t.Fatal("first only")
 		}
 	}
-	if f.Prices != [3]float64{101, 102, 103} {
+	if f.Prices != [4]float64{101, 102, 103, 104} || f.High != 104 || f.Low != 99 {
 		t.Fatal(f)
+	}
+	if f.observe(f.At+followWindow, 200) || f.High != 104 {
+		t.Fatal("after window", f)
 	}
 }

@@ -153,13 +153,20 @@ func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opi
 		"return_pct":    pctString(ps.Price/ps.EntryPrice - 1),
 		"from_high_pct": pctString(ps.Price/math.Max(ps.HighPrice, ps.Price) - 1),
 	}
-	if ps.Reason == periodicReason || ps.Reason == shadowReason {
+	if ps.Reason == periodicReason || ps.Reason == shadowReason || ps.Reason == trailingActivationReason {
 		values["holding_context"] = ps.Detail
 	}
 	if ps.Indicators != nil {
 		ratios := map[string]string{}
 		ps.Indicators.addRatios(ratios)
 		values["indicators"] = ratios
+		// 지표는 직전 완성 분봉 기준이라 급변 직후에는 현재가와 어긋납니다(trailing_split.go).
+		if gap, ok := barGap(ps.Indicators, ps.Price); ok {
+			values["price_vs_bar_close_pct"] = pctString(gap)
+		}
+		if note := staleBarNote(ps.Indicators, ps.Price); note != "" {
+			values["indicator_note"] = note
+		}
 	}
 	input, err := json.Marshal(values)
 	if err != nil {
@@ -170,6 +177,9 @@ func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opi
 		"model": c.Model, "store": false, "max_output_tokens": 400,
 		"instructions": "보유 종목 매도 신호 검토. 수익률·최고가 대비 하락폭·매도 사유를 평가하라. 모든 수치는 표기된 % 단위 그대로다. 예를 들어 +2.92%는 2.92%이며 29.2%가 아니다. 사유가 트레일링 활성화 익절 검토이면 지금 익절할지 트레일링으로 추가 상승을 노릴지 판단하라. 이익 보호가 우선이면 sell, 추가 상승 근거가 충분하면 hold, 근거 부족이면 abstain. 누락값은 추측하지 않는다. 이유는 한국어 한 문장.",
 		"input":        string(input), "text": map[string]any{"format": map[string]any{"name": "sell_review", "type": "json_schema", "strict": true, "schema": schema}},
+	}
+	if ps.Reason == trailingActivationReason {
+		payload["instructions"] = trailingReviewInstructions
 	}
 	if ps.Reason == periodicReason {
 		payload["instructions"] = "정기 보유 검토. 보유 시간, 현재 수익률, 고점 대비 하락, 단기 방향과 고저폭으로 손실 확대 위험과 자금이 묶이는 비용을 평가한다. 흐름 악화로 청산 근거가 충분하면 sell, 상승 지속 또는 비용 대비 보유가 유리하면 hold, 근거 부족은 abstain. 시간만으로 매도하지 말고 대체 기회나 거래 비용을 추측하지 않는다. 수치는 표시된 % 그대로 해석한다. 이유는 한국어 한 문장."
@@ -230,6 +240,10 @@ func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opi
 	result.Reason = truncateRunes(result.Reason, 250)
 	return result, out.Usage
 }
+
+// 트레일링 익절 검토 지침. 기준선이 이미 이익을 지키고 있어 보유가 기본이며,
+// '이익 확정'이나 '추가 상승 근거 부족'만으로는 매도하지 않게 합니다(2026-12-22 마크로젠).
+const trailingReviewInstructions = "트레일링 익절 검토. 기본은 hold다. holding_context의 매도 기준선이 이미 최소 이익(확보 수익률)을 지키고 있어 보유를 이어가도 하락 위험은 제한되고, 기준선에 닿으면 자동 매도된다. sell은 고점 대비 의미 있는 되밀림, 거래량을 동반한 반락, 시장 지수 급락 같은 구체적 반전 근거가 둘 이상 확인될 때만 판단한다. '이익 확정이 낫다'나 '추가 상승 근거 부족'은 sell 근거가 아니며 그럴 때는 hold다. indicator_note가 있으면 지표는 급변 이전 분봉 기준이므로 그 지표의 약세나 낮은 거래량을 반전 근거로 쓰지 않는다. sell이면 holding_context에 적힌 수량만 매도되고 나머지는 기준선으로 계속 따라간다. 판단이 어려우면 abstain. 모든 수치는 표기된 % 단위 그대로다. 이유는 한국어 한 문장."
 
 // 매도 신호에 대해 GPT 모델들의 1차 판단을 시작합니다. 호출자는 store.mu 보유.
 // GPT 설정이 꺼져 있거나 키가 없으면 아무것도 하지 않으며, Muse 판단만으로 진행됩니다.
@@ -320,7 +334,7 @@ func (s *store) sellOpinions(id string) []map[string]any {
 // 기계적 매도(판단 대기 없음)인지 여부. 손절·강제 청산은 Muse 검토를 기다리지 않습니다.
 func mechanicalSellReason(reason string) bool {
 	switch reason {
-	case "손절", "본전 손절", "수동 강제 청산", "전일 포지션 청산", "장 마감 전 강제 청산", lossLimitReason:
+	case "손절", "본전 손절", "수동 강제 청산", "전일 포지션 청산", "장 마감 전 강제 청산", lossLimitReason, trailingRestReason:
 		return true
 	}
 	return false
@@ -449,6 +463,10 @@ func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, re
 	// Muse 보유 판단 후에는 새 고점을 찍거나 억제 기한이 지날 때까지 재신호하지 않습니다.
 	// 활성화 검토 신호는 억제 대상이 아닙니다(검토 자체가 한 번뿐입니다).
 	if reason != trailingActivationReason && pos.SellHoldUntil > nowUnix && pos.HighPrice <= pos.SellHoldHigh {
+		return false
+	}
+	// 급등·급락 직후에는 지표가 그 움직임을 담은 분봉으로 갱신될 때까지 익절 검토를 미룹니다.
+	if reason == trailingActivationReason && e.awaitFreshBar(pos, price, nowUnix) {
 		return false
 	}
 	// 새 매도 신호: 기록 + GPT 호출 후 Muse 검토를 기다립니다.

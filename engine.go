@@ -172,7 +172,9 @@ func (e *engine) finalizeBuy(st *State, symbol, mode, orderID string, filledQty 
 			Mode:       mode,
 			BuyOrderID: orderID,
 			BuyFee:     fee,
+			StopPct:    st.StopPlan[symbol],
 		}
+		delete(st.StopPlan, symbol)
 		// 가장 최근의 같은 종목 매수 시그널과 연결해 성과 금액을 남깁니다.
 		signals := e.store.loadSignals()
 		for i := len(signals) - 1; i >= 0; i-- {
@@ -316,6 +318,12 @@ func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64,
 	if strings.HasPrefix(reason, "부분 익절") {
 		pos.PartialSold = true
 		pos.StopPrice = pos.EntryPrice
+	}
+	// 트레일링 익절 검토의 분할 매도가 체결되면 잔여분은 기계적 트레일링으로 넘어갑니다(trailing_split.go).
+	if strings.HasPrefix(reason, trailingActivationReason) && filledQty < pos.Qty {
+		pos.PartialSold = true
+		pos.TrailingReviewDone = true
+		e.log(fmt.Sprintf("트레일링 분할 익절: %s 잔여 %d주는 모델 검토 없이 기준선으로 따라갑니다", e.label(pos.Symbol), pos.Qty-filledQty))
 	}
 	e.closeOpenTrades(pos.Symbol, reason, filledQty, avgPrice, commission, tax)
 	e.log(fmt.Sprintf("매도 체결(%s): %s %d주 @ %s원, 실현손익 %s원, 오늘 누적 %s원",
@@ -578,6 +586,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		st.Snapshots = map[string][][2]float64{}
 		st.TradesToday = 0
 		st.StopLossCount = nil
+		st.StopPlan = nil
 		st.Entered = nil
 		st.RealizedToday = 0
 		st.LastBlock = ""
@@ -1147,6 +1156,23 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 				e.store.saveState(st)
 				return "승인 후 지수 재검증 보류"
 			}
+			// 진입 직전 거래량 확인과 변동성 연동 손절 폭 결정(protect.go). 지표가 없으면 건너뜁니다.
+			q := e.store.latestIndicators(pd.Symbol, time.Now().Unix())
+			if rv, low := lowRelVolume(set, q); low {
+				e.blockLog(st, fmt.Sprintf("진입 보류: %s 최근 5분 거래량이 평소의 %.2f배로 하한 %.2g배에 못 미칩니다", e.label(pd.Symbol), rv, set.minRelVolume()))
+				st.Cooldown[pd.Symbol] = nowUnix + 600
+				e.store.saveState(st)
+				return "거래량 부족으로 진입 보류"
+			}
+			delete(st.StopPlan, pd.Symbol)
+			if w := set.atrStopPct(q); w > 0 {
+				if st.StopPlan == nil {
+					st.StopPlan = map[string]float64{}
+				}
+				st.StopPlan[pd.Symbol] = w
+				e.log(fmt.Sprintf("변동성 연동 손절: %s 1분 ATR %.2f%% × %.2g → 손절 폭 %.2f%% (범위 %.2g%%~%.2g%%)",
+					e.label(pd.Symbol), q.Values["atr_pct"], set.StopAtrMult, w, set.stopLossMinPct(), -set.stopLossRate()*100))
+			}
 			e.log(fmt.Sprintf("승인 신호 재검증 통과: %s 현재가 %s원", e.label(pd.Symbol), fmtNum(price)))
 			result := e.executeEntry(cfg, st, set, accountSeq, universe, pd.Symbol, price, mode, nowUnix)
 			if st.Pending != nil {
@@ -1317,7 +1343,7 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	if len(st.positions()) >= maxPositions {
 		return "동시 보유 상한 도달"
 	}
-	remainingBudget := entryBudget(set, st)
+	remainingBudget := entryBudgetFor(set, st, st.StopPlan[symbol])
 	// 시장가 체결가가 신호 가격보다 높아져도 한도를 넘지 않도록 0.5% 버퍼를 둡니다.
 	qty := int64(math.Floor(remainingBudget * 0.995 / price))
 	if qty < 1 {

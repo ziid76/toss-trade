@@ -19,6 +19,10 @@ func (t TradingSettings) reviewMinutes() int {
 
 func periodicEnabled(t TradingSettings, p *Position, now time.Time) bool {
 	hm := now.Format("15:04")
+	// 트레일링 분할 익절 뒤 잔여분은 모델 검토 없이 기준선으로만 따라갑니다(trailing_split.go).
+	if p != nil && p.PartialSold && p.TrailingActive && normalizeSellMode(t.SellMode) == sellModeTrailing {
+		return false
+	}
 	return p != nil && t.RequireMuse && t.reviewMinutes() > 0 && p.Mode == t.Mode && (t.Mode == "paper" || t.Mode == "live" && t.PeriodicLive) && p.EntryTime > 0 && p.Date == now.Format("2006-01-02") && hm >= "09:00" && hm < forceCloseTime
 }
 

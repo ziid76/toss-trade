@@ -91,6 +91,16 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		sessionToken = cookie.Value
 	}
 	loggedIn := adminSessions.valid(sessionToken)
+	if r.Method == "GET" && r.URL.Query().Get("format") == "morning" {
+		if !loggedIn {
+			writeError(w, 401, "관리자 로그인이 필요합니다.")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(s.store.morningSummary(time.Now(), "")))
+		return
+	}
 	if r.URL.Query().Get("format") == "billing" {
 		if !loggedIn {
 			writeError(w, 401, "관리자 로그인이 필요합니다.")
@@ -250,6 +260,13 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				IndexRecoveryPP:       pct("index_recovery_pp"),
 				EntryStart:            strings.TrimSpace(form.Get("entry_start")),
 				EntryEnd:              strings.TrimSpace(form.Get("entry_end")),
+				ProfitProtectPct:      floatPtr(pct("profit_protect_pct")),
+				StopAtrMult:           pct("stop_atr_mult"),
+				StopLossMinPct:        pct("stop_loss_min_pct"),
+				MinRelVolume:          floatPtr(pct("min_rel_volume")),
+				TrailingRecheckPct:    floatPtr(pct("trailing_recheck_pct")),
+				TrailingPartialPct:    floatPtr(pct("trailing_partial_pct")),
+				TrailingRestDropPct:   pct("trailing_rest_drop_pct"),
 			})
 			cfg.TradingSet = true
 			if s.store.saveConfig(cfg) == nil {
@@ -537,6 +554,7 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 .log-badge.log-sell{background:var(--neg-soft);color:var(--neg)}
 .log-badge.log-pos{background:var(--pos-soft);color:var(--pos)}
 .log-badge.log-warn{background:var(--warn-soft);color:var(--warn)}
+` + morningCSS + `
 </style>
 </head>
 <body>
@@ -635,6 +653,21 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
 			b.WriteString(`<div class="msg">엔진 실행 결과: ` + h(engineResult) + `</div>`)
 		}
 
+		b.WriteString(`<div id="morningAdmin">` + s.store.morningSummary(time.Now(), "") + `</div>
+<script>
+let lastMorningHTML='';
+setInterval(async function(){
+ const box=document.getElementById('morningAdmin');
+ if(document.hidden || box.querySelector('details[open]'))return;
+ try{
+ const res=await fetch('?format=morning',{cache:'no-store'});
+ if(res.ok && !res.redirected){
+ const html=await res.text();
+ if(!box.querySelector('details[open]') && html!==lastMorningHTML){box.innerHTML=html;lastMorningHTML=html;}
+ }
+ }catch(e){console.error(e)}
+},30000);
+</script>`)
 		lastRun := "없음"
 		if st.LastRun > 0 {
 			lastRun = time.Unix(st.LastRun, 0).In(kst).Format("2006-01-02 15:04:05")
@@ -857,6 +890,27 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
       </div>
       <p class="card-sub">손절선은 진입가 대비 하락률입니다. 손절 금액을 입력하면 한 종목의 평가손실이 그 금액에 닿을 때도 손절하며, 둘 중 먼저 닿는 쪽이 적용됩니다(금액 기준 손절선은 최소 0.2%). 손절선을 넓히면 자동 계산되는 종목당 투입 상한이 줄어듭니다. 이미 보유 중인 포지션에도 저장 즉시 새 기준이 적용됩니다. 트레일링 활성화선과 부분 익절선은 아래 매도 방식에서 따로 정합니다.</p>
 
+      <label class="field">손절 타이밍 보완</label>
+      <div class="form-grid">
+        <div>
+          <label class="field">수익 보호 시작 (%, 기본 1 · 0=끄기)</label>
+          <input type="text" class="num" name="profit_protect_pct" value="` + fnum(set.profitProtectRate()*100) + `">
+        </div>
+        <div>
+          <label class="field">변동성 연동 손절 ATR 배수 (0=끄기 · 1~10, 권장 3)</label>
+          <input type="text" class="num" name="stop_atr_mult" value="` + fnum(set.StopAtrMult) + `">
+        </div>
+        <div>
+          <label class="field">변동성 연동 손절 최소 폭 (%, 기본 0.8)</label>
+          <input type="text" class="num" name="stop_loss_min_pct" value="` + fnum(set.stopLossMinPct()) + `">
+        </div>
+        <div>
+          <label class="field">진입 직전 거래량 하한 (배, 기본 1 · 0=끄기)</label>
+          <input type="text" class="num" name="min_rel_volume" value="` + fnum(set.minRelVolume()) + `">
+        </div>
+      </div>
+      <p class="card-sub"><b>수익 보호</b>: 진입 후 이 수익률까지 오른 포지션은 손절선을 본전(진입가 + 왕복 비용 약 0.33%)으로 올립니다. 그 뒤 본전선으로 되돌아오면 "본전 손절"로 바로 매도합니다. <b>변동성 연동 손절</b>: 배수를 넣으면 손절 폭을 승인 시점의 1분봉 ATR(14) × 배수로 종목마다 정합니다. 최소 폭과 위의 손절선(%) 사이로 제한되며(손절선이 최대 폭), 폭이 넓은 종목은 그만큼 수량을 줄여 손절 한 번의 손실 금액을 비슷하게 맞춥니다. 진입 때 정한 폭은 그 포지션에 유지됩니다. <b>거래량 하한</b>: 승인된 신호라도 최근 5분 거래량이 직전 5거래일 같은 시각 평균의 이 배수보다 적으면 진입하지 않습니다. ATR·거래량 지표를 받지 못한 경우와 기계적 진입에는 두 규칙이 적용되지 않습니다. 손절 뒤 가격 흐름은 성과 화면의 "매도 · 보유 사후 평가"와 조회 API의 stopLossFollowUp에서 확인합니다.</p>
+
       <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
         AI 판단 없이 기계적 진입 (주도 모델을 사용하려면 체크 해제)</label>
 
@@ -891,7 +945,21 @@ pre.logbox{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:
           <label class="field">트레일링 추적 폭 (%, 기본 1)</label>
           <input type="text" class="num" name="trailing_drop_pct" value="` + strconv.FormatFloat(set.TrailingDropPct, 'f', -1, 64) + `">
         </div>
+        <div>
+          <label class="field">트레일링 추가 상승 재검토 간격 (%p, 기본 2 · 0=끄기)</label>
+          <input type="text" class="num" name="trailing_recheck_pct" value="` + fnum(set.trailingRecheckRate()*100) + `">
+        </div>
+        <div>
+          <label class="field">트레일링 검토 매도 비율 (%, 기본 50 · 0=전량)</label>
+          <input type="text" class="num" name="trailing_partial_pct" value="` + fnum(set.trailingPartialPct()) + `">
+        </div>
+        <div>
+          <label class="field">분할 후 잔여분 추적 폭 (%, 기본 1.5)</label>
+          <input type="text" class="num" name="trailing_rest_drop_pct" value="` + fnum(set.trailingRestDropPct()) + `">
+        </div>
       </div>
+      <p class="card-sub">트레일링 익절 검토는 활성화 때 한 번 열리고, 그 뒤에는 직전 검토 때 수익률보다 위 간격만큼 더 오를 때마다 다시 열립니다(예: +2.2% 검토 후 +4.2%, +6.2%…). 재검토에서 보유를 택하면 트레일링을 이어가고, 매도를 택하면 그 시점에 익절합니다. 재검토 중에도 기준선(최고가 대비 하락 폭)과 손절선은 그대로 동작합니다. 내부 GPT 사용 시 재검토마다 호출 비용이 발생합니다.</p>
+      <p class="card-sub">트레일링 익절 검토에서 매도 판단이 나오면 위 비율만큼만 팔고(1주 보유는 전량), 나머지는 모델 검토 없이 잔여분 추적 폭(최고가 대비 하락, 본전 아래로는 내려가지 않음)에 닿을 때 자동 매도합니다. 검토 모델은 보유를 기본으로 하고 구체적 반전 근거가 있을 때만 매도하며, 급등·급락 직후 지표가 현재가보다 늦으면 다음 분봉이 완성될 때까지(최대 2분 30초) 검토를 미룹니다.</p>
 
       <label class="field">진입 규칙</label>
       <ul class="list-clean">

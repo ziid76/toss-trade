@@ -628,6 +628,16 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 			"museReviewed": action != "",
 			"gptOpinions":  s.store.sellOpinions(ps.ID),
 		}
+		// 신호 시점 지표가 현재가보다 늦었는지와 트레일링 검토 기준(trailing_split.go).
+		if gap, ok := barGap(ps.Indicators, ps.Price); ok {
+			item["priceVsBarClosePct"] = gap * 100
+		}
+		if note := staleBarNote(ps.Indicators, ps.Price); note != "" {
+			item["indicatorNote"] = note
+		}
+		if ps.Reason == trailingActivationReason {
+			item["reviewGuide"] = trailingReviewInstructions
+		}
 		pendingSells = append(pendingSells, item)
 		if pendingSell == nil || pendingSell.(map[string]interface{})["museReviewed"] == true && action == "" {
 			pendingSell = item

@@ -102,10 +102,10 @@ func (s *store) performancePanel() string {
 		}
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].f.At > rows[j].f.At })
-	b.WriteString(`</section><section class="card ai"><h2 class="card-title">매도 · 보유 사후 평가</h2><p class="card-sub">매도는 체결가, 보유는 결정 직후 관측가 대비 등락입니다. 매도 후 하락과 보유 후 상승을 유리하게 표시합니다. 각 시점부터 2분 내 첫 유효 시세를 사용하며 결측은 — 로 표시합니다. 수수료·세금 제외.</p><div style="overflow:auto"><table><thead><tr><th>구분</th><th>5분</th><th>15분</th><th>30분</th></tr></thead><tbody>`)
+	b.WriteString(`</section><section class="card ai"><h2 class="card-title">매도 · 보유 사후 평가</h2><p class="card-sub">매도는 체결가, 보유는 결정 직후 관측가 대비 등락입니다. 매도 후 하락과 보유 후 상승을 유리하게 표시합니다. 각 시점부터 2분 내 첫 유효 시세를 사용하며 결측은 — 로 표시합니다. 이후 최고·최저는 매도 뒤 60분(당일 장중) 동안 관측한 값입니다. 수수료·세금 제외.</p><div style="overflow:auto"><table><thead><tr><th>구분</th><th>5분</th><th>15분</th><th>30분</th><th>60분</th></tr></thead><tbody>`)
 	for _, mode := range []string{"paper", "live"} {
 		for _, sold := range []bool{true, false} {
-			var tt [3]totals
+			var tt [4]totals
 			for _, r := range rows {
 				if r.mode != mode || r.sold != sold || !positive(r.f.Base) {
 					continue
@@ -127,7 +127,7 @@ func (s *store) performancePanel() string {
 			b.WriteString("</tr>")
 		}
 	}
-	b.WriteString(`</tbody></table><details open><summary>최근 30건 상세</summary><table><thead><tr><th>기준 시각</th><th>종목</th><th>판단</th><th>기준가</th><th>5분</th><th>15분</th><th>30분</th></tr></thead><tbody>`)
+	b.WriteString(`</tbody></table><details open><summary>최근 30건 상세</summary><table><thead><tr><th>기준 시각</th><th>종목</th><th>판단</th><th>기준가</th><th>5분</th><th>15분</th><th>30분</th><th>60분</th><th>이후 최고 / 최저</th></tr></thead><tbody>`)
 	for _, r := range rows[:min(30, len(rows))] {
 		f := r.f
 		base := "—"
@@ -149,6 +149,11 @@ func (s *store) performancePanel() string {
 				}
 			}
 			fmt.Fprintf(&b, `<td style="color:%s">%s</td>`, color, pctString(v))
+		}
+		if positive(f.Base) && positive(f.High) && positive(f.Low) {
+			fmt.Fprintf(&b, "<td>%s / %s</td>", pctString(f.High/f.Base-1), pctString(f.Low/f.Base-1))
+		} else {
+			b.WriteString("<td>—</td>")
 		}
 		b.WriteString("</tr>")
 	}
