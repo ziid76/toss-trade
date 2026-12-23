@@ -324,6 +324,7 @@ func rulesJSON(set TradingSettings) map[string]any {
 		"avg30DeviationCapPct": set.avg30DeviationCap() * 100, "approvalDriftPct": set.approvalDrift() * 100,
 		"indexCrashPct": set.indexCrashRate(), "indexRecoveryPP": set.indexRecoveryMin(),
 		"allowSameDayReentry": set.AllowSameDayReentry, "shadowReviewEnabled": !set.DisableShadowReview,
+		"breakEvenFloorPct": -beLossPct(set), "breakEvenMaxMinutes": beMinutes(set), "breakEvenApply": set.BEApply, "breakEvenPolicy": set.BEPolicy,
 		"stopLossCooldownMin": set.stopLossCooldownMin(), "stopLossReentryLimit": set.stopLossReentryLimit(),
 		"roundTripCostPct": roundTripCostRate * 100,
 		"profitProtectPct": set.profitProtectRate() * 100, "stopAtrMult": set.StopAtrMult, "stopLossMinPct": set.stopLossMinPct(), "minRelVolume": set.minRelVolume(), "trailingRecheckPct": set.trailingRecheckRate() * 100,
@@ -344,6 +345,9 @@ func (s *server) llmStatus() map[string]any {
 		row := map[string]any{"symbol": p.Symbol, "name": names[p.Symbol], "qty": p.Qty, "entryPrice": p.EntryPrice,
 			"entryTime": unixText(p.EntryTime), "mode": p.Mode, "invested": p.EntryPrice * float64(p.Qty),
 			"highPrice": p.HighPrice, "stopLossPct": set.stopRateFor(p) * 100, "trailingActive": p.TrailingActive, "partialSold": p.PartialSold, "protected": p.Protected, "stopPrice": p.StopPrice}
+		if b := p.BEHold; b != nil {
+			row["breakEvenObservation"] = map[string]any{"until": unixText(b.Until), "floor": b.Floor, "model": b.Model}
+		}
 		for _, v := range d.Positions {
 			if v.Symbol == p.Symbol && v.HasLivePrice {
 				row["currentPrice"], row["unrealizedPnL"], row["unrealizedRatePct"] = v.CurrentPrice, v.UnrealizedPnL, v.UnrealizedRate
@@ -440,6 +444,9 @@ func (s *server) llmSignals(from, to string) []map[string]any {
 			row["strictFilter"], row["strictNote"] = sig.Strict, sig.StrictNote
 		} else {
 			row["entrySignalId"] = sig.EntryID
+			if sig.BE != nil {
+				row["breakEven"] = sig.BE
+			}
 		}
 		if sig.HasResult {
 			row["resultPnL"] = sig.ResultPnL
@@ -588,6 +595,7 @@ func (s *server) llmPerformance(days int, mode string) map[string]any {
 		}
 	}
 	out["shadowReview"] = shadow
+	out["breakEvenShadow"] = compareBE(s.store.loadSignals(), from, now.Format("2006-01-02"), mode)
 	out["stopLossFollowUp"] = stopLossFollowUp(closed)
 	if grossLoss > 0 {
 		out["profitFactor"] = grossWin / grossLoss

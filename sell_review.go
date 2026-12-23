@@ -4,7 +4,7 @@ package main
 //
 // 흐름: 매도 신호(트레일링 활성화 익절 검토·트레일링·익절·부분 익절) 발생 → GPT 모델들이 추가 보유/매도를
 // 1차 판단 → Muse(주모델)가 5분 점검에서 검토해 sell/hold 결정 → 그 결과대로 매도.
-// 손절·본전 손절·15:15 강제 청산·전일 청산은 판단 대기를 거치지 않고 기계적으로
+// 본전 손절은 GPT 연장 설정을 따릅니다. 일반 손절·15:15 강제 청산·전일 청산은 판단 대기를 거치지 않고 기계적으로
 // 실행되며, GPT 판단은 기록용으로만 병행 호출됩니다.
 // GPT 호출이 실패·지연돼도 Muse 판단 경로와 기계적 안전 규칙은 막히지 않습니다.
 
@@ -153,7 +153,7 @@ func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opi
 		"return_pct":    pctString(ps.Price/ps.EntryPrice - 1),
 		"from_high_pct": pctString(ps.Price/math.Max(ps.HighPrice, ps.Price) - 1),
 	}
-	if ps.Reason == periodicReason || ps.Reason == shadowReason || ps.Reason == trailingActivationReason {
+	if ps.Reason == beReason || ps.Reason == periodicReason || ps.Reason == shadowReason || ps.Reason == trailingActivationReason {
 		values["holding_context"] = ps.Detail
 	}
 	if ps.Indicators != nil {
@@ -183,6 +183,9 @@ func requestSellOpinion(client *http.Client, c gptSettings, ps PendingSell) (opi
 	}
 	if ps.Reason == periodicReason {
 		payload["instructions"] = "정기 보유 검토. 보유 시간, 현재 수익률, 고점 대비 하락, 단기 방향과 고저폭으로 손실 확대 위험과 자금이 묶이는 비용을 평가한다. 흐름 악화로 청산 근거가 충분하면 sell, 상승 지속 또는 비용 대비 보유가 유리하면 hold, 근거 부족은 abstain. 시간만으로 매도하지 말고 대체 기회나 거래 비용을 추측하지 않는다. 수치는 표시된 % 그대로 해석한다. 이유는 한국어 한 문장."
+	}
+	if ps.Reason == beReason {
+		payload["instructions"] = "본전 손절의 추가 관찰 여부를 판단하세요. 단기 반등 근거가 충분할 때만 hold, 즉시 청산은 sell, 불확실하면 abstain입니다. 제공된 현재 수익률과 하한, 남은 시간을 고려하고 누락된 수치는 추측하지 마세요. 이유는 한국어 한 문장으로 작성하세요."
 	}
 	if ps.Reason == shadowReason {
 		payload["instructions"] = "수익 보호 모의 검토. 기본 hold. 일시적 눌림은 보유하고 단기 상승 근거가 여러 지표에서 무너지고 비용 차감 후 이익 보호가 유리할 때만 sell. 추가 관찰은 abstain. 누락된 정보는 추측하지 말고 이유는 한국어 한 문장."
@@ -247,7 +250,8 @@ const trailingReviewInstructions = "트레일링 익절 검토. 기본은 hold�
 
 // 매도 신호에 대해 GPT 모델들의 1차 판단을 시작합니다. 호출자는 store.mu 보유.
 // GPT 설정이 꺼져 있거나 키가 없으면 아무것도 하지 않으며, Muse 판단만으로 진행됩니다.
-func (s *store) startSellReview(ps PendingSell) {
+func (s *store) startSellReview(ps PendingSell) { s.startExitReview(ps, nil) }
+func (s *store) startExitReview(ps PendingSell, trial *beTrial) {
 	c := s.gptSettings()
 	if c.Key == "" {
 		return
@@ -280,7 +284,25 @@ func (s *store) startSellReview(ps PendingSell) {
 	for _, id := range models {
 		request := c
 		request.Model = id
+		if trial != nil && trial.Applied && id == trial.Model {
+			continue
+		}
 		go s.runSellReview(gptHTTP, request, ps)
+	}
+	if trial != nil && trial.Applied {
+		// This call already holds store.mu. Do not wait for a goroutine taking it.
+		remaining := time.Until(time.Unix(trial.Start, 0).Add(beTimeout))
+		if remaining <= 0 {
+			s.saveExitReview(c, ps, opinion{"error", "본전 손절 응답 기한 초과"}, nil, s.stamp(c.Model, ps.Symbol))
+			return
+		}
+		client := &http.Client{Transport: gptHTTP.Transport, CheckRedirect: gptHTTP.CheckRedirect, Timeout: min(beTimeout, remaining)}
+		result, usage := requestSellOpinion(client, c, ps)
+		stamp := s.stamp(c.Model, ps.Symbol)
+		if stamp.at > trial.Start+int64(beTimeout/time.Second) {
+			result = opinion{"error", "본전 손절 응답 기한 초과"}
+		}
+		s.saveExitReview(c, ps, result, usage, stamp)
 	}
 }
 
@@ -289,6 +311,9 @@ func (s *store) runSellReview(client *http.Client, c gptSettings, ps PendingSell
 	stamp := s.stamp(c.Model, ps.Symbol)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.saveExitReview(c, ps, result, usage, stamp)
+}
+func (s *store) saveExitReview(c gptSettings, ps PendingSell, result opinion, usage *tokenUsage, stamp judgmentStamp) {
 	rows := s.comparisons()
 	row := rows.find(ps.ID)
 	if row == nil || row.Revision != c.Revision {
@@ -342,11 +367,14 @@ func mechanicalSellReason(reason string) bool {
 
 // 매도 신호를 기록하고 GPT 1차 판단을 시작합니다(중복 방지).
 func (e *engine) recordSellSignal(st *State, pos *Position, price float64, qty int64, reason, detail, finalDecision string, nowUnix int64) string {
+	return e.recordExit(st, pos, price, qty, reason, detail, finalDecision, nowUnix, nil)
+}
+func (e *engine) recordExit(st *State, pos *Position, price float64, qty int64, reason, detail, finalDecision string, nowUnix int64, trial *beTrial) string {
 	today := time.Unix(nowUnix, 0).In(kst).Format("2006-01-02")
 	id := "sell" + time.Unix(nowUnix, 0).In(kst).Format("060102150405") + randomHex(3)
 	metrics := e.store.latestIndicators(pos.Symbol, time.Now().Unix())
 	names := e.store.candidateNames()
-	e.recordSignal(&SignalRecord{
+	e.recordSignal(&SignalRecord{BE: trial,
 		Reason:     strings.TrimSpace(reason + " " + detail),
 		Indicators: metrics, EntryID: pos.SignalID, Mode: pos.Mode,
 		ID: id, Date: today, Symbol: pos.Symbol, Name: names[pos.Symbol],
@@ -360,7 +388,12 @@ func (e *engine) recordSellSignal(st *State, pos *Position, price float64, qty i
 		Reason: reason, Detail: detail, Mode: pos.Mode,
 		CreatedAt: nowUnix, ExpiresAt: nowUnix + sellReviewWaitSeconds,
 	}
-	e.store.startSellReview(ps)
+	if trial != nil {
+		ps.Detail += fmt.Sprintf(" · 관찰 하한 %.2f원, 최대 %d초", trial.Floor, trial.Until-trial.Start)
+	}
+	if reason != beReason || pos.BEHold == nil {
+		e.store.startExitReview(ps, trial)
+	}
 	e.log(fmt.Sprintf("매도 신호: %s %s %d주 @ %s원 (진입가 %s원, 최고가 %s원)",
 		reason, e.label(pos.Symbol), qty, fmtNum(price), fmtNum(pos.EntryPrice), fmtNum(pos.HighPrice)))
 	return id
@@ -370,6 +403,9 @@ func (e *engine) recordSellSignal(st *State, pos *Position, price float64, qty i
 // 내부 GPT 모드에서도 기한 내 유효한 매도 판단이 없으면 익절·부분 익절·트레일링 매도는
 // 기계적으로 실행합니다(정기 보유 검토는 periodic.go에서 보유 유지).
 func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, reason, detail string, set TradingSettings, nowUnix int64) bool {
+	return e.gateExit(st, pos, price, qty, reason, detail, set, nowUnix, nil)
+}
+func (e *engine) gateExit(st *State, pos *Position, price float64, qty int64, reason, detail string, set TradingSettings, nowUnix int64, trial *beTrial) bool {
 	st.focusSell(pos.Symbol)
 	defer st.restoreSell()
 	if ps := st.PendingSell; ps != nil && (mechanicalSellReason(reason) && ps.Reason != reason || !set.RequireMuse || ps.Reason != periodicReason && (ps.Reason != reason || ps.Qty != qty || ps.Mode != "" && ps.Mode != pos.Mode || pos.EntryTime > ps.CreatedAt)) {
@@ -379,9 +415,18 @@ func (e *engine) gateSell(st *State, pos *Position, price float64, qty int64, re
 	// Never reuse a periodic sell/hold for a different exit rule or quantity.
 	e.endPeriodic(st, "superseded")
 	if mechanicalSellReason(reason) {
-		// 손절·강제 청산은 지연 없이 실행하고, GPT 판단은 기록용으로 병행합니다.
+		// 본전 손절 이외의 기계적 청산은 GPT 판단을 절대 기다리지 않는다.
+		if reason != beReason || !set.RequireMuse || pos.BEUsed || trial != nil && (price <= trial.Floor || trial.Qty != qty || trial.Buy != pos.EntryPrice) {
+			trial = nil
+		}
 		if st.PendingSell == nil || st.PendingSell.Symbol != pos.Symbol {
-			id := e.recordSellSignal(st, pos, price, qty, reason, detail, "mechanical", nowUnix)
+			id := e.recordExit(st, pos, price, qty, reason, detail, "mechanical", nowUnix, trial)
+			if trial != nil {
+				pos.BEUsed = true
+				if trial.Applied && e.applyBE(st, pos, trial, id) {
+					return false
+				}
+			}
 			st.PendingSell = &PendingSell{
 				ID: id, Symbol: pos.Symbol, Price: price, EntryPrice: pos.EntryPrice,
 				HighPrice: pos.HighPrice, Qty: qty, Reason: reason, Detail: detail,

@@ -262,6 +262,8 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				SellMode:            form.Get("sell_mode"),
 				AllowSameDayReentry: form.Has("allow_same_day_reentry"),
 				DisableShadowReview: form.Has("disable_shadow_review"),
+				BEApply:             form.Has("be_apply") && (mode == "paper" || mode == "live" && form.Has("confirm_live")),
+				BEPolicy:            form.Get("be_policy"),
 				PeriodicMinutes:     &period, PeriodicLive: form.Has("periodic_live"),
 				PartialTakeProfitPct:  partialPct,
 				TrailingActivationPct: trailActPct,
@@ -762,6 +764,9 @@ setInterval(async function(){
 			b.WriteString(`<div class="sub-title">보유 종목 (투입 합계 ` + fmtNum(st.investedAmount()) + `원)</div><ul class="list-clean">`)
 			for _, p := range pos {
 				extra := ""
+				if b := p.BEHold; b != nil {
+					extra += fmt.Sprintf(", 본전 손절 관찰 · 하한 %.2f원 · %s까지", b.Floor, unixText(b.Until))
+				}
 				if p.PartialSold {
 					extra += ", 부분 익절 완료(본전 손절 " + fmtNum(p.StopPrice) + "원)"
 				}
@@ -940,14 +945,25 @@ setInterval(async function(){
 
 
       </div>
-      <p class="card-sub"><b>수익 보호</b>: 진입 후 이 수익률까지 오른 포지션은 손절선을 본전(진입가 + 왕복 비용 약 0.33%)으로 올립니다. 그 뒤 본전선으로 되돌아오면 "본전 손절"로 바로 매도합니다. <b>변동성 연동 손절</b>: 배수를 넣으면 손절 폭을 승인 시점의 1분봉 ATR(14) × 배수로 종목마다 정합니다. 최소 폭과 위의 손절선(%) 사이로 제한되며(손절선이 최대 폭), 폭이 넓은 종목은 그만큼 수량을 줄여 손절 한 번의 손실 금액을 비슷하게 맞춥니다. 진입 때 정한 폭은 그 포지션에 유지됩니다.  ATR 지표가 없거나 기계적 진입을 사용하면 변동성 연동 손절이 적용되지 않습니다.</p>
+      <p class="card-sub"><b>수익 보호</b>: 진입 후 이 수익률까지 오른 포지션은 손절선을 본전(진입가 + 왕복 비용 약 0.33%)으로 올립니다. 본전선으로 되돌아오면 기본적으로 즉시 매도합니다. 아래에서 GPT 관찰을 따로 설정할 수 있습니다. <b>변동성 연동 손절</b>: 배수를 넣으면 손절 폭을 승인 시점의 1분봉 ATR(14) × 배수로 종목마다 정합니다. 최소 폭과 위의 손절선(%) 사이로 제한되며(손절선이 최대 폭), 폭이 넓은 종목은 그만큼 수량을 줄여 손절 한 번의 손실 금액을 비슷하게 맞춥니다. 진입 때 정한 폭은 그 포지션에 유지됩니다.  ATR 지표가 없거나 기계적 진입을 사용하면 변동성 연동 손절이 적용되지 않습니다.</p>
 
 
 
 
 
 </section><section class="card"><h2 class="card-title">보유 종목 재검토</h2>
-      <label class="check"><input type="checkbox" name="disable_shadow_review"` + checked(set.DisableShadowReview) + `>수익 보호 모의 평가 끄기</label>
+      <h3 class="report-head">본전 손절 관찰</h3>
+<div class="guide"><strong>본전 손절이 발생하면 두 매도 방식의 결과를 비교합니다.</strong>내부 주도 GPT가 본전 손절 신호에 5초 안에 보유로 답한 경우에만 한 번 더 관찰합니다. 일반 손절과 강제 청산은 그대로 적용됩니다. 매수가 대비 하한에 도달한 시세를 확인하거나 관찰 기한이 끝나면 매도를 시도합니다. 기한 종료 시에는 반등했거나 시세가 없어도 실거래 청산을 시도합니다. 급변이나 시세 지연으로 체결가는 하한보다 낮을 수 있습니다.</div>
+<label class="field">가격 하한과 최대 관찰 시간<select name="be_policy">
+<option value="entry">매수가 · 3분</option>
+<option value="30"` + selectedBE(set.BEPolicy, "30") + `>매수가 대비 −0.3% · 5분</option>
+<option value="50"` + selectedBE(set.BEPolicy, "50") + `>매수가 대비 −0.5% · 5분</option>
+</select></label>
+<label class="check"><input type="checkbox" name="be_apply"` + checked(set.BEApply) + `>현재 거래 모드의 매도 주문에도 GPT 보유 연장 적용</label>
+<p class="card-sub">선택하면 실거래에서도 응답을 최대 5초 기다립니다. 매도·유보·무응답이면 연장하지 않습니다. 설정 해제 시에도 비교는 계속합니다.</p>
+<button type="button" class="quick" data-open="shadow">본전 손절 비교 결과 보기</button>
+<h3 class="report-head">별도 수익 보호 평가</h3>
+<label class="check"><input type="checkbox" name="disable_shadow_review"` + checked(set.DisableShadowReview) + `>조기 매도 모의 평가 끄기 (본전 손절 비교와 별도)</label>
       <p class="card-sub">모의 평가는 실제 주문 없이 매도 결과를 비교합니다. GPT 활성 시 조건 충족 건에 추가 호출 비용이 발생합니다. 보유 종목 재검토와 별도로 동작합니다.</p>
       <label class="field">보유 종목 재검토 간격 (분)<input type="text" inputmode="numeric" name="periodic_minutes" value="` + strconv.Itoa(set.reviewMinutes()) + `"></label>
       <label class="check"><input type="checkbox" name="periodic_live"` + checked(set.PeriodicLive) + `>실거래에도 정기 검토 적용 · 주도 모델이 매도를 결정하면 자동 전량 매도</label>

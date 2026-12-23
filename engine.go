@@ -693,6 +693,11 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	for _, p := range st.Rechecks {
 		addSymbol(p.Symbol)
 	}
+	for _, sig := range e.store.loadSignals() {
+		if sig != nil && sig.BE != nil && sig.BE.End == 0 && sig.Date == today {
+			addSymbol(sig.Symbol)
+		}
+	}
 	e.store.trackAfter(now, addSymbol, nil, nil)
 	if hm >= "09:10" && hm <= "09:11" || hm >= "15:15" && hm <= "15:16" {
 		for sym := range e.store.origins(today) {
@@ -722,7 +727,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		e.store.reviewShadow(st, set, prices, times, now)
 	}
 	e.store.markReviews(prices, nowUnix, times)
-	e.updatePendingSignals(prices, today, hm, nowUnix)
+
 	// 강제 청산(수동·전일 포지션·장 마감 전)은 시세가 없어도 시장가로 내야 합니다.
 	// 보유 중에 하루 손실 한도(실현 + 평가손익)에 닿으면 남은 포지션을 모두 정리합니다.
 	// 진입할 때만 한도를 보면, 이미 들고 있는 종목의 손절로 한도를 넘길 수 있습니다.
@@ -744,9 +749,10 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		}
 		return ""
 	}
+	e.trackSignalQuotes(prices, times, today, hm, nowUnix, lossStop || st.ForceClose)
 	forcedDue := false
 	for _, pos := range st.positions() {
-		if pos.Mode != "paper" && !busy[pos.Symbol] && forcedReason(pos) != "" {
+		if pos.Mode != "paper" && !busy[pos.Symbol] && (forcedReason(pos) != "" || pos.BEHold != nil && nowUnix >= pos.BEHold.Until) {
 			forcedDue = true
 		}
 	}
@@ -804,13 +810,32 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 				st.restoreSell()
 			}
 		}
-		for _, pos := range st.positions() {
+		// 일반 손절이나 강제 청산이 필요한 종목은 본전 관찰 응답보다 먼저 처리한다.
+		exitOrder := st.positions()
+		if set.BEApply && len(exitOrder) > 1 {
+			exitOrder = slices.Clone(exitOrder)
+			for i, p := range exitOrder {
+				if busy[p.Symbol] {
+					continue
+				}
+				copyPos := *p
+				d, _ := evaluateExit(&copyPos, prices[p.Symbol], set)
+				if forcedReason(p) != "" || d.Reason == "손절" || d.Reason == trailingRestReason || p.BEHold != nil && p.BEHold.stop(nowUnix, prices[p.Symbol]) != "" {
+					exitOrder[0], exitOrder[i] = exitOrder[i], exitOrder[0]
+					break
+				}
+			}
+		}
+		for _, pos := range exitOrder {
 			if busy[pos.Symbol] {
 				continue // 이 종목은 정리되지 않은 주문이 있어 새 주문을 내지 않습니다.
 			}
 			forced := forcedReason(pos)
 			price, ok := prices[pos.Symbol]
 			if !ok || price <= 0 {
+				if forced == "" && pos.BEHold != nil && nowUnix >= pos.BEHold.Until {
+					forced = beReason
+				}
 				if forced == "" || pos.Mode == "paper" {
 					e.blockLog(st, "보유 종목 현재가를 받지 못해 청산 판단을 보류합니다: "+e.label(pos.Symbol))
 					if pos.Mode != "paper" {
@@ -829,9 +854,18 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			rate := (price - pos.EntryPrice) / pos.EntryPrice
 			reason, detail := forced, ""
 			qty := pos.Qty
+			var trial *beTrial
 			if forced == "" {
 				// 익절/손절은 관리 화면에서 고른 매도 방식대로 판정합니다(sell_mode.go).
 				dec, note := evaluateExit(pos, price, set)
+				fresh := freshRetryQuote(times[pos.Symbol], nowUnix)
+				dec = e.enforceBE(pos, set, dec, price, nowUnix, fresh)
+				if dec.Reason == beReason && fresh && !exitOnly && !pos.BEUsed {
+					trial = newBETrial(pos, set, roles, price, nowUnix)
+					if trial != nil {
+						trial.Applied = set.BEApply
+					}
+				}
 				if note != "" {
 					e.log(note)
 				}
@@ -850,7 +884,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			if exitOnly && !mechanicalSellReason(reason) {
 				continue // 미해결 주문이 있는 동안에는 판단 대기형 매도를 새로 시작하지 않습니다.
 			}
-			if reason != "" && qty > 0 && e.gateSell(st, pos, price, qty, reason, detail, set, nowUnix) {
+			if reason != "" && qty > 0 && e.gateExit(st, pos, price, qty, reason, detail, set, nowUnix, trial) {
 				closePos, closePrice, closeRate, closeReason = pos, price, rate, reason
 				closeQty, closeDetail = qty, detail
 				break
@@ -1506,6 +1540,9 @@ func (e *engine) recordSignal(sig *SignalRecord) {
 
 // 대기 중인 시그널의 이후 가격 변동을 추적해 익절(+2%)/손절(-1.2%)/장마감(EOD) 결과를 기록합니다.
 func (e *engine) updatePendingSignals(prices map[string]float64, today, hm string, nowUnix int64) {
+	e.trackSignalQuotes(prices, nil, today, hm, nowUnix, false)
+}
+func (e *engine) trackSignalQuotes(prices map[string]float64, times map[string]string, today, hm string, nowUnix int64, force bool) {
 	signals := e.store.loadSignals()
 	if len(signals) == 0 {
 		return
@@ -1514,6 +1551,18 @@ func (e *engine) updatePendingSignals(prices map[string]float64, today, hm strin
 	e.store.recordSignalPaths(signals, prices, today, hm, nowUnix)
 	changed := false
 	for _, sig := range signals {
+		if sig == nil {
+			continue
+		}
+		if b := sig.BE; b != nil && b.End == 0 {
+			at := indexTime(map[string]any{"timestamp": times[sig.Symbol]}).Unix()
+			var r *comparison
+			if b.Verdict == "" {
+				r = e.store.comparisons().find(sig.ID)
+			}
+			b.advance(r, sig, nowUnix, prices[sig.Symbol], at, force || hm >= forceCloseTime)
+			changed = true
+		}
 		if sig.Outcome != "PENDING" || sig.SignalPrice <= 0 {
 			continue
 		}

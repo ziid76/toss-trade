@@ -290,6 +290,7 @@ func compareShadow(rows []*TradeRecord, mode string) shadowSummary {
 func (s *store) shadowPanel() string {
 	rows := s.loadTrades()
 	var b strings.Builder
+	b.WriteString(s.bePanel())
 	b.WriteString(`<section class="card ai"><h2 class="card-title">수익 보호 · 모의 재평가</h2><p class="card-sub">주문 없음 · 관찰한 종료 거래 기준 (부분 청산은 수량별 별도 집계). 괄호 안은 승률. 연속 SELL 2회 후 다음 시세에 매도 미끄러짐·수수료·세금 반영. 가상 체결이 없으면 기존 손익 유지. 차이 = 모의 − 기존.</p>`)
 	c := s.gptSettings()
 	if s.tradingSettings().DisableShadowReview {

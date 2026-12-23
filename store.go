@@ -59,6 +59,9 @@ func universeNames() map[string]string {
 }
 
 type TradingSettings struct {
+	BEApply  bool   `json:"be_apply,omitempty"`
+	BEPolicy string `json:"be_policy,omitempty"`
+
 	AllowSameDayReentry bool `json:"allow_same_day_reentry,omitempty"`
 	DisableShadowReview bool `json:"disable_shadow_review,omitempty"`
 
@@ -129,6 +132,9 @@ func defaultTrading() TradingSettings {
 
 // 설정값을 하드캡 안으로 정규화합니다.
 func normalizeTrading(t TradingSettings) TradingSettings {
+	if t.BEPolicy != "30" && t.BEPolicy != "50" {
+		t.BEPolicy = "entry"
+	}
 	if t.Mode != "off" && t.Mode != "paper" && t.Mode != "live" {
 		t.Mode = "off"
 	}
@@ -218,6 +224,9 @@ func (c *Config) settings() TradingSettings {
 }
 
 type Position struct {
+	BEUsed bool     `json:"be_used,omitempty"`
+	BEHold *beTrial `json:"be_hold,omitempty"`
+
 	LastPeriodicAt int64   `json:"last_periodic_at,omitempty"`
 	Symbol         string  `json:"symbol"`
 	Qty            int64   `json:"qty"`
@@ -471,6 +480,8 @@ type DecisionData struct {
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
 type SignalRecord struct {
+	BE *beTrial `json:"breakeven,omitempty"`
+
 	OrderStatus    string      `json:"order_status,omitempty"`
 	Origin         string      `json:"origin,omitempty"`
 	Follow         *followUp   `json:"follow,omitempty"`

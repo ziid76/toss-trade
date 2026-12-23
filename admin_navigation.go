@@ -138,7 +138,7 @@ body:has(dialog[open]){overflow:hidden}
 <h3 class="report-head">거래 성과와 운영 기록</h3>
 <div class="report-grid">
 <button type="button" class="report-link" data-open="performance"><span>거래 성과<small>후보 선정 주체별 성과와 매도·보유 평가</small></span></button>
-<button type="button" class="report-link" data-open="shadow"><span>수익 보호 모의 평가<small>기존 매도 결과와 가상 매도 결과 비교</small></span></button>
+<button type="button" class="report-link" data-open="shadow"><span>수익 보호 모의 평가<small>본전 손절 관찰과 조기 매도 전략 비교</small></span></button>
 <button type="button" class="report-link" data-open="cost"><span>AI 사용 비용<small>조직 사용액과 추정 잔액</small></span></button>
 <button type="button" class="report-link" data-open="logs"><span>엔진 로그<small>최근 실행 기록 50줄</small></span></button>
 </div>

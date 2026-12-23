@@ -49,6 +49,9 @@ func main() {
 			added, updated, skipped, dataDir)
 		return
 	}
+	if err := st.migrateLiveBE(); err != nil {
+		log.Printf("본전 손절 관찰 설정 저장 실패 · 기존 설정 유지: %v", err)
+	}
 	toss := &tossClient{store: st}
 	eng := &engine{store: st, toss: toss}
 	srv := &server{store: st, toss: toss, engine: eng}
