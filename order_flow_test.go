@@ -11,7 +11,7 @@ import (
 )
 
 func TestAutomaticBrokerFlow(t *testing.T) {
-	for _, tc := range []struct{ side, scenario string }{{"BUY", "filled"}, {"SELL", "filled"}, {"BUY", "cancel"}, {"SELL", "brokerReject"}, {"BUY", "reject"}, {"SELL", "unknown"}, {"BUY", "stale"}, {"BUY", "drift"}, {"BUY", "cash"}, {"BUY", "badOrders"}, {"BUY", "badHoldings"}} {
+	for _, tc := range []struct{ side, scenario string }{{"BUY", "filled"}, {"SELL", "filled"}, {"BUY", "cancel"}, {"SELL", "brokerReject"}, {"BUY", "reject"}, {"SELL", "unknown"}, {"BUY", "stale"}, {"BUY", "drift"}, {"BUY", "cash"}, {"BUY", "badOrders"}, {"BUY", "badHoldings"}, {"BUY", "otherHeld"}, {"BUY", "sameHeld"}, {"BUY", "heldAfterCheck"}} {
 		t.Run(tc.side+tc.scenario, func(t *testing.T) {
 			e, s, c := setupRoles(t)
 			e.toss = &tossClient{store: s}
@@ -43,7 +43,7 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 				dec, _ := evaluateExit(p, 100000, cfg.Trading)
 				st.PendingSell = &PendingSell{ID: r.ID, Symbol: p.Symbol, Mode: p.Mode, Qty: 2, CreatedAt: r.Created, ExpiresAt: at + 500, Reason: dec.Reason}
 			}
-			s.saveCandidates(&CandidatesData{Date: day, Candidates: []Candidate{{Symbol: r.Symbol, Market: "KOSPI"}}})
+			s.saveCandidates(&CandidatesData{Date: day, Candidates: []Candidate{{Symbol: r.Symbol, Market: "KOSPI"}, {Symbol: "006400", Market: "KOSPI"}}})
 			s.saveState(st)
 			s.saveComparisons(comparisons{r})
 			s.saveSignals([]*SignalRecord{{ID: r.ID, Side: tc.side, Symbol: r.Symbol, Date: day, Mode: "live", SignalPrice: 100000}})
@@ -51,6 +51,7 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 			old := httpClient
 			defer func() { httpClient = old }()
 			posts := 0
+			checks := 0
 			httpClient = &http.Client{Transport: mockGPT(func(req *http.Request) (*http.Response, error) {
 				code := 200
 				body := ""
@@ -71,6 +72,13 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 					body = `{"result":{"items":[]}}`
 					if tc.side == "SELL" {
 						body = `{"result":{"items":[{"symbol":"005930","quantity":"2"}]}}`
+					}
+					checks++
+					if tc.scenario == "otherHeld" {
+						body = `{"result":{"items":[{"symbol":"006400","quantity":"1"}]}}`
+					}
+					if tc.scenario == "sameHeld" || tc.scenario == "heldAfterCheck" && checks > 1 {
+						body = `{"result":{"items":[{"symbol":"005930","quantity":"1"}]}}`
 					}
 					if tc.scenario == "badHoldings" {
 						body = "{}"
@@ -122,13 +130,20 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 			msg := e.tickLocked("test")
 			st = s.loadState()
 			switch tc.scenario {
-			case "cancel", "brokerReject", "filled":
+			case "sameHeld", "heldAfterCheck":
+				if posts != 0 || st.Pending != nil || st.PendingDecision != nil || !strings.Contains(s.loadSignals()[0].OrderStatus, "005930") {
+					t.Fatalf("unexpected held order: %s checks=%d posts=%d", msg, checks, posts)
+				}
+			case "cancel", "brokerReject", "filled", "otherHeld":
+				if tc.scenario == "otherHeld" && (len(st.ExcludedHoldings) != 1 || st.ExcludedHoldings[0] != "006400" || checks < 2) {
+					t.Fatal(st.ExcludedHoldings, checks)
+				}
 				if posts != 1 || st.Pending == nil || st.Pending.OrderID != "test-order" || st.Pending.Side != tc.side {
 					t.Fatalf("%s posts=%d %v", msg, posts, s.recentLogLines(6))
 				}
 				e.reconcilePending(cfg, st, "mock-acct")
 				status := s.loadSignals()[0].OrderStatus
-				if tc.scenario != "filled" {
+				if tc.scenario != "filled" && tc.scenario != "otherHeld" {
 					if st.Pending != nil || !strings.Contains(status, "0/2주") || (st.findPosition(r.Symbol) != nil) != (tc.side == "SELL") {
 						t.Fatal(status)
 					}

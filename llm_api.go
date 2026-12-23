@@ -413,7 +413,7 @@ func (s *server) llmStatus() map[string]any {
 		"forceClosePending": st.ForceClose,
 		"candidates":        candidates, "indexQuotes": indexQuotes,
 		"engine": map[string]any{"lastRunAt": d.LastRunAt, "lastResult": d.LastTickResult, "lastSignalAt": d.LastSignalAt, "lastSignal": d.LastSignalMsg,
-			"lastBlock": st.LastBlock, "signalState": d.SignalTitle, "signalDetail": d.SignalDetail},
+			"excludedHoldings": st.ExcludedHoldings, "lastBlock": st.LastBlock, "signalState": d.SignalTitle, "signalDetail": d.SignalDetail},
 	}
 }
 

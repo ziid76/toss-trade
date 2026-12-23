@@ -24,7 +24,7 @@ func TestSameDayEntryGate(t *testing.T) {
 	if e.reentryBlocked(st, set, "paper", "A") || !e.reentryBlocked(st, set, "live", "A") {
 		t.Fatal("mode or migration")
 	}
-	if !strings.Contains(e.executeEntry(nil, st, set, "", nil, "A", 100, "live", 0), "재진입 제한") {
+	if !strings.Contains(e.executeEntry(nil, st, set, "", "A", 100, "live", 0), "재진입 제한") {
 		t.Fatal("order gate")
 	}
 	e.finalizeBuy(st, "B", "paper", "", 0, 100, 0)

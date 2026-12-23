@@ -366,18 +366,21 @@ type State struct {
 	Positions []*Position `json:"positions"`
 	// Position은 구버전 단일 포지션 상태 파일 호환용입니다.
 	// 읽을 때 Positions로 마이그레이션하고, 저장할 때는 첫 포지션을 복사해 둡니다.
-	Position        *Position          `json:"position"`
-	Pending         *PendingOrder      `json:"pending"`
-	Unknown         *UnknownOrder      `json:"unknown"`
-	Parked          []*orderSlot       `json:"parked_orders,omitempty"` // 다른 종목 청산을 위해 옮겨 둔 미해결 주문
-	TradesToday     int                `json:"trades_today"`
-	RealizedToday   float64            `json:"realized_today"`
-	ForceClose      bool               `json:"force_close"`
-	Cooldown        map[string]int64   `json:"cooldown"`
-	StopLossCount   map[string]int     `json:"stop_loss_count,omitempty"` // 오늘 종목별 손절 청산 횟수(날짜 바뀌면 리셋)
-	StopPlan        map[string]float64 `json:"stop_plan,omitempty"`       // 승인 시점에 정한 종목별 손절 폭(%). 체결되면 포지션으로 옮깁니다
-	AccountSeq      string             `json:"account_seq"`
-	LastRun         int64              `json:"last_run"`
+	Position      *Position          `json:"position"`
+	Pending       *PendingOrder      `json:"pending"`
+	Unknown       *UnknownOrder      `json:"unknown"`
+	Parked        []*orderSlot       `json:"parked_orders,omitempty"` // 다른 종목 청산을 위해 옮겨 둔 미해결 주문
+	TradesToday   int                `json:"trades_today"`
+	RealizedToday float64            `json:"realized_today"`
+	ForceClose    bool               `json:"force_close"`
+	Cooldown      map[string]int64   `json:"cooldown"`
+	StopLossCount map[string]int     `json:"stop_loss_count,omitempty"` // 오늘 종목별 손절 청산 횟수(날짜 바뀌면 리셋)
+	StopPlan      map[string]float64 `json:"stop_plan,omitempty"`       // 승인 시점에 정한 종목별 손절 폭(%). 체결되면 포지션으로 옮깁니다
+	AccountSeq    string             `json:"account_seq"`
+	LastRun       int64              `json:"last_run"`
+
+	ExcludedHoldings []string `json:"excluded_holdings,omitempty"` // 마지막 실계좌 매수 후보 검사에서 제외된 종목
+
 	LastBlock       string             `json:"last_block"`
 	HaltedDate      string             `json:"halted_date"`
 	AlertedDate     string             `json:"alerted_date"`

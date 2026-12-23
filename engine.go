@@ -590,6 +590,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		st.Entered = nil
 		st.RealizedToday = 0
 		st.LastBlock = ""
+		st.ExcludedHoldings = nil
 		for _, p := range st.positions() {
 			e.log("경고: 전일 포지션이 남아 있습니다: " + e.label(p.Symbol) +
 				" - 장 시작 후 즉시 청산을 시도합니다.")
@@ -1050,6 +1051,41 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		return "오늘 시세 없음"
 	}
 
+	// 실계좌의 별도 보유분은 매수 후보에서만 제외한다. 청산 및 가격 추적 대상은 유지한다.
+	if mode == "live" {
+		holdings := e.fetchHoldings(cfg, accountSeq)
+		if holdings == nil {
+			e.blockLog(st, "보유 확인 실패로 진입 보류")
+			e.store.saveState(st)
+			return "보유 확인 실패로 진입 보류"
+		}
+		// 이전 버전의 후보군 전체 차단 메시지가 계속 표시되지 않도록 정리한다.
+		if strings.HasPrefix(st.LastBlock, "엔진이 관리하지 않는 후보군 종목을 보유 중이라") {
+			st.LastBlock = ""
+		}
+		var excluded []string
+		universe = slices.DeleteFunc(universe, func(sym string) bool {
+			if holdings[sym].Qty <= 0 || st.findPosition(sym) != nil {
+				return false
+			}
+			excluded = append(excluded, sym)
+			return true
+		})
+		if !slices.Equal(excluded, st.ExcludedHoldings) {
+			st.ExcludedHoldings = excluded
+			if len(excluded) > 0 {
+				e.log("계좌 기존 보유 종목만 매수 후보에서 제외: " + strings.Join(excluded, ", "))
+			} else {
+				e.log("계좌 기존 보유로 제외된 매수 후보 없음")
+			}
+		}
+		if pd := st.PendingDecision; pd != nil && slices.Contains(excluded, pd.Symbol) {
+			e.store.recordOrderStatus(pd.ID, "계좌 기존 보유로 매수 제외: "+e.label(pd.Symbol))
+			st.PendingDecision, st.Approved = nil, nil
+		}
+	} else {
+		st.ExcludedHoldings = nil
+	}
 	e.processWatches(st, roles, set, universe, nowUnix, true)
 	// 4-1) 주도 모델 판단 대기 중인 신호 처리
 	if st.PendingDecision != nil {
@@ -1174,7 +1210,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 					e.label(pd.Symbol), q.Values["atr_pct"], set.StopAtrMult, w, set.stopLossMinPct(), -set.stopLossRate()*100))
 			}
 			e.log(fmt.Sprintf("승인 신호 재검증 통과: %s 현재가 %s원", e.label(pd.Symbol), fmtNum(price)))
-			result := e.executeEntry(cfg, st, set, accountSeq, universe, pd.Symbol, price, mode, nowUnix)
+			result := e.executeEntry(cfg, st, set, accountSeq, pd.Symbol, price, mode, nowUnix)
 			if st.Pending != nil {
 				st.Pending.SignalID = pd.ID
 			}
@@ -1326,14 +1362,14 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		return "주도 모델 판단 대기 시작: " + e.label(best.symbol)
 	}
 
-	result := e.executeEntry(cfg, st, set, accountSeq, universe, best.symbol, best.price, mode, nowUnix)
+	result := e.executeEntry(cfg, st, set, accountSeq, best.symbol, best.price, mode, nowUnix)
 	e.store.saveState(st)
 	return result
 }
 
 // 진입 실행 (기계적 진입 또는 Muse 승인 후 재검증 통과 시). 호출자가 saveState 합니다.
 // 수량은 잔여 한도(총 한도 - 보유 투입액 합계) 안에서만 계산합니다.
-func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accountSeq string, universe []string, symbol string, price float64, mode string, nowUnix int64) string {
+func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accountSeq string, symbol string, price float64, mode string, nowUnix int64) string {
 	if e.reentryBlocked(st, set, mode, symbol) {
 		return "당일 재진입 제한: " + symbol
 	}
@@ -1371,13 +1407,11 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	if holdings == nil {
 		return "보유 확인 실패로 진입 보류"
 	}
-	// 엔진이 관리하지 않는 후보 종목 보유(수동 매수 등)가 있으면 섞이지 않도록 진입을 막습니다.
-	// 엔진 보유 종목은 계좌에도 있는 것이 정상이라 제외합니다.
-	for _, sym := range universe {
-		if holdings[sym].Qty > 0 && st.findPosition(sym) == nil {
-			e.blockLog(st, "엔진이 관리하지 않는 후보군 종목을 보유 중이라 진입하지 않습니다: "+e.label(sym))
-			return "기존 보유 종목 존재"
-		}
+	// 신호 발생 뒤 수동 매수가 있었을 수 있어 주문 대상만 다시 검사한다.
+	if holdings[symbol].Qty > 0 {
+		reason := "계좌 기존 보유로 매수 제외: " + e.label(symbol)
+		e.blockLog(st, reason)
+		return reason
 	}
 	buyingPower, ok := e.fetchBuyingPower(cfg, accountSeq)
 	if !ok {
