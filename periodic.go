@@ -7,6 +7,12 @@ import (
 
 const periodicReason = "정기 보유 검토"
 
+// 정기 검토의 매도 판정은 한 번으로 주문하지 않습니다. 첫 판정 뒤 이 시간이 지나 새 시세로
+// 다시 검토해 연속으로 매도일 때만 주문합니다. 2026-12-23 삼성SDS·LG씨엔에스처럼 보유 15분 첫 검토에서
+// 정상 변동 폭 안의 하락(-0.5% 안팎)을 손실 확대로 보고 판 뒤 반등한 경우를 줄이기 위한 것입니다.
+// 손절·본전 손절·트레일링·강제 청산은 이 절차와 무관하게 그대로 동작합니다.
+const periodicConfirmSeconds = 180
+
 func (t TradingSettings) reviewMinutes() int {
 	if t.PeriodicMinutes == nil {
 		return 15
@@ -67,21 +73,45 @@ func (e *engine) periodicOne(st *State, set TradingSettings, prices map[string]f
 		if c := e.store.gptSettings(); c.internal() && periodicEnabled(set, p, now) && p.EntryTime <= ps.CreatedAt && ps.Qty == p.Qty && ps.Mode == p.Mode && positive(prices[p.Symbol]) {
 			action = e.store.internalSell(c, ps, sec)
 		}
+		// 재확인이 매도로 끝나지 않으면(보유·만료·취소) 연속 판정이 끊긴 것으로 보고 처음부터 다시 셉니다.
+		reset := func() {
+			if p != nil {
+				p.PeriodicSell = 0
+			}
+		}
 		switch {
 		case !periodicEnabled(set, p, now) || p.EntryTime > ps.CreatedAt || ps.Qty != p.Qty || ps.Mode != p.Mode:
+			reset()
 			e.endPeriodic(st, "cancelled")
 		case sec >= ps.ExpiresAt:
+			reset()
 			e.endPeriodic(st, "expired")
 		case action == "hold":
+			if p.PeriodicSell > 0 {
+				e.log("정기 보유 검토 재확인: " + e.label(p.Symbol) + " 보유 판정 · 직전 매도 판정을 취소하고 보유를 이어갑니다")
+			}
+			reset()
 			e.endPeriodic(st, "hold")
 		case action == "sell" && positive(prices[p.Symbol]):
-			return p
+			if p.PeriodicSell > 0 && ps.CreatedAt > p.PeriodicSell {
+				return p // 연속 두 번째 매도 판정
+			}
+			p.PeriodicSell = sec
+			e.log(fmt.Sprintf("정기 보유 검토 매도 판정 1회차: %s · 주문하지 않고 약 %d분 뒤 새 시세로 재확인합니다(연속 매도일 때만 주문)", e.label(p.Symbol), periodicConfirmSeconds/60))
+			e.endPeriodic(st, "recheck")
 		default:
 			return nil
 		}
 	}
 	due := target
-	if !periodicEnabled(set, due, now) || !positive(prices[due.Symbol]) || due.SellHoldUntil > sec || max(due.EntryTime, due.LastPeriodicAt)+int64(set.reviewMinutes())*60 > sec {
+	if !periodicEnabled(set, due, now) || !positive(prices[due.Symbol]) || due.SellHoldUntil > sec {
+		return nil
+	}
+	next := max(due.EntryTime, due.LastPeriodicAt) + int64(set.reviewMinutes())*60
+	if due.PeriodicSell > 0 {
+		next = due.PeriodicSell + periodicConfirmSeconds // 매도 판정 재확인은 정기 간격을 기다리지 않습니다
+	}
+	if next > sec {
 		return nil
 	}
 	price := prices[due.Symbol]

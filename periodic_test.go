@@ -51,10 +51,33 @@ func TestPeriodicFlatAndExpiry(t *testing.T) {
 	}
 	run(30)
 	st.PendingSell.MuseAction = "sell"
-	if run(31) != p {
-		t.Fatal("missing exit")
+	if run(31) != nil || st.PendingSell != nil || p.PeriodicSell == 0 {
+		t.Fatal("first sell verdict must wait for confirmation")
 	}
-	if !e.gateSell(st, p, 98, 3, "손절", "", settings, now.Unix()+1920) || st.PendingSell.Reason != "손절" {
+	if run(33) != nil || st.PendingSell != nil {
+		t.Fatal("confirmation too early")
+	}
+	if run(34) != nil || st.PendingSell == nil {
+		t.Fatal("missing confirmation review")
+	}
+	st.PendingSell.MuseAction = "hold"
+	if run(35) != nil || st.PendingSell != nil || p.PeriodicSell != 0 {
+		t.Fatal("hold must reset the sell streak")
+	}
+	if run(48) != nil || st.PendingSell != nil {
+		t.Fatal("regular interval after reset")
+	}
+	run(49)
+	st.PendingSell.MuseAction = "sell"
+	if run(50) != nil || p.PeriodicSell == 0 {
+		t.Fatal("streak restart")
+	}
+	run(53)
+	st.PendingSell.MuseAction = "sell"
+	if run(54) != p {
+		t.Fatal("missing exit after two consecutive sell verdicts")
+	}
+	if !e.gateSell(st, p, 98, 3, "손절", "", settings, now.Unix()+3300) || st.PendingSell.Reason != "손절" {
 		t.Fatal("stop delayed")
 	}
 }

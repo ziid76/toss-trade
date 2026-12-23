@@ -143,7 +143,7 @@ func TestInternalExitPaths(t *testing.T) {
 			r := roleRow(c, "SELL", "paper", sec-1)
 			r.Verdict = v
 			st := newState()
-			p := &Position{Symbol: r.Symbol, Qty: 2, EntryPrice: 100, Mode: r.Mode, Date: "2026-12-17", EntryTime: sec - 1000, LastPeriodicAt: sec - 1}
+			p := &Position{Symbol: r.Symbol, Qty: 2, EntryPrice: 100, Mode: r.Mode, Date: "2026-12-17", EntryTime: sec - 1000, LastPeriodicAt: sec - 1, PeriodicSell: sec - 200}
 			st.Positions = []*Position{p}
 			st.PendingSell = &PendingSell{ID: r.ID, Symbol: p.Symbol, Mode: r.Mode, CreatedAt: r.Created, Qty: 2, Reason: reason, ExpiresAt: sec + 300, MuseAction: "sell"}
 			s.saveComparisons(comparisons{r})

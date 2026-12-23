@@ -228,6 +228,7 @@ type Position struct {
 	BEHold *beTrial `json:"be_hold,omitempty"`
 
 	LastPeriodicAt int64   `json:"last_periodic_at,omitempty"`
+	PeriodicSell   int64   `json:"periodic_sell,omitempty"` // 정기 검토의 첫 매도 판정 시각. 재확인에서도 매도일 때만 주문합니다
 	Symbol         string  `json:"symbol"`
 	Qty            int64   `json:"qty"`
 	EntryPrice     float64 `json:"entry_price"`

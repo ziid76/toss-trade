@@ -114,6 +114,8 @@ func signalVerdict(action, side string) string {
 		return "규칙 실행"
 	case "expired":
 		return "만료"
+	case "recheck":
+		return "매도 판정 · 재확인 대기"
 	case "cancelled", "superseded", "cancel":
 		return "취소"
 	case "":

@@ -107,6 +107,7 @@ func TestMultiSellAPI(t *testing.T) {
 	if st.sellByID(a.ID).MuseAction != "hold" || st.sellByID(b.ID).MuseAction != "sell" {
 		t.Fatal("decision collision")
 	}
+	st.findPosition(b.Symbol).PeriodicSell = b.CreatedAt - 1 // 직전 검토에서 이미 매도 판정을 받은 상태
 	p := e.periodicExit(st, set, prices, now.Add(time.Minute))
 	if p == nil || p.Symbol != b.Symbol {
 		t.Fatal("wrong sell")
