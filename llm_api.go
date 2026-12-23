@@ -42,6 +42,7 @@ var llmTools = []llmTool{
 		llmParam{Name: "wait", Type: "integer", Description: "관찰 분 3(기본), 5"},
 		llmParam{Name: "horizon", Type: "integer", Description: "신호 후 평가 종료 분 10, 15, 30(기본), 60"},
 		llmParam{Name: "filter", Type: "string", Description: "trend(기본): 신호가 상회·최근 2구간 비하락·마지막 상승. reference: 추가로 신호 VWAP·EMA5 이상. volume: 추가로 RVOL5 ≥ 1.2. adaptive: 100점 평가·상대강도·재관찰·연속 손절 제한·시간 청산"})},
+	{Name: "candidate_log", Description: "후보 종목 관측 기록: 엔진이 매 분 후보 종목마다 본 가격, 15분 모멘텀, 30분 평균 이격, 신호가 나오지 않은 사유(state), 조건 충족 순위, 지수 등락률. 신호가 나오지 않은 종목까지 사후 분석할 때 씁니다. 날짜별 조회, nextOffset으로 계속.", Params: candLogParams},
 	{Name: "status", Description: "현재 상황: 거래 모드, 적용 중인 손절·익절·신호 규칙, 한도, 보유 포지션과 평가손익, 오늘 실현손익, 판단 대기 중인 매수·매도 신호, 진입 후보, 지수 상태, 엔진 최근 실행 결과."},
 	{Name: "daily", Description: "하루 거래 결과 평가용 자료: 그날의 요약(매수·매도 건수, 실현손익, 승패), 거래 목록, 신호별 모델 판단과 최종 결정, 신호 이후 최대 상승·하락폭, 경고 로그, 오전 후보 보고서.",
 		Params: []llmParam{{Name: "date", Type: "string", Description: "YYYY-MM-DD. 생략하면 오늘(KST)."}}},
@@ -180,6 +181,8 @@ func (s *server) llmQuery(name string, args map[string]any) (any, error) {
 			"note": "pnl은 수수료·세금을 뺀 실현손익(원), returnRatePct는 매수 금액 대비 %. mfePct·maePct는 보유 중 최대 상승·하락폭(%)."}, nil
 	case "signal_paths", "entry_shadow":
 		return s.entryAnalysis(args, today, name == "entry_shadow")
+	case "candidate_log":
+		return s.candidateLog(args, today)
 	case "signals":
 		from, err := argDate(args, "from", "")
 		if err != nil {
@@ -327,9 +330,9 @@ func rulesJSON(set TradingSettings) map[string]any {
 		"breakEvenFloorPct": -beLossPct(set), "breakEvenMaxMinutes": beMinutes(set), "breakEvenApply": set.BEApply, "breakEvenPolicy": set.BEPolicy,
 		"stopLossCooldownMin": set.stopLossCooldownMin(), "stopLossReentryLimit": set.stopLossReentryLimit(),
 		"roundTripCostPct": roundTripCostRate * 100,
-		"profitProtectPct": set.profitProtectRate() * 100, "stopAtrMult": set.StopAtrMult, "stopLossMinPct": set.stopLossMinPct(), "minRelVolume": set.minRelVolume(), "trailingRecheckPct": set.trailingRecheckRate() * 100,
+		"profitProtectPct": set.profitProtectRate() * 100, "stopAtrMult": set.StopAtrMult, "stopLossMinPct": set.stopLossMinPct(), "minRelVolume": set.minRelVolume(), "minAtrPct": set.minAtrPct(), "blockFailedSignal": !set.AllowFailedSignal, "skipBuyReview": !set.reviewBuys(), "trailingRecheckPct": set.trailingRecheckRate() * 100,
 		"trailingPartialPct": set.trailingPartialPct(), "trailingRestDropPct": set.trailingRestDropPct(),
-		"signalRule": "매 분 후보 종목 중 15분 모멘텀이 하한~상한 사이이고 현재가가 30분 평균보다 높으며 이격이 상한 이하인 종목 가운데 모멘텀이 가장 큰 1종목에 매수 신호. 지수 급락 구간이면 보류.",
+		"signalRule": "매 분 후보 종목 중 15분 모멘텀이 하한~상한 사이이고 현재가가 30분 평균보다 높으며 이격이 상한 이하인 종목 가운데 모멘텀이 가장 큰 1종목에 매수 신호. 1분봉 ATR이 minAtrPct보다 낮으면 주문 경로에 올리지 않고 filtered로 기록한 뒤 다음 순위 종목을 봅니다. blockFailedSignal이면 오늘 가상 손절(SL)로 끝난 신호가 있던 종목은 제외. 지수 급락 구간이면 보류. skipBuyReview면 모델 판단 없이 바로 주문(finalDecision mechanical).",
 	}
 }
 
@@ -362,6 +365,7 @@ func (s *server) llmStatus() map[string]any {
 			"indexChangeRate": pd.IndexChangeRate, "indexRecoveryPP": pd.IndexRecoveryPP,
 			"createdAt": unixText(pd.CreatedAt), "expiresAt": unixText(pd.ExpiresAt), "secondsLeft": pd.ExpiresAt - nowUnix,
 			"indicators": s.store.latestIndicators(pd.Symbol, nowUnix), "progress": s.store.signalProgress(pd)}
+		addLatestPrice(info, st, pd.Symbol, pd.Price, nowUnix, func(ts int64) any { return unixText(ts) })
 		if r := s.store.comparisons().find(pd.ID); r != nil {
 			opinions := []map[string]any{}
 			for _, v := range r.reviews() {
@@ -373,10 +377,12 @@ func (s *server) llmStatus() map[string]any {
 	}
 	sells := []map[string]any{}
 	for _, ps := range st.sells() {
-		sells = append(sells, map[string]any{"id": ps.ID, "symbol": ps.Symbol, "name": names[ps.Symbol], "reason": ps.Reason, "detail": ps.Detail,
+		item := map[string]any{"id": ps.ID, "symbol": ps.Symbol, "name": names[ps.Symbol], "reason": ps.Reason, "detail": ps.Detail,
 			"price": ps.Price, "entryPrice": ps.EntryPrice, "highPrice": ps.HighPrice, "qty": ps.Qty, "mode": ps.Mode,
 			"createdAt": unixText(ps.CreatedAt), "expiresAt": unixText(ps.ExpiresAt), "secondsLeft": ps.ExpiresAt - nowUnix,
-			"indicators": s.store.latestIndicators(ps.Symbol, nowUnix), "modelOpinions": s.store.sellOpinions(ps.ID)})
+			"indicators": s.store.latestIndicators(ps.Symbol, nowUnix), "modelOpinions": s.store.sellOpinions(ps.ID)}
+		addLatestPrice(item, st, ps.Symbol, ps.Price, nowUnix, func(ts int64) any { return unixText(ts) })
+		sells = append(sells, item)
 	}
 	indexQuotes := map[string]any{}
 	for sym, q := range st.IndexQuotes {
@@ -711,6 +717,11 @@ func (s *server) handleLLMAPI(w http.ResponseWriter, r *http.Request) {
 			result, err := s.llmQuery(name, args)
 			if err != nil {
 				writeError(w, 400, err.Error())
+				return
+			}
+			if rows, ok := result.(map[string]any); ok && name == "candidate_log" && args["format"] == "csv" {
+				w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+				w.Write([]byte("\xef\xbb\xbf" + candidateCSV(rows)))
 				return
 			}
 			writeJSON(w, 200, result)

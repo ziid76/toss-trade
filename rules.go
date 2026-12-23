@@ -159,6 +159,15 @@ func (t TradingSettings) rulesSummary() string {
 	if v := t.minRelVolume(); v > 0 {
 		s += fmt.Sprintf(", 진입 거래량 %.2g배 이상", v)
 	}
+	if v := t.minAtrPct(); v > 0 {
+		s += fmt.Sprintf(", 1분 ATR %.2g%% 이상", v)
+	}
+	if !t.AllowFailedSignal {
+		s += ", 당일 실패 신호 종목 차단"
+	}
+	if !t.reviewBuys() {
+		s += ", 매수는 모델 판단 없이 진입"
+	}
 	return s + fmt.Sprintf(", 신규 신호 %s~%s, 15분 모멘텀 +%.2g%%~+%.2g%%, 30분 평균 이격 상한 %.2g%%",
 		t.entryStartHM(), t.entryEndHM(), t.momentumMin()*100, t.momentumMax()*100, t.avg30DeviationCap()*100)
 }

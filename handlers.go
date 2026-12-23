@@ -556,6 +556,8 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 			"approved":  st.Approved != nil && st.Approved.ID == pd.ID,
 		}
 		info := pendingDecision.(map[string]interface{})
+		// 최신가와 조회 시각: 판단 시점에 신호가에서 얼마나 벗어났는지 확인하는 용도입니다.
+		addLatestPrice(info, st, pd.Symbol, pd.Price, time.Now().Unix(), indexFetchedAtJSON)
 		for key, value := range s.store.museStatus(pd, time.Now().Unix()) {
 			info[key] = value
 		}
@@ -628,6 +630,7 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 			"museReviewed": action != "",
 			"gptOpinions":  s.store.sellOpinions(ps.ID),
 		}
+		addLatestPrice(item, st, ps.Symbol, ps.Price, time.Now().Unix(), indexFetchedAtJSON)
 		// 신호 시점 지표가 현재가보다 늦었는지와 트레일링 검토 기준(trailing_split.go).
 		if gap, ok := barGap(ps.Indicators, ps.Price); ok {
 			item["priceVsBarClosePct"] = gap * 100
@@ -648,8 +651,8 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 		"pendingSells": pendingSells, "pendingSell": pendingSell,
 		"ok":                  true,
 		"mode":                set.Mode,
-		"requireMuseApproval": set.RequireMuse,
-		"indexQuotes":         indexQuotes, "indexFailStreak": st.IndexFailStreak,
+		"requireMuseApproval": set.RequireMuse, "skipBuyReview": !set.reviewBuys(),
+		"indexQuotes": indexQuotes, "indexFailStreak": st.IndexFailStreak,
 		"position":        position,
 		"positions":       positions,
 		"maxPositions":    maxPositions,

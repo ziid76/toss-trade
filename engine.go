@@ -22,6 +22,7 @@ type engine struct {
 	retryBusy   map[string]bool // guarded by store.mu
 	quantMu     sync.Mutex
 	volumes     sync.Map
+	noted       sync.Map // 하루에 한 번만 남기는 안내 로그 키
 	store       *store
 	toss        *tossClient
 	// 틱 중복 실행 방지 (PHP flock 대응)
@@ -780,6 +781,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		}
 		st.Snapshots[sym] = kept
 	}
+	e.logCandidates(st, set, prices, now)
 
 	// 3) 보유 포지션 청산 판단 (모드 꺼짐이어도 보유분은 관리).
 	// 익절/손절은 포지션별, 강제 청산·전일 청산은 전 포지션 대상입니다.
@@ -1228,20 +1230,9 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			}
 			// 진입 직전 거래량 확인과 변동성 연동 손절 폭 결정(protect.go). 지표가 없으면 건너뜁니다.
 			q := e.store.latestIndicators(pd.Symbol, time.Now().Unix())
-			if rv, low := lowRelVolume(set, q); low {
-				e.blockLog(st, fmt.Sprintf("진입 보류: %s 최근 5분 거래량이 평소의 %.2f배로 하한 %.2g배에 못 미칩니다", e.label(pd.Symbol), rv, set.minRelVolume()))
-				st.Cooldown[pd.Symbol] = nowUnix + 600
+			if msg, ok := e.prepareEntry(st, set, pd.Symbol, q, nowUnix); !ok {
 				e.store.saveState(st)
-				return "거래량 부족으로 진입 보류"
-			}
-			delete(st.StopPlan, pd.Symbol)
-			if w := set.atrStopPct(q); w > 0 {
-				if st.StopPlan == nil {
-					st.StopPlan = map[string]float64{}
-				}
-				st.StopPlan[pd.Symbol] = w
-				e.log(fmt.Sprintf("변동성 연동 손절: %s 1분 ATR %.2f%% × %.2g → 손절 폭 %.2f%% (범위 %.2g%%~%.2g%%)",
-					e.label(pd.Symbol), q.Values["atr_pct"], set.StopAtrMult, w, set.stopLossMinPct(), -set.stopLossRate()*100))
+				return msg
 			}
 			e.log(fmt.Sprintf("승인 신호 재검증 통과: %s 현재가 %s원", e.label(pd.Symbol), fmtNum(price)))
 			result := e.executeEntry(cfg, st, set, accountSeq, pd.Symbol, price, mode, nowUnix)
@@ -1271,14 +1262,11 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	e.releaseIndexWatches(cfg, st, time.Now().In(kst))
 
 	// 4-2) 신호 계산: 최근 15분 모멘텀 + 30분 평균 위
-	type signal struct {
-		symbol    string
-		price     float64
-		momentum  float64
-		avg30     float64
-		deviation float64
+	failed := map[string]bool{}
+	if !set.AllowFailedSignal {
+		failed = failedSignals(e.store.loadSignals(), today)
 	}
-	var best *signal
+	var found []entrySignal
 	for _, sym := range universe {
 		if st.watching(sym) || !freshRetryQuote(times[sym], time.Now().Unix()) {
 			continue
@@ -1307,13 +1295,21 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 				e.label(sym), deviation*100, set.avg30DeviationCap()*100))
 			continue
 		}
-		if best == nil || momentum > best.momentum {
-			best = &signal{symbol: sym, price: price, momentum: momentum, avg30: avg30, deviation: deviation}
+		if failed[sym] {
+			e.noteOnce("failed:"+today+":"+sym, fmt.Sprintf("진입 신호 차단: %s 오늘 앞선 신호가 가상 손절로 끝나 당일에는 신호를 다시 내지 않습니다", e.label(sym)))
+			continue
 		}
+		found = append(found, entrySignal{symbol: sym, price: price, momentum: momentum, avg30: avg30, deviation: deviation})
 	}
-	if best == nil {
+	if len(found) == 0 {
 		e.store.saveState(st)
 		return "진입 신호 없음"
+	}
+	names := e.store.candidateNames()
+	best, metrics := e.screenSignals(cfg, st, set, found, names, mode, remainingBudget, now)
+	if best == nil {
+		e.store.saveState(st)
+		return "진입 신호 없음 (변동성 하한 미달)"
 	}
 
 	qtyEst := int64(math.Floor(remainingBudget * 0.995 / best.price))
@@ -1341,20 +1337,15 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	st.LastSignalMsg = sigMsg
 	e.log(sigMsg)
 
-	names := e.store.candidateNames()
 	sigID := "dec" + now.Format("060102150405") + randomHex(3)
-	metrics := e.store.latestIndicators(best.symbol, time.Now().Unix())
-	if set.RequireMuse && e.quantMu.TryLock() {
-		func() {
-			defer e.quantMu.Unlock()
-			if q := e.sample(cfg, best.symbol); q != nil {
-				metrics = q
-			}
-		}()
+	final := ""
+	if !set.reviewBuys() {
+		final = "mechanical"
 	}
 	e.recordSignal(&SignalRecord{
-		Reason:     fmt.Sprintf("15분 모멘텀 %s · 30분 평균 %s원보다 %.2f%% 높음 · %s %s (저점 대비 %+.2f%%p 회복) · 후보 중 모멘텀 최상위", pctString(best.momentum), fmtNum(best.avg30), best.deviation*100, index.Symbol, pctValueString(index.ChangeRate), index.RecoveryPP),
-		Indicators: metrics, Mode: mode, EntryID: sigID,
+		FinalDecision: final,
+		Reason:        fmt.Sprintf("15분 모멘텀 %s · 30분 평균 %s원보다 %.2f%% 높음 · %s %s (저점 대비 %+.2f%%p 회복) · 후보 중 모멘텀 최상위", pctString(best.momentum), fmtNum(best.avg30), best.deviation*100, index.Symbol, pctValueString(index.ChangeRate), index.RecoveryPP),
+		Indicators:    metrics, Mode: mode, EntryID: sigID,
 		ID:             sigID,
 		Date:           today,
 		Symbol:         best.symbol,
@@ -1369,7 +1360,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		QtyEst:         qtyEst,
 	})
 
-	if set.RequireMuse {
+	if set.reviewBuys() {
 		reviewCfg := e.store.gptSettings()
 		st.PendingDecision = &PendingDecision{
 			Indicators: metrics,
@@ -1396,8 +1387,20 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		return "주도 모델 판단 대기 시작: " + e.label(best.symbol)
 	}
 
-	result := e.executeEntry(cfg, st, set, accountSeq, best.symbol, best.price, mode, nowUnix)
+	// 모델 판단 없이 진입: 승인 후 진입과 같은 거래량 확인·변동성 연동 손절을 적용합니다.
+	e.log("모델 판단 없이 신호대로 진입합니다: " + e.label(best.symbol))
+	result, ok := e.prepareEntry(st, set, best.symbol, metrics, nowUnix)
+	if ok {
+		result = e.executeEntry(cfg, st, set, accountSeq, best.symbol, best.price, mode, nowUnix)
+		if st.Pending != nil && st.Pending.Symbol == best.symbol {
+			st.Pending.SignalID = sigID
+		}
+		if st.Unknown != nil && st.Unknown.Symbol == best.symbol {
+			st.Unknown.SignalID = sigID
+		}
+	}
 	e.store.saveState(st)
+	e.store.recordOrderStatus(sigID, result)
 	return result
 }
 

@@ -44,6 +44,7 @@ func normalizeOptional(v *float64, min, max float64) *float64 {
 func normalizeProtect(t TradingSettings) TradingSettings {
 	t.ProfitProtectPct = normalizeOptional(t.ProfitProtectPct, 0.3, 5)
 	t.MinRelVolume = normalizeOptional(t.MinRelVolume, 0.2, 5)
+	t.MinAtrPct = normalizeOptional(t.MinAtrPct, 0.1, 3)
 	t.TrailingRecheckPct = normalizeOptional(t.TrailingRecheckPct, 0.5, 10)
 	t.TrailingPartialPct = normalizeOptional(t.TrailingPartialPct, 10, 90)
 	t.TrailingRestDropPct = normalizeSellPct(t.TrailingRestDropPct, defaultTrailingRestDropPct, 0.3, 5)

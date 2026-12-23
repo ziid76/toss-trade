@@ -112,6 +112,8 @@ func signalVerdict(action, side string) string {
 	switch action {
 	case "mechanical":
 		return "규칙 실행"
+	case filteredDecision:
+		return "신호 차단"
 	case "expired":
 		return "만료"
 	case "recheck":

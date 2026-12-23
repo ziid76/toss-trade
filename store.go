@@ -102,6 +102,10 @@ type TradingSettings struct {
 	StopAtrMult      float64  `json:"stop_atr_mult,omitempty"`      // 손절 폭 = 1분봉 ATR(14) × 배수(0=끄기, 고정 손절선 사용)
 	StopLossMinPct   float64  `json:"stop_loss_min_pct,omitempty"`  // ATR 손절의 최소 폭(%, 기본 0.8). 최대 폭은 손절선(%)
 	MinRelVolume     *float64 `json:"min_rel_volume,omitempty"`     // 진입 직전 5분 상대 거래량 하한(배, 기본 1.0, 0=끄기)
+	// 진입 신호 필터와 판단 생략(entry_filters.go).
+	MinAtrPct         *float64 `json:"min_atr_pct,omitempty"`         // 신호 종목의 1분봉 ATR(14) 하한(%, 기본 0.5, 0=끄기)
+	AllowFailedSignal bool     `json:"allow_failed_signal,omitempty"` // 오늘 가상 손절로 끝난 신호가 있던 종목의 재신호 허용(기본 차단)
+	SkipBuyReview     bool     `json:"skip_buy_review,omitempty"`     // 매수 신호를 모델 판단 없이 바로 주문(매도 검토는 유지)
 	// 트레일링 보유 중 추가 상승 재검토 간격(%p). 직전 검토 때 수익률보다 이만큼 더 오르면 익절 검토를 다시 엽니다(기본 2, 0=끄기).
 	TrailingRecheckPct *float64 `json:"trailing_recheck_pct,omitempty"`
 	// 트레일링 익절 검토에서 매도 판단이 나오면 이 비율(%)만 팔고 나머지는 모델 검토 없이
@@ -507,7 +511,7 @@ type SignalRecord struct {
 	MaxFavRate     float64     `json:"max_fav_rate,omitempty"`
 	MaxAdvRate     float64     `json:"max_adv_rate,omitempty"`
 	QtyEst         int64       `json:"qty_est,omitempty"`        // 시그널 기준 추정 수량(금액 환산용)
-	FinalDecision  string      `json:"final_decision,omitempty"` // approve | reject | sell | hold | expired | mechanical
+	FinalDecision  string      `json:"final_decision,omitempty"` // approve | reject | sell | hold | expired | mechanical | filtered
 	ResultPnL      float64     `json:"result_pnl,omitempty"`     // 실제 체결 기준 실현손익(원)
 	HasResult      bool        `json:"has_result,omitempty"`
 	// 강화 조건 모의 판정(signal_quality.go). 진입에는 쓰지 않고 기록만 합니다.

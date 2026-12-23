@@ -248,6 +248,12 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				return v
 			}
 			stopAmount, _ := strconv.ParseInt(strings.TrimSpace(form.Get("stop_loss_amount")), 10, 64)
+			// 배포 전에 열어 둔 화면에는 새 입력란이 없습니다. 그 화면에서 저장해도 진입 필터가 꺼지지 않도록 기존 값을 유지합니다.
+			prev := cfg.settings()
+			minAtr, allowFailed, skipBuy := prev.MinAtrPct, prev.AllowFailedSignal, prev.SkipBuyReview
+			if form.Has("entry_filter_fields") {
+				minAtr, allowFailed, skipBuy = floatPtr(pct("min_atr_pct")), !form.Has("block_failed_signal"), form.Has("skip_buy_review")
+			}
 			cfg.Trading = normalizeTrading(TradingSettings{
 				Mode:             mode,
 				Budget:           budget,
@@ -285,6 +291,9 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				StopAtrMult:           pct("stop_atr_mult"),
 				StopLossMinPct:        pct("stop_loss_min_pct"),
 				MinRelVolume:          floatPtr(pct("min_rel_volume")),
+				MinAtrPct:             minAtr,
+				AllowFailedSignal:     allowFailed,
+				SkipBuyReview:         skipBuy,
 				TrailingRecheckPct:    floatPtr(pct("trailing_recheck_pct")),
 				TrailingPartialPct:    floatPtr(pct("trailing_partial_pct")),
 				TrailingRestDropPct:   pct("trailing_rest_drop_pct"),
@@ -945,7 +954,7 @@ setInterval(async function(){
 
 
       </div>
-      <p class="card-sub"><b>수익 보호</b>: 진입 후 이 수익률까지 오른 포지션은 손절선을 본전(진입가 + 왕복 비용 약 0.33%)으로 올립니다. 본전선으로 되돌아오면 기본적으로 즉시 매도합니다. 아래에서 GPT 관찰을 따로 설정할 수 있습니다. <b>변동성 연동 손절</b>: 배수를 넣으면 손절 폭을 승인 시점의 1분봉 ATR(14) × 배수로 종목마다 정합니다. 최소 폭과 위의 손절선(%) 사이로 제한되며(손절선이 최대 폭), 폭이 넓은 종목은 그만큼 수량을 줄여 손절 한 번의 손실 금액을 비슷하게 맞춥니다. 진입 때 정한 폭은 그 포지션에 유지됩니다.  ATR 지표가 없거나 기계적 진입을 사용하면 변동성 연동 손절이 적용되지 않습니다.</p>
+      <p class="card-sub"><b>수익 보호</b>: 진입 후 이 수익률까지 오른 포지션은 손절선을 본전(진입가 + 왕복 비용 약 0.33%)으로 올립니다. 본전선으로 되돌아오면 기본적으로 즉시 매도합니다. 아래에서 GPT 관찰을 따로 설정할 수 있습니다. <b>변동성 연동 손절</b>: 배수를 넣으면 손절 폭을 승인 시점의 1분봉 ATR(14) × 배수로 종목마다 정합니다. 최소 폭과 위의 손절선(%) 사이로 제한되며(손절선이 최대 폭), 폭이 넓은 종목은 그만큼 수량을 줄여 손절 한 번의 손실 금액을 비슷하게 맞춥니다. 진입 때 정한 폭은 그 포지션에 유지됩니다.  ATR 지표를 받지 못하면 변동성 연동 손절이 적용되지 않고 고정 손절선을 씁니다.</p>
 
 
 
@@ -1011,7 +1020,10 @@ setInterval(async function(){
       <p class="card-sub">트레일링 익절 검토에서 매도 판단이 나오면 위 비율만큼만 팔고(1주 보유는 전량), 나머지는 모델 검토 없이 잔여분 추적 폭(최고가 대비 하락, 본전 아래로는 내려가지 않음)에 닿을 때 자동 매도합니다. 검토 모델은 보유를 기본으로 하고 구체적 반전 근거가 있을 때만 매도하며, 급등·급락 직후 지표가 현재가보다 늦으면 다음 분봉이 완성될 때까지(최대 2분 30초) 검토를 미룹니다.</p>
 
 </section></div><div data-view="entry"><h2 class="page-name">매수 조건</h2><p class="page-intro">매수할 종목과 신호 발생 시점, 재진입 제한을 설정합니다.</p><div class="link-row"><button type="button" class="quick" data-open="candidates">매수 후보와 지수 보기</button><button type="button" class="quick" data-open="simulation">매수 전략 모의 비교</button><button type="button" class="quick" data-open="quant">지표별 성과 보기</button><button type="button" class="quick" data-open="retry">재검토 기록 보기</button></div><section class="card"><h2 class="card-title">매수 판단 방식</h2>      <label class="check"><input type="checkbox" name="mechanical_entry" value="1"` + checked(!set.RequireMuse) + `>
-        AI 판단 없이 조건 충족 시 매수 (기계적 진입)</label>
+        AI 판단 없이 조건 충족 시 매수 (기계적 진입 · 매도 검토와 정기 보유 검토도 함께 꺼집니다)</label>
+      <input type="hidden" name="entry_filter_fields" value="1">
+      <label class="check"><input type="checkbox" name="skip_buy_review" value="1"` + checked(set.SkipBuyReview) + `>매수 신호는 모델 판단을 기다리지 않고 바로 주문 (매도 검토와 정기 보유 검토는 유지)</label>
+      <label class="check"><input type="checkbox" name="block_failed_signal" value="1"` + checked(!set.AllowFailedSignal) + `>당일 실패 신호 종목 차단 (오늘 앞선 신호가 가상 손절로 끝난 종목은 그날 신호를 다시 내지 않음)</label>
 
       <label class="check"><input type="checkbox" name="allow_same_day_reentry"` + checked(set.AllowSameDayReentry) + `>동일 종목 당일 재진입 허용 (기본 차단 · 허용 시에도 손절 제한 유지)</label>
       <h3 class="report-head">재진입과 가격 제한</h3>
@@ -1031,6 +1043,10 @@ setInterval(async function(){
         <div>
           <label class="field">30분 평균 이격 상한 (%, 기본 1.0)</label>
           <input type="text" class="num" name="avg30_deviation_cap_pct" value="` + strconv.FormatFloat(set.Avg30DeviationCapPct, 'f', -1, 64) + `">
+        </div>
+        <div>
+          <label class="field">변동성 하한: 1분봉 ATR (%, 기본 0.5 · 0=끄기 · 0.1~3)</label>
+          <input type="text" class="num" name="min_atr_pct" value="` + fnum(set.minAtrPct()) + `">
         </div>
       </div>
 
