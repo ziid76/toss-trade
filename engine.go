@@ -239,6 +239,7 @@ func (e *engine) closeOpenTrades(symbol, reason string, filledQty int64, avgPric
 			tr.Status = "CLOSED"
 			tr.SellPrice = avgPrice
 			tr.Follow = &followUp{At: nowUnix, Base: avgPrice}
+			tr.StopSim = newStopSim(reason)
 			tr.SellTime = nowUnix
 			tr.SellReason = reason
 			tr.Commission = commPart
@@ -321,7 +322,7 @@ func (e *engine) finalizeSell(st *State, symbol, reason string, filledQty int64,
 		pos.StopPrice = pos.EntryPrice
 	}
 	// 트레일링 익절 검토의 분할 매도가 체결되면 잔여분은 기계적 트레일링으로 넘어갑니다(trailing_split.go).
-	if strings.HasPrefix(reason, trailingActivationReason) && filledQty < pos.Qty {
+	if (strings.HasPrefix(reason, trailingActivationReason) || strings.HasPrefix(reason, trailingSplitReason)) && filledQty < pos.Qty {
 		pos.PartialSold = true
 		pos.TrailingReviewDone = true
 		e.log(fmt.Sprintf("트레일링 분할 익절: %s 잔여 %d주는 모델 검토 없이 기준선으로 따라갑니다", e.label(pos.Symbol), pos.Qty-filledQty))

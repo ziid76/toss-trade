@@ -171,6 +171,9 @@ func (t TradingSettings) rulesSummary() string {
 	if !t.reviewBuys() {
 		s += ", 매수는 모델 판단 없이 진입"
 	}
+	if t.TrailingAutoSplit && normalizeSellMode(t.SellMode) == sellModeTrailing {
+		s += fmt.Sprintf(", 트레일링 활성화 시 %.0f%% 자동 분할 익절", t.trailingPartialPct())
+	}
 	return s + fmt.Sprintf(", 신규 신호 %s~%s, 15분 모멘텀 +%.2g%%~+%.2g%%, 30분 평균 이격 상한 %.2g%%",
 		t.entryStartHM(), t.entryEndHM(), t.momentumMin()*100, t.momentumMax()*100, t.avg30DeviationCap()*100)
 }

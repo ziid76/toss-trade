@@ -214,6 +214,12 @@ func evaluateTrailingExit(pos *Position, price, rate float64, set TradingSetting
 			Detail: fmt.Sprintf("트레일링 기준선 %s원 도달(최고가 %s원 대비 -%.1f%%, 진입가 %s원)",
 				fmtNum(trigger), fmtNum(pos.HighPrice), set.TrailingDropPct, fmtNum(pos.EntryPrice))}, note
 	}
+	// 자동 분할 익절: 활성화선 위에서는 모델 검토를 열지 않고 정해진 비율을 바로 팝니다(trailing_split.go).
+	if qty := trailingAutoSplitQty(pos, rate, set); qty > 0 {
+		return exitDecision{Reason: trailingSplitReason, Qty: qty,
+			Detail: fmt.Sprintf("트레일링 활성화선 %+.1f%% 도달(현재 수익률 %+.2f%%), 모델 판단 없이 %d주 중 %d주 매도, 나머지 %d주는 기준선(최고가 대비 -%.1f%%)으로 기계적 트레일링",
+				set.TrailingActivationPct, rate*100, pos.Qty, qty, pos.Qty-qty, set.trailingRestDropPct())}, note
+	}
 	// 추가 상승 재검토: 직전 검토 때보다 설정 폭만큼 더 올랐으면 익절 검토를 다시 엽니다.
 	if step := set.trailingRecheckRate(); step > 0 && pos.TrailingReviewDone {
 		if last := math.Max(pos.ReviewRate, set.TrailingActivationPct/100); rate >= last+step {

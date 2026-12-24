@@ -299,6 +299,9 @@ func tradeJSON(t *TradeRecord) map[string]any {
 	if v := afterExitJSON(t); v != nil {
 		m["afterExit"] = v
 	}
+	if v := stopSimJSON(t); v != nil {
+		m["stopSim"] = v
+	}
 	if r := t.Shadow; r != nil {
 		v := map[string]any{"votes": len(r.Votes)}
 		if n := len(r.Votes); n > 0 {
@@ -331,7 +334,7 @@ func rulesJSON(set TradingSettings) map[string]any {
 		"stopLossCooldownMin": set.stopLossCooldownMin(), "stopLossReentryLimit": set.stopLossReentryLimit(),
 		"roundTripCostPct": roundTripCostRate * 100,
 		"profitProtectPct": set.profitProtectRate() * 100, "stopAtrMult": set.StopAtrMult, "stopLossMinPct": set.stopLossMinPct(), "minRelVolume": set.minRelVolume(), "minAtrPct": set.minAtrPct(), "blockFailedSignal": !set.AllowFailedSignal, "blockReversalSignal": !set.AllowReversalSignal, "skipBuyReview": !set.reviewBuys(), "trailingRecheckPct": set.trailingRecheckRate() * 100,
-		"trailingPartialPct": set.trailingPartialPct(), "trailingRestDropPct": set.trailingRestDropPct(),
+		"trailingPartialPct": set.trailingPartialPct(), "trailingRestDropPct": set.trailingRestDropPct(), "trailingAutoSplit": set.TrailingAutoSplit,
 		"signalRule": "매 분 후보 종목 중 15분 모멘텀이 하한~상한 사이이고 현재가가 30분 평균보다 높으며 이격이 상한 이하인 종목 가운데 모멘텀이 가장 큰 1종목에 매수 신호. 1분봉 ATR이 minAtrPct보다 낮으면 주문 경로에 올리지 않고 filtered로 기록한 뒤 다음 순위 종목을 봅니다. blockFailedSignal이면 오늘 가상 손절(SL)로 끝난 신호가 있던 종목은 제외. blockReversalSignal이면 30분 전보다 낮은 종목은 신호를 내지 않고, 분봉 15·30분 변화율이 음수이면 filtered로 기록. 지수 급락 구간이면 보류. skipBuyReview면 모델 판단 없이 바로 주문(finalDecision mechanical).",
 	}
 }
@@ -510,6 +513,7 @@ func (s *server) llmDaily(date string) map[string]any {
 			"signals[].outcome은 승인 여부와 무관하게 신호가에 샀을 때의 가상 결과입니다. 거절한 신호가 TP였는지, 승인한 신호가 SL이었는지로 판단 품질을 볼 수 있습니다.",
 			"trades[].mfePct/maePct로 익절·손절선이 적절했는지(조금 더 버텼다면, 더 일찍 끊었다면)를 볼 수 있습니다.",
 			"trades[].afterExit는 매도 뒤 5·15·30·60분 가격 변화(매도가 대비 %)와 그 사이 최고·최저입니다. recoveredEntry가 true면 손절 뒤 진입가 위로 반등한 것입니다. performance의 stopLossFollowUp에 손절 건의 집계가 있습니다.",
+			"trades[].stopSim은 손절 뒤 가상 시나리오입니다(주문 없음). splitStop은 절반만 손절했을 때의 손익 차이, reboundRebuy는 반등 확인 뒤 재매수했을 때의 손익이고, performance의 stopLossScenarios에 집계가 있습니다.",
 			"signals[].strictFilter는 강화 조건(시장 대비 강도 +0.6%p 이상, VWAP 위) 모의 판정입니다. 진입에는 쓰지 않습니다. 신호 품질 전체 집계는 signal_quality를 보세요.",
 			"blockedOrHeld는 신호가 억제되거나 진입이 보류된 사유입니다. 신호가 적은 날은 여기와 logs를 보세요.",
 			"모의(paper) 손익에는 수수료 0.015%, 매도 거래세 0.20%, 미끄러짐 0.05% 가정이 들어 있습니다.",
@@ -603,6 +607,7 @@ func (s *server) llmPerformance(days int, mode string) map[string]any {
 	out["shadowReview"] = shadow
 	out["breakEvenShadow"] = compareBE(s.store.loadSignals(), from, now.Format("2006-01-02"), mode)
 	out["stopLossFollowUp"] = stopLossFollowUp(closed)
+	out["stopLossScenarios"] = stopSimSummary(closed)
 	if grossLoss > 0 {
 		out["profitFactor"] = grossWin / grossLoss
 	}

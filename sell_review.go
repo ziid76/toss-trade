@@ -359,7 +359,7 @@ func (s *store) sellOpinions(id string) []map[string]any {
 // 기계적 매도(판단 대기 없음)인지 여부. 손절·강제 청산은 Muse 검토를 기다리지 않습니다.
 func mechanicalSellReason(reason string) bool {
 	switch reason {
-	case "손절", "본전 손절", "수동 강제 청산", "전일 포지션 청산", "장 마감 전 강제 청산", lossLimitReason, trailingRestReason:
+	case "손절", "본전 손절", "수동 강제 청산", "전일 포지션 청산", "장 마감 전 강제 청산", lossLimitReason, trailingRestReason, trailingSplitReason:
 		return true
 	}
 	return false

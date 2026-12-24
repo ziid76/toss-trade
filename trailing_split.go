@@ -25,6 +25,8 @@ const (
 	reviewWaitMax = 150
 	// 분할 익절 뒤 잔여분의 기계적 트레일링 매도 사유(판단 대기 없이 실행).
 	trailingRestReason = "잔여분 트레일링 매도"
+	// 활성화선 도달 시 모델 판단 없이 일부를 파는 자동 분할 익절의 사유(판단 대기 없이 실행).
+	trailingSplitReason = "트레일링 자동 분할 익절"
 )
 
 // 트레일링 익절 검토에서 매도할 비율(%). 0이면 분할하지 않고 전량 매도.
@@ -47,6 +49,15 @@ func trailingReviewQty(pos *Position, set TradingSettings) int64 {
 	}
 	q := int64(math.Floor(float64(pos.Qty) * pct / 100))
 	return max(1, min(q, pos.Qty-1))
+}
+
+// 자동 분할 익절로 지금 팔 수량. 꺼져 있거나, 이미 분할했거나, 나눌 수 없거나(1주·비율 0),
+// 수익률이 활성화선 아래로 내려와 있으면 0입니다(그때는 기준선·손절선이 전량을 지킵니다).
+func trailingAutoSplitQty(pos *Position, rate float64, set TradingSettings) int64 {
+	if !set.TrailingAutoSplit || pos.PartialSold || pos.Qty < 2 || set.trailingPartialPct() <= 0 || rate < set.TrailingActivationPct/100 {
+		return 0
+	}
+	return trailingReviewQty(pos, set)
 }
 
 // 검토 안내에 붙일 매도 수량 설명.

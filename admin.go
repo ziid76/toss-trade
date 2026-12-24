@@ -254,6 +254,10 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			if form.Has("entry_filter_fields") {
 				minAtr, allowFailed, skipBuy = floatPtr(pct("min_atr_pct")), !form.Has("block_failed_signal"), form.Has("skip_buy_review")
 			}
+			autoSplit := prev.TrailingAutoSplit
+			if form.Has("auto_split_field") {
+				autoSplit = form.Has("trailing_auto_split")
+			}
 			allowReversal := prev.AllowReversalSignal
 			if form.Has("reversal_field") {
 				allowReversal = !form.Has("block_reversal_signal")
@@ -302,6 +306,7 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				TrailingRecheckPct:    floatPtr(pct("trailing_recheck_pct")),
 				TrailingPartialPct:    floatPtr(pct("trailing_partial_pct")),
 				TrailingRestDropPct:   pct("trailing_rest_drop_pct"),
+				TrailingAutoSplit:     autoSplit,
 			})
 			cfg.TradingSet = true
 			if s.store.saveConfig(cfg) == nil {
@@ -1021,6 +1026,10 @@ setInterval(async function(){
           <input type="text" class="num" name="trailing_rest_drop_pct" value="` + fnum(set.trailingRestDropPct()) + `">
         </div>
       </div>
+      <input type="hidden" name="auto_split_field" value="1">
+      <label class="check"><input type="checkbox" name="trailing_auto_split" value="1"` + checked(set.TrailingAutoSplit) + `>
+        트레일링 활성화 시 자동 분할 익절 (모델 판단 없이 위 매도 비율만큼 바로 매도)</label>
+      <p class="card-sub">켜면 수익률이 활성화선에 닿는 즉시 익절 검토를 열지 않고 매도 비율만큼 시장가로 팔고, 나머지는 잔여분 추적 폭으로 자동 매도합니다. 분할 뒤 잔여분에는 정기 보유 검토와 추가 상승 재검토가 열리지 않습니다. 1주 보유이거나 매도 비율이 0이면 기존 익절 검토로 동작합니다.</p>
       <p class="card-sub">트레일링 익절 검토는 활성화 때 한 번 열리고, 그 뒤에는 직전 검토 때 수익률보다 위 간격만큼 더 오를 때마다 다시 열립니다(예: +2.2% 검토 후 +4.2%, +6.2%…). 재검토에서 보유를 택하면 트레일링을 이어가고, 매도를 택하면 그 시점에 익절합니다. 재검토 중에도 기준선(최고가 대비 하락 폭)과 손절선은 그대로 동작합니다. 내부 GPT 사용 시 재검토마다 호출 비용이 발생합니다.</p>
       <p class="card-sub">트레일링 익절 검토에서 매도 판단이 나오면 위 비율만큼만 팔고(1주 보유는 전량), 나머지는 모델 검토 없이 잔여분 추적 폭(최고가 대비 하락, 본전 아래로는 내려가지 않음)에 닿을 때 자동 매도합니다. 검토 모델은 보유를 기본으로 하고 구체적 반전 근거가 있을 때만 매도하며, 급등·급락 직후 지표가 현재가보다 늦으면 다음 분봉이 완성될 때까지(최대 2분 30초) 검토를 미룹니다.</p>
 

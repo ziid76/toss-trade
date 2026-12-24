@@ -215,8 +215,17 @@ func (s *store) trackAfter(now time.Time, add func(string), prices map[string]fl
 	trades := s.loadTrades()
 	changed := false
 	for _, v := range trades {
-		if v != nil && v.Status == "CLOSED" && visit(v.Symbol, v.Follow) {
+		if v == nil || v.Status != "CLOSED" {
+			continue
+		}
+		if visit(v.Symbol, v.Follow) {
 			changed = true
+		}
+		// 손절 뒤 가상 시나리오(stop_sim.go)는 매도 사후 추적과 같은 시세·같은 시간 창을 씁니다.
+		if add == nil && v.StopSim != nil && v.Follow != nil && now.Unix()-v.Follow.At < followWindow && time.Unix(v.Follow.At, 0).In(kst).Format("2006-01-02") == day && freshRetryQuote(times[v.Symbol], now.Unix()) {
+			if v.StopSim.observe(v, indexTime(map[string]any{"timestamp": times[v.Symbol]}).Unix(), prices[v.Symbol]) {
+				changed = true
+			}
 		}
 	}
 	if changed && s.saveTrades(trades) != nil {

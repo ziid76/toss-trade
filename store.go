@@ -115,6 +115,8 @@ type TradingSettings struct {
 	// 넓힌 기준선(TrailingRestDropPct)으로 기계적 트레일링을 이어갑니다(기본 50, 0=전량 매도).
 	TrailingPartialPct  *float64 `json:"trailing_partial_pct,omitempty"`
 	TrailingRestDropPct float64  `json:"trailing_rest_drop_pct,omitempty"` // 잔여분 추적 폭(%, 기본 1.5)
+	// 트레일링 활성화선에 닿으면 모델 판단 없이 TrailingPartialPct만큼 바로 팔고 나머지는 잔여분 기준선으로 따라갑니다(기본 끔).
+	TrailingAutoSplit bool `json:"trailing_auto_split,omitempty"`
 }
 
 func defaultTrading() TradingSettings {
@@ -545,6 +547,7 @@ type TradeRecord struct {
 
 	Origin     string    `json:"origin,omitempty"`
 	Follow     *followUp `json:"follow,omitempty"`
+	StopSim    *stopSim  `json:"stop_sim,omitempty"` // 손절 뒤 분할 손절·반등 재매수 가상 기록(stop_sim.go)
 	EntryID    string    `json:"entry_id,omitempty"`
 	MFE        float64   `json:"mfe"`
 	MAE        float64   `json:"mae"`
