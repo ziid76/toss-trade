@@ -3,6 +3,7 @@ package main
 // 진입 신호 필터와 판단 생략 옵션 (2026-12-23).
 //  1. 변동성 하한: 신호 종목의 1분봉 ATR(14)이 하한(%)보다 낮으면 신호를 주문 경로에 올리지 않습니다.
 //     익절선까지 갈 만큼 움직이지 않는 종목을 걸러냅니다. 걸러진 신호도 기록해 이후 가격을 추적합니다.
+//     ATR을 모르면(장 시작 직후, 지표 조회 실패) 신호를 내지 않고 다음 틱에 다시 확인합니다.
 //  2. 당일 실패 차단: 오늘 그 종목의 앞선 매수 신호가 가상 손절(SL)로 끝났으면 그날 다시 신호를 내지 않습니다.
 //  3. 판단 생략: 매수 신호를 모델 판단 없이 바로 주문합니다. 매도 검토와 정기 검토는 그대로 둡니다.
 
@@ -30,7 +31,7 @@ func (t TradingSettings) minAtrPct() float64 {
 // 매수 신호가 모델 판단을 기다리는지.
 func (t TradingSettings) reviewBuys() bool { return t.RequireMuse && !t.SkipBuyReview }
 
-// ATR이 하한보다 낮은지. 지표가 없으면 막지 않습니다(거래량 하한과 같은 원칙).
+// ATR이 하한보다 낮은지. ATR을 모르는 경우는 screenSignals가 따로 보류합니다.
 func lowVolatility(t TradingSettings, q *Indicators) (float64, bool) {
 	min := t.minAtrPct()
 	if min <= 0 || q == nil {
@@ -88,7 +89,7 @@ type entrySignal struct {
 }
 
 // 조건 충족 종목을 모멘텀이 큰 순서로 확인해 신호 종목 하나와 그 지표를 고릅니다.
-// 변동성 하한에 못 미치는 종목은 filtered 신호로 기록하고(이후 가격 추적용) 10분 쿨다운을 건 뒤 다음 순위로 넘어갑니다.
+// 변동성 하한이나 거래량 하한에 못 미치는 종목은 filtered 신호로 기록하고(이후 가격 추적용) 10분 쿨다운을 건 뒤 다음 순위로 넘어갑니다.
 // 지표 조회 부담을 줄이려고 한 틱에 상위 entryFilterProbes개까지만 봅니다. 고른 종목이 없으면 nil.
 func (e *engine) screenSignals(cfg *Config, st *State, set TradingSettings, found []entrySignal, names map[string]string, mode string, budget float64, now time.Time) (*entrySignal, *Indicators) {
 	sort.SliceStable(found, func(i, j int) bool { return found[i].momentum > found[j].momentum })
@@ -108,12 +109,22 @@ func (e *engine) screenSignals(cfg *Config, st *State, set TradingSettings, foun
 				q = fresh
 			}
 		}
-		atr, low := lowVolatility(set, q)
-		if !low {
+		// 거래량 하한도 신호 시점에 봅니다. 승인 뒤에야 막으면 모델 판단만 쓰고 진입하지 못합니다(2026-12-24 기아).
+		var status string
+		if set.minAtrPct() > 0 && (q == nil || !positive(q.Values["atr_pct"])) {
+			// ATR을 모르면 하한을 확인할 수 없으므로 이번 틱에는 신호를 내지 않고 다음 틱에 다시 봅니다.
+			// 장 시작 직후(1분봉 14개 미만)이거나 중간에 거래 없는 분이 있었거나 지표 조회에 실패한 경우입니다.
+			e.blockLog(st, fmt.Sprintf("진입 신호 보류: %s 1분 ATR을 확인하지 못해 변동성 하한을 판정할 수 없습니다(다음 틱에 재확인)", e.label(c.symbol)))
+			continue
+		}
+		if atr, low := lowVolatility(set, q); low {
+			status = fmt.Sprintf("변동성 하한 미달: 1분 ATR %.2f%% < %.2g%%", atr, set.minAtrPct())
+		} else if rv, low := lowRelVolume(set, q); low {
+			status = fmt.Sprintf("거래량 하한 미달: 최근 5분 거래량 평소의 %.2f배 < %.2g배", rv, set.minRelVolume())
+		} else {
 			return c, q
 		}
 		id := "dec" + now.Format("060102150405") + randomHex(3)
-		status := fmt.Sprintf("변동성 하한 미달: 1분 ATR %.2f%% < %.2g%%", atr, set.minAtrPct())
 		e.log(fmt.Sprintf("진입 신호 차단: %s 현재가 %s원, 15분 모멘텀 %+.2f%% · %s (10분 뒤 다시 확인)", e.label(c.symbol), fmtNum(c.price), c.momentum*100, status))
 		e.recordSignal(&SignalRecord{
 			Reason:     fmt.Sprintf("15분 모멘텀 %s · 30분 평균 %s원보다 %.2f%% 높음 · %s", pctString(c.momentum), fmtNum(c.avg30), c.deviation*100, status),

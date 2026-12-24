@@ -1063,7 +1063,7 @@ setInterval(async function(){
           <input type="text" class="num" name="momentum_max_pct" value="` + fnum(set.MomentumMaxPct) + `">
         </div>
         <div>
-          <label class="field">신규 신호 시작 (HH:MM, 기본 09:10)</label>
+          <label class="field">신규 신호 시작 (HH:MM, 기본 09:15 · ATR 계산에 1분봉 14개 필요)</label>
           <input type="text" class="num" name="entry_start" value="` + h(set.entryStartHM()) + `">
         </div>
         <div>

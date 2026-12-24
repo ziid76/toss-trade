@@ -1017,7 +1017,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	}
 	if st.PendingDecision == nil && len(st.Rechecks) == 0 && !set.entryWindow(time.Now(), 0) {
 		e.store.saveState(st)
-		return "신규 신호 생성 시간(09:10~14:30)이 아닙니다."
+		return "신규 신호 생성 시간(" + set.entryStartHM() + "~" + set.entryEndHM() + ")이 아닙니다."
 	}
 	if st.HaltedDate == today {
 		e.blockLog(st, "주문 상태 불명으로 오늘 신규 진입이 중단된 상태입니다.")
@@ -1309,7 +1309,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	best, metrics := e.screenSignals(cfg, st, set, found, names, mode, remainingBudget, now)
 	if best == nil {
 		e.store.saveState(st)
-		return "진입 신호 없음 (변동성 하한 미달)"
+		return "진입 신호 없음 (변동성·거래량 하한 미달)"
 	}
 
 	qtyEst := int64(math.Floor(remainingBudget * 0.995 / best.price))

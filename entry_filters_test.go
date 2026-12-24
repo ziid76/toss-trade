@@ -77,9 +77,23 @@ func TestScreenSignalsSkipsQuietSymbol(t *testing.T) {
 	if best, _ := e.screenSignals(&Config{}, newState(), off, found, map[string]string{}, "paper", 1000000, now); best == nil || best.symbol != "111111" {
 		t.Fatalf("floor off: %+v", best)
 	}
-	// 지표가 없는 종목은 막지 않습니다.
-	if best, q := e.screenSignals(&Config{}, newState(), defaultTrading(), []entrySignal{{symbol: "333333", price: 1000, momentum: 0.01, avg30: 990}}, map[string]string{}, "paper", 1000000, now); best == nil || q != nil {
-		t.Fatal("unknown volatility must pass")
+	// 거래량 하한도 신호 시점에 걸러 모델 판단으로 넘기지 않습니다.
+	s.quant.Store("555555", &Indicators{At: now.Unix(), Values: map[string]float64{"atr_pct": 0.9, "rvol5": 0.88}})
+	thin := newState()
+	if best, _ := e.screenSignals(&Config{}, thin, defaultTrading(), []entrySignal{{symbol: "555555", price: 1000, momentum: 0.01, avg30: 990}}, map[string]string{}, "paper", 1000000, now); best != nil || thin.Cooldown["555555"] == 0 {
+		t.Fatal("thin volume must not signal")
+	}
+	if rows := s.loadSignals(); !strings.Contains(rows[len(rows)-1].OrderStatus, "거래량 하한 미달") || rows[len(rows)-1].FinalDecision != filteredDecision {
+		t.Fatalf("%+v", rows[len(rows)-1])
+	}
+	// ATR을 모르는 종목은 신호를 보류합니다(기록·쿨다운 없이 다음 틱에 재확인). 하한을 끄면 통과합니다.
+	unknown, before := newState(), len(s.loadSignals())
+	quiet := []entrySignal{{symbol: "333333", price: 1000, momentum: 0.01, avg30: 990}}
+	if best, _ := e.screenSignals(&Config{}, unknown, defaultTrading(), quiet, map[string]string{}, "paper", 1000000, now); best != nil || unknown.Cooldown["333333"] != 0 || len(s.loadSignals()) != before || !strings.Contains(unknown.LastBlock, "ATR을 확인하지 못해") {
+		t.Fatalf("unknown volatility must hold: %+v %q", best, unknown.LastBlock)
+	}
+	if best, _ := e.screenSignals(&Config{}, newState(), off, quiet, map[string]string{}, "paper", 1000000, now); best == nil {
+		t.Fatal("floor off must not need ATR")
 	}
 }
 

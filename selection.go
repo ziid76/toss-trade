@@ -160,7 +160,7 @@ func (f *followUp) observe(ts int64, price float64) bool {
 func (s *store) sampleDay(now time.Time, prices map[string]float64, times map[string]string) {
 	day := now.Format("2006-01-02")
 	hm := now.Format("15:04")
-	if hm < entryStart || hm > "15:16" {
+	if hm < basketOpenTime || hm > "15:16" {
 		return
 	}
 	path := s.path("baskets.json")
@@ -186,7 +186,7 @@ func (s *store) sampleDay(now time.Time, prices map[string]float64, times map[st
 		if !positive(prices[sym]) || !freshRetryQuote(times[sym], now.Unix()) || t.Format("2006-01-02") != day {
 			continue
 		}
-		if hm < forceCloseTime && t.Format("15:04") >= entryStart && row.Open == 0 {
+		if hm < forceCloseTime && t.Format("15:04") >= basketOpenTime && row.Open == 0 {
 			row.Open = prices[sym]
 		}
 		if hm >= forceCloseTime && t.Format("15:04") >= forceCloseTime && row.Close == 0 {

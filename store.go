@@ -33,7 +33,8 @@ const (
 	hardDailyLossLimit = 1000000  // 하루 손실 한도로 설정할 수 있는 최대값 (원). 기본값은 rules.go
 	takeProfitRate     = 0.02     // 익절 기본값 +2% (설정으로 조정, rules.go)
 	stopLossRate       = -0.012   // 손절 기본값 -1.2% (설정으로 조정, rules.go)
-	entryStart         = "09:10"
+	entryStart         = "09:15"
+	basketOpenTime     = "09:10" // 선정 주체별 성과의 시작 가격 관측 시각(신호 시작 시각과 별개로 고정)
 	entryEnd           = "14:30"
 	forceCloseTime     = "15:15"
 	marketCloseTime    = "15:30"
@@ -95,7 +96,7 @@ type TradingSettings struct {
 	ApprovalDriftPct float64 `json:"approval_drift_pct,omitempty"` // 승인 후 허용 가격 이탈(%, 기본 1.5)
 	IndexCrashPct    float64 `json:"index_crash_pct,omitempty"`    // 지수 급락 기준(하락 %, 기본 2.0)
 	IndexRecoveryPP  float64 `json:"index_recovery_pp,omitempty"`  // 급락 구간 진입 허용 회복폭(%p, 기본 0.3)
-	EntryStart       string  `json:"entry_start,omitempty"`        // 신규 신호 시작(HH:MM, 기본 09:10)
+	EntryStart       string  `json:"entry_start,omitempty"`        // 신규 신호 시작(HH:MM, 기본 09:15)
 	EntryEnd         string  `json:"entry_end,omitempty"`          // 신규 신호 종료(HH:MM, 기본 14:30)
 	// 손절 타이밍 보완(protect.go). 포인터는 구버전 설정(없음=기본값)과 0(끄기)을 구분합니다.
 	ProfitProtectPct *float64 `json:"profit_protect_pct,omitempty"` // 이 수익률(%)에 닿으면 손절선을 본전으로 올림(기본 1.0, 0=끄기)
