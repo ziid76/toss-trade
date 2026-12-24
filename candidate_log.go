@@ -25,7 +25,7 @@ const candLogKeepDays = 60
 var candStates = map[string]string{
 	"held": "보유 중", "watch": "재검토 대기", "cooldown": "쿨다운", "reentry": "당일 재진입 제한", "stop_limit": "손절 후 재진입 한도 초과",
 	"no_history": "시세 이력 부족", "mom_low": "모멘텀 하한 미달", "mom_high": "모멘텀 상한 초과", "below_avg": "30분 평균 이하",
-	"dev_cap": "30분 평균 이격 상한 초과", "failed_signal": "당일 실패 신호 차단", "eligible": "신호 조건 충족",
+	"dev_cap": "30분 평균 이격 상한 초과", "downtrend": "하락 중 반등(30분 전보다 낮음)", "failed_signal": "당일 실패 신호 차단", "eligible": "신호 조건 충족",
 }
 
 type candRow struct {
@@ -33,6 +33,9 @@ type candRow struct {
 	Symbol string             `json:"s"`
 	Origin string             `json:"o,omitempty"`
 	Price  float64            `json:"p"`
+	Quote  int64              `json:"qt,omitempty"`    // 거래소 시세 시각(unix). 조회 시각(t)과 차이가 크면 묵은 시세입니다
+	Trend  *float64           `json:"tr,omitempty"`    // 30분 추세: 25~35분 전 가격 대비(%)
+	High   float64            `json:"hi,omitempty"`    // 그 시각까지 엔진이 본 장중 최고가
 	Past   float64            `json:"past,omitempty"`  // 모멘텀 기준이 된 12~25분 전 가격
 	Mom    *float64           `json:"mom,omitempty"`   // 15분 모멘텀(%)
 	Avg30  float64            `json:"avg30,omitempty"` // 30분 평균
@@ -54,7 +57,7 @@ func roundN(v float64, n int) float64 {
 func (s *store) candLogFile(day string) string { return s.path("candlog-" + day + ".jsonl") }
 
 // 이번 틱의 후보 종목 상태를 기록합니다. 장중(09:00~15:30)에 시세가 있는 종목만 남깁니다.
-func (e *engine) logCandidates(st *State, set TradingSettings, prices map[string]float64, now time.Time) {
+func (e *engine) logCandidates(st *State, set TradingSettings, prices map[string]float64, times map[string]string, now time.Time) {
 	hm, today, nowUnix := now.Format("15:04"), now.Format("2006-01-02"), now.Unix()
 	if hm < "09:00" || hm > marketCloseTime || now.Weekday() == time.Saturday || now.Weekday() == time.Sunday {
 		return
@@ -74,7 +77,14 @@ func (e *engine) logCandidates(st *State, set TradingSettings, prices map[string
 		if !positive(price) {
 			continue
 		}
-		row := &candRow{T: nowUnix, Symbol: sym, Origin: origins[sym], Price: price}
+		row := &candRow{T: nowUnix, Symbol: sym, Origin: origins[sym], Price: price, High: st.DayHigh[sym]}
+		if t := indexTime(map[string]any{"timestamp": times[sym]}); !t.IsZero() {
+			row.Quote = t.Unix()
+		}
+		trend, trendKnown := trendChange(st.Snapshots[sym], price, nowUnix)
+		if trendKnown {
+			row.Trend = floatPtr(roundN(trend*100, 3))
+		}
 		row.Market, _ = marketForSymbol(sym, markets)
 		if q := st.IndexQuotes[row.Market]; q != nil && q.OK && nowUnix-q.FetchedAt <= 180 {
 			row.Index, row.Idx15 = floatPtr(roundN(q.ChangeRate, 3)), q.Trend15mRate
@@ -113,6 +123,8 @@ func (e *engine) logCandidates(st *State, set TradingSettings, prices map[string
 			row.State = "below_avg"
 		case deviation > set.avg30DeviationCap():
 			row.State = "dev_cap"
+		case !set.AllowReversalSignal && trendKnown && trend < 0:
+			row.State = "downtrend"
 		case failed[sym]:
 			row.State = "failed_signal"
 		default:
@@ -185,14 +197,14 @@ func (s *store) candLogDays() []string {
 var candLogParams = []llmParam{
 	{Name: "date", Type: "string", Description: "YYYY-MM-DD. 생략하면 오늘."},
 	{Name: "symbol", Type: "string", Description: "종목 코드 6자리. 생략하면 전체."},
-	{Name: "state", Type: "string", Description: "상태 하나만: eligible | held | watch | cooldown | reentry | stop_limit | no_history | mom_low | mom_high | below_avg | dev_cap | failed_signal."},
+	{Name: "state", Type: "string", Description: "상태 하나만: eligible | held | watch | cooldown | reentry | stop_limit | no_history | mom_low | mom_high | below_avg | dev_cap | downtrend | failed_signal."},
 	{Name: "from", Type: "string", Description: "시작 시각 HH:MM."},
 	{Name: "to", Type: "string", Description: "종료 시각 HH:MM."},
 	{Name: "offset", Type: "integer", Description: "건너뛸 행 수(nextOffset으로 이어서 조회)."},
 	{Name: "limit", Type: "integer", Description: "최대 행 수(기본 500, 최대 5000). 시간순."},
 }
 
-var candCSVHead = []string{"date", "time", "symbol", "name", "origin", "price", "pastPrice", "momentumPct", "avg30", "avg30DeviationPct", "state", "rank",
+var candCSVHead = []string{"date", "time", "quoteTime", "quoteAgeSec", "staleQuote", "symbol", "name", "origin", "price", "dayHigh", "fromHighPct", "trend30Pct", "pastPrice", "momentumPct", "avg30", "avg30DeviationPct", "state", "rank",
 	"market", "indexChangePct", "index15mPct", "indicatorAgeSec", "atr_pct", "rvol5", "rs15_pp", "roc1_pct", "roc5_pct", "roc15_pct", "roc30_pct", "vwap", "ema5", "ema20", "spread_pct"}
 
 // 후보 관측 기록 조회. 집계(상태별 건수)는 조건에 맞는 전체, 행은 offset·limit 범위만 돌려줍니다.
@@ -236,6 +248,19 @@ func (s *server) candidateLog(args map[string]any, today string) (map[string]any
 			}
 			row := map[string]any{"date": date, "time": time.Unix(r.T, 0).In(kst).Format("15:04:05"), "symbol": r.Symbol, "name": names[r.Symbol], "origin": r.Origin,
 				"price": r.Price, "state": r.State, "market": r.Market}
+			if r.Quote > 0 {
+				// 장 시작 전 시각이거나 조회보다 2분 넘게 이른 시세는 묵은 값입니다(전일 종가·예상가 등).
+				open := time.Unix(r.T, 0).In(kst)
+				open = time.Date(open.Year(), open.Month(), open.Day(), 9, 0, 0, 0, kst)
+				row["quoteTime"], row["quoteAgeSec"] = time.Unix(r.Quote, 0).In(kst).Format("15:04:05"), r.T-r.Quote
+				row["staleQuote"] = r.Quote < open.Unix() || r.T-r.Quote > 120
+			}
+			if r.Trend != nil {
+				row["trend30Pct"] = *r.Trend
+			}
+			if r.High > 0 {
+				row["dayHigh"], row["fromHighPct"] = r.High, roundN((r.Price/r.High-1)*100, 3)
+			}
 			if r.Mom != nil {
 				row["pastPrice"], row["momentumPct"], row["avg30"] = r.Past, *r.Mom, r.Avg30
 			}
@@ -259,7 +284,7 @@ func (s *server) candidateLog(args map[string]any, today string) (map[string]any
 	}
 	out := map[string]any{"date": date, "total": total, "returned": len(rows), "offset": offset, "countsByState": counts, "rows": rows,
 		"availableDates": s.store.candLogDays(), "states": candStates,
-		"note": "엔진이 매 분 후보 종목마다 남긴 관측입니다. state는 그 분에 신호가 나오지 않은 첫 번째 사유이고 eligible은 신호 조건을 충족한 종목입니다(rank 1이 그 분의 신호 후보). 실제 신호와 처리 결과는 signals에서 같은 시각·종목으로 찾습니다. momentumPct는 12~25분 전 가격(pastPrice) 대비이며, indicators는 그 시각에 엔진이 이미 갖고 있던 값이라 대부분의 행에는 없습니다. REST는 format=csv로 내려받을 수 있습니다.",
+		"note": "엔진이 매 분 후보 종목마다 남긴 관측입니다. state는 그 분에 신호가 나오지 않은 첫 번째 사유이고 eligible은 신호 조건을 충족한 종목입니다(rank 1이 그 분의 신호 후보). 실제 신호와 처리 결과는 signals에서 같은 시각·종목으로 찾습니다. quoteTime은 거래소 시세 시각이고 staleQuote가 true면 장 시작 전 값이거나 2분 넘게 묵은 시세라 엔진의 모멘텀 계산에는 쓰이지 않습니다. trend30Pct는 25~35분 전 가격 대비, dayHigh·fromHighPct는 그 시각까지 엔진이 본 장중 최고가와 그 대비 낙폭입니다. momentumPct는 12분 이상 지난 가장 가까운 가격(pastPrice) 대비이며, indicators는 그 시각에 엔진이 이미 갖고 있던 값이라 대부분의 행에는 없습니다. REST는 format=csv로 내려받을 수 있습니다.",
 	}
 	if next := offset + len(rows); next < total {
 		out["nextOffset"] = next

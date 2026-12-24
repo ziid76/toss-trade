@@ -588,6 +588,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		st.TradesToday = 0
 		st.StopLossCount = nil
 		st.StopPlan = nil
+		st.DayHigh = nil
 		st.Entered = nil
 		st.RealizedToday = 0
 		st.LastBlock = ""
@@ -780,8 +781,12 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			}
 		}
 		st.Snapshots[sym] = kept
+		if st.DayHigh == nil {
+			st.DayHigh = map[string]float64{}
+		}
+		st.DayHigh[sym] = math.Max(st.DayHigh[sym], price)
 	}
-	e.logCandidates(st, set, prices, now)
+	e.logCandidates(st, set, prices, times, now)
 
 	// 3) 보유 포지션 청산 판단 (모드 꺼짐이어도 보유분은 관리).
 	// 익절/손절은 포지션별, 강제 청산·전일 청산은 전 포지션 대상입니다.
@@ -1295,6 +1300,12 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 				e.label(sym), deviation*100, set.avg30DeviationCap()*100))
 			continue
 		}
+		if tr, known := trendChange(st.Snapshots[sym], price, nowUnix); !set.AllowReversalSignal && known && tr < 0 {
+			// 하락 중 반등: 최근 12분은 올랐지만 30분 전보다는 낮습니다. 같은 종목 안내는 10분에 한 번만 남깁니다.
+			e.noteOnce(fmt.Sprintf("reversal:%s:%d", sym, nowUnix/600), fmt.Sprintf("진입 신호 억제: %s 15분 모멘텀 %+.2f%%이지만 30분 전보다 %.2f%% 낮아 하락 중 반등으로 보고 신호를 내지 않습니다",
+				e.label(sym), momentum*100, -tr*100))
+			continue
+		}
 		if failed[sym] {
 			e.noteOnce("failed:"+today+":"+sym, fmt.Sprintf("진입 신호 차단: %s 오늘 앞선 신호가 가상 손절로 끝나 당일에는 신호를 다시 내지 않습니다", e.label(sym)))
 			continue
@@ -1309,7 +1320,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	best, metrics := e.screenSignals(cfg, st, set, found, names, mode, remainingBudget, now)
 	if best == nil {
 		e.store.saveState(st)
-		return "진입 신호 없음 (변동성·거래량 하한 미달)"
+		return "진입 신호 없음 (변동성·거래량·추세 조건 미달)"
 	}
 
 	qtyEst := int64(math.Floor(remainingBudget * 0.995 / best.price))

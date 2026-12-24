@@ -165,6 +165,9 @@ func (t TradingSettings) rulesSummary() string {
 	if !t.AllowFailedSignal {
 		s += ", 당일 실패 신호 종목 차단"
 	}
+	if !t.AllowReversalSignal {
+		s += ", 하락 중 반등 차단"
+	}
 	if !t.reviewBuys() {
 		s += ", 매수는 모델 판단 없이 진입"
 	}

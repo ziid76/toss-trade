@@ -5,6 +5,8 @@ package main
 //     익절선까지 갈 만큼 움직이지 않는 종목을 걸러냅니다. 걸러진 신호도 기록해 이후 가격을 추적합니다.
 //     ATR을 모르면(장 시작 직후, 지표 조회 실패) 신호를 내지 않고 다음 틱에 다시 확인합니다.
 //  2. 당일 실패 차단: 오늘 그 종목의 앞선 매수 신호가 가상 손절(SL)로 끝났으면 그날 다시 신호를 내지 않습니다.
+//  4. 하락 중 반등 차단(2026-12-24): 엔진 모멘텀은 최근 12분 남짓의 변화라, 계속 내리던 종목이 잠깐 튀어도 조건을 충족합니다
+//     (12-23 AP위성, 12-24 유니온). 30분 전보다 낮거나 분봉 15·30분 변화율이 음수이면 신호를 내지 않습니다.
 //  3. 판단 생략: 매수 신호를 모델 판단 없이 바로 주문합니다. 매도 검토와 정기 검토는 그대로 둡니다.
 
 import (
@@ -79,6 +81,45 @@ func (e *engine) prepareEntry(st *State, set TradingSettings, symbol string, q *
 	return "", true
 }
 
+// 엔진 시세 표본 기준 30분 추세: 25~35분 전 가격 대비 등락률(비율).
+// 장 초반이라 그만큼 오래된 표본이 없으면 12분 이상 지난 가장 오래된 표본(대개 시가 부근)과 비교합니다.
+func trendChange(points [][2]float64, price float64, now int64) (float64, bool) {
+	var ref float64
+	for _, pt := range points {
+		if ts := int64(pt[0]); ts >= now-2100 && ts <= now-1500 && positive(pt[1]) {
+			ref = pt[1]
+			break
+		}
+	}
+	if !positive(ref) && len(points) > 0 && int64(points[0][0]) <= now-720 && int64(points[0][0]) > now-1500 {
+		ref = points[0][1]
+	}
+	if !positive(ref) || !positive(price) {
+		return 0, false
+	}
+	return (price - ref) / ref, true
+}
+
+// 분봉 기준 하락 중 반등인지: 1분봉 15분 또는 30분 변화율이 음수. 값이 없는 구간은 판정하지 않습니다.
+func reversing(t TradingSettings, q *Indicators) (string, bool) {
+	if t.AllowReversalSignal || q == nil {
+		return "", false
+	}
+	r15, ok15 := q.Values["roc15_pct"]
+	r30, ok30 := q.Values["roc30_pct"]
+	if !(ok15 && r15 < 0) && !(ok30 && r30 < 0) {
+		return "", false
+	}
+	note := "분봉"
+	if ok15 {
+		note += fmt.Sprintf(" 15분 %+.2f%%", r15)
+	}
+	if ok30 {
+		note += fmt.Sprintf(" 30분 %+.2f%%", r30)
+	}
+	return note, true
+}
+
 // 한 틱에서 신호 조건을 충족한 종목.
 type entrySignal struct {
 	symbol    string
@@ -121,6 +162,8 @@ func (e *engine) screenSignals(cfg *Config, st *State, set TradingSettings, foun
 			status = fmt.Sprintf("변동성 하한 미달: 1분 ATR %.2f%% < %.2g%%", atr, set.minAtrPct())
 		} else if rv, low := lowRelVolume(set, q); low {
 			status = fmt.Sprintf("거래량 하한 미달: 최근 5분 거래량 평소의 %.2f배 < %.2g배", rv, set.minRelVolume())
+		} else if note, down := reversing(set, q); down {
+			status = "하락 중 반등: " + note
 		} else {
 			return c, q
 		}

@@ -254,6 +254,10 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			if form.Has("entry_filter_fields") {
 				minAtr, allowFailed, skipBuy = floatPtr(pct("min_atr_pct")), !form.Has("block_failed_signal"), form.Has("skip_buy_review")
 			}
+			allowReversal := prev.AllowReversalSignal
+			if form.Has("reversal_field") {
+				allowReversal = !form.Has("block_reversal_signal")
+			}
 			cfg.Trading = normalizeTrading(TradingSettings{
 				Mode:             mode,
 				Budget:           budget,
@@ -294,6 +298,7 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				MinAtrPct:             minAtr,
 				AllowFailedSignal:     allowFailed,
 				SkipBuyReview:         skipBuy,
+				AllowReversalSignal:   allowReversal,
 				TrailingRecheckPct:    floatPtr(pct("trailing_recheck_pct")),
 				TrailingPartialPct:    floatPtr(pct("trailing_partial_pct")),
 				TrailingRestDropPct:   pct("trailing_rest_drop_pct"),
@@ -1024,6 +1029,8 @@ setInterval(async function(){
       <input type="hidden" name="entry_filter_fields" value="1">
       <label class="check"><input type="checkbox" name="skip_buy_review" value="1"` + checked(set.SkipBuyReview) + `>매수 신호는 모델 판단을 기다리지 않고 바로 주문 (매도 검토와 정기 보유 검토는 유지)</label>
       <label class="check"><input type="checkbox" name="block_failed_signal" value="1"` + checked(!set.AllowFailedSignal) + `>당일 실패 신호 종목 차단 (오늘 앞선 신호가 가상 손절로 끝난 종목은 그날 신호를 다시 내지 않음)</label>
+      <input type="hidden" name="reversal_field" value="1">
+      <label class="check"><input type="checkbox" name="block_reversal_signal" value="1"` + checked(!set.AllowReversalSignal) + `>하락 중 반등 신호 차단 (30분 전보다 낮거나 분봉 15·30분 변화율이 음수이면 신호를 내지 않음)</label>
 
       <label class="check"><input type="checkbox" name="allow_same_day_reentry"` + checked(set.AllowSameDayReentry) + `>동일 종목 당일 재진입 허용 (기본 차단 · 허용 시에도 손절 제한 유지)</label>
       <h3 class="report-head">재진입과 가격 제한</h3>

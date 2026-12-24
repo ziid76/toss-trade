@@ -107,6 +107,8 @@ type TradingSettings struct {
 	MinAtrPct         *float64 `json:"min_atr_pct,omitempty"`         // 신호 종목의 1분봉 ATR(14) 하한(%, 기본 0.5, 0=끄기)
 	AllowFailedSignal bool     `json:"allow_failed_signal,omitempty"` // 오늘 가상 손절로 끝난 신호가 있던 종목의 재신호 허용(기본 차단)
 	SkipBuyReview     bool     `json:"skip_buy_review,omitempty"`     // 매수 신호를 모델 판단 없이 바로 주문(매도 검토는 유지)
+	// 하락 중 반등 신호 허용(기본 차단). 차단하면 30분 전보다 낮거나 분봉 15·30분 변화가 음수인 종목에는 신호를 내지 않습니다.
+	AllowReversalSignal bool `json:"allow_reversal_signal,omitempty"`
 	// 트레일링 보유 중 추가 상승 재검토 간격(%p). 직전 검토 때 수익률보다 이만큼 더 오르면 익절 검토를 다시 엽니다(기본 2, 0=끄기).
 	TrailingRecheckPct *float64 `json:"trailing_recheck_pct,omitempty"`
 	// 트레일링 익절 검토에서 매도 판단이 나오면 이 비율(%)만 팔고 나머지는 모델 검토 없이
@@ -391,6 +393,7 @@ type State struct {
 	Cooldown      map[string]int64   `json:"cooldown"`
 	StopLossCount map[string]int     `json:"stop_loss_count,omitempty"` // 오늘 종목별 손절 청산 횟수(날짜 바뀌면 리셋)
 	StopPlan      map[string]float64 `json:"stop_plan,omitempty"`       // 승인 시점에 정한 종목별 손절 폭(%). 체결되면 포지션으로 옮깁니다
+	DayHigh       map[string]float64 `json:"day_high,omitempty"`        // 오늘 장중 관측 최고가(후보 관측 기록용, 날짜 바뀌면 리셋)
 	AccountSeq    string             `json:"account_seq"`
 	LastRun       int64              `json:"last_run"`
 

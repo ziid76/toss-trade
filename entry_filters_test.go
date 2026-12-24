@@ -39,6 +39,60 @@ func TestEntryFilterSettings(t *testing.T) {
 	}
 }
 
+// 하락 중 반등: 최근 12분은 올랐어도 30분 전보다 낮거나 분봉 변화율이 음수이면 신호를 내지 않습니다.
+func TestReversalBlocked(t *testing.T) {
+	now := int64(100000)
+	falling := [][2]float64{}
+	for i := int64(34); i >= 0; i-- { // 34분 전 3,000원에서 12분 전 2,855원까지 내린 뒤 2,885원으로 반등
+		price := 2855.0
+		if i > 12 {
+			price = 2855 + float64(i-12)*6.6
+		}
+		falling = append(falling, [2]float64{float64(now - i*60), price})
+	}
+	if tr, ok := trendChange(falling, 2885, now); !ok || tr >= 0 {
+		t.Fatalf("bounce inside a decline must read as down: %v %v", tr, ok)
+	}
+	if m, _, _ := entryMetrics(falling, 2885, now, defaultTrading()); m < 0.01 {
+		t.Fatalf("the 12-minute momentum reads this bounce as a rise: %v", m)
+	}
+	if tr, ok := trendChange(falling[20:], 2885, now); !ok || tr <= 0 { // 장 초반: 14분 전 표본이 가장 오래된 값
+		t.Fatalf("early session compares with the oldest sample: %v %v", tr, ok)
+	}
+	if _, ok := trendChange(falling[30:], 2885, now); ok {
+		t.Fatal("under 12 minutes of history is unknown")
+	}
+	set := defaultTrading()
+	q := &Indicators{Values: map[string]float64{"atr_pct": 1.38, "rvol5": 2, "roc15_pct": -1.04, "roc30_pct": -2.22}}
+	if note, down := reversing(set, q); !down || note != "분봉 15분 -1.04% 30분 -2.22%" {
+		t.Fatalf("%q %v", note, down)
+	}
+	q.Values["roc15_pct"], q.Values["roc30_pct"] = 0.5, 0.1
+	if _, down := reversing(set, q); down {
+		t.Fatal("rising on both horizons must pass")
+	}
+	delete(q.Values, "roc30_pct")
+	if _, down := reversing(set, q); down {
+		t.Fatal("a missing horizon is not judged")
+	}
+	q.Values["roc30_pct"] = -0.72
+	e, s := testEngine(t)
+	wall := time.Now().In(kst)
+	q.At = wall.Unix()
+	s.quant.Store("211270", q)
+	st := newState()
+	if best, _ := e.screenSignals(&Config{}, st, set, []entrySignal{{symbol: "211270", price: 13820, momentum: 0.0125, avg30: 13810}}, map[string]string{}, "live", 500000, wall); best != nil || st.Cooldown["211270"] == 0 {
+		t.Fatal("reversal must not signal")
+	}
+	if rows := s.loadSignals(); len(rows) != 1 || rows[0].FinalDecision != filteredDecision || !strings.Contains(rows[0].OrderStatus, "하락 중 반등: 분봉 15분 +0.50% 30분 -0.72%") {
+		t.Fatalf("%+v", rows)
+	}
+	set.AllowReversalSignal = true
+	if best, _ := e.screenSignals(&Config{}, newState(), set, []entrySignal{{symbol: "211270", price: 13820, momentum: 0.0125, avg30: 13810}}, map[string]string{}, "live", 500000, wall); best == nil {
+		t.Fatal("option off must pass")
+	}
+}
+
 func TestFailedSignals(t *testing.T) {
 	got := failedSignals([]*SignalRecord{
 		{Symbol: "111111", Side: "BUY", Date: "2026-12-23", Outcome: "SL"},
@@ -121,8 +175,10 @@ func TestCandidateLogAndLatestPrice(t *testing.T) {
 	s.saveSignals([]*SignalRecord{{ID: "x", Symbol: "444444", Side: "BUY", Date: day, Outcome: "SL", SignalPrice: 10000}})
 	set := defaultTrading()
 	set.Mode = "paper"
-	e.logCandidates(st, set, map[string]float64{"111111": 10100, "222222": 10010, "333333": 5000, "444444": 10090}, now)
-	e.logCandidates(st, set, map[string]float64{"111111": 10100}, now.Add(18*time.Hour)) // 장외 시각은 기록하지 않습니다
+	st.DayHigh = map[string]float64{"111111": 10200}
+	stamps := map[string]string{"111111": now.Add(-3 * time.Second).Format(time.RFC3339), "222222": now.Add(-2 * time.Hour).Format(time.RFC3339)}
+	e.logCandidates(st, set, map[string]float64{"111111": 10100, "222222": 10010, "333333": 5000, "444444": 10090}, stamps, now)
+	e.logCandidates(st, set, map[string]float64{"111111": 10100}, nil, now.Add(18*time.Hour)) // 장외 시각은 기록하지 않습니다
 	srv := &server{store: s, engine: e}
 	out, err := srv.candidateLog(map[string]any{"date": day}, day)
 	if err != nil || out["total"] != 4 {
@@ -131,6 +187,12 @@ func TestCandidateLogAndLatestPrice(t *testing.T) {
 	states := map[string]string{}
 	for _, row := range out["rows"].([]map[string]any) {
 		states[row["symbol"].(string)] = row["state"].(string)
+		if row["symbol"] == "111111" && (row["quoteTime"] != "10:29:57" || row["staleQuote"] != false || row["dayHigh"] != 10200.0 || row["fromHighPct"] != -0.98 || row["trend30Pct"] != 1.0) {
+			t.Fatalf("quote time and trend: %v", row)
+		}
+		if row["symbol"] == "222222" && row["staleQuote"] != true {
+			t.Fatalf("stale quote not flagged: %v", row)
+		}
 		if row["symbol"] == "111111" && (row["rank"] != 1 || row["momentumPct"] != 1.0 || row["indexChangePct"] != -0.42 || row["time"] != "10:30:00") {
 			t.Fatalf("eligible row: %v", row)
 		}
@@ -139,7 +201,7 @@ func TestCandidateLogAndLatestPrice(t *testing.T) {
 		t.Fatal(states)
 	}
 	one, _ := srv.candidateLog(map[string]any{"date": day, "state": "eligible", "from": "10:00", "to": "11:00"}, day)
-	if one["total"] != 1 || !strings.HasPrefix(candidateCSV(one), "date,time,symbol") || !strings.Contains(candidateCSV(one), day+",10:30:00,111111,") {
+	if one["total"] != 1 || !strings.HasPrefix(candidateCSV(one), "date,time,quoteTime,") || !strings.Contains(candidateCSV(one), day+",10:30:00,10:29:57,3,false,111111,") {
 		t.Fatalf("%v\n%s", one, candidateCSV(one))
 	}
 	if _, err := srv.candidateLog(map[string]any{"state": "nope"}, day); err == nil {
