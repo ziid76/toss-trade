@@ -34,10 +34,7 @@ const (
 	takeProfitRate     = 0.02     // 익절 기본값 +2% (설정으로 조정, rules.go)
 	stopLossRate       = -0.012   // 손절 기본값 -1.2% (설정으로 조정, rules.go)
 	entryStart         = "09:15"
-	basketOpenTime     = "09:10" // 선정 주체별 성과의 시작 가격 관측 시각(신호 시작 시각과 별개로 고정)
 	entryEnd           = "14:30"
-	forceCloseTime     = "15:15"
-	marketCloseTime    = "15:30"
 
 	decisionWaitSeconds  = 1200 // Muse 판단 대기 최대 20분
 	candidatesMaxAgeDays = 4    // 후보 목록 유효 기간(주말 포함)

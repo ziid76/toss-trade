@@ -61,6 +61,9 @@ systemctl enable --now toss-aws-server
 sleep 1
 systemctl --no-pager --lines=5 status toss-aws-server || true
 
+echo "== 후보 관측 서비스 설치 =="
+bash "$SCRIPT_DIR/install-universe-shadow.sh"
+
 echo "== 4. Caddy 설치 (HTTPS 자동 발급) =="
 if ! command -v caddy >/dev/null 2>&1; then
   if [ "$PKG" = apt ]; then

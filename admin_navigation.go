@@ -130,7 +130,7 @@ body:has(dialog[open]){overflow:hidden}
 <h3 class="report-head">종목 선정과 매수 판단</h3>
 <div class="report-grid">
 <button type="button" class="report-link" data-open="simulation"><span>매수 전략 모의 비교<small>같은 가격 경로에서 즉시 매수와 관찰 후 매수의 성과 비교</small></span></button>
-<button type="button" class="report-link" data-open="morning"><span>오전 종목 추천<small>오전 8시 추천 종목과 선정 근거</small></span></button>
+<button type="button" class="report-link" data-open="morning"><span>오전 종목 추천<small>개장 전 추천 종목과 선정 근거</small></span></button>
 <button type="button" class="report-link" data-open="candidates"><span>매수 후보와 시장 지수<small>선정 주체별 후보와 지수 회복폭</small></span></button>
 <button type="button" class="report-link" data-open="retry"><span>매수 재검토<small>유보된 신호의 회차별 판단 근거</small></span></button>
 <button type="button" class="report-link" data-open="quant"><span>매수 지표와 체결 성과<small>판단 시점 지표와 실제 체결 결과 비교</small></span></button>

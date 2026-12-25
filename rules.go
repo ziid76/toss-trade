@@ -134,8 +134,9 @@ func (t TradingSettings) entryEndHM() string {
 
 // 신규 신호 생성 가능 시간인지. deadline이 0이 아니면 이미 만들어진 신호의 유효 기한을 봅니다.
 func (t TradingSettings) entryWindow(now time.Time, deadline int64) bool {
+	day := krxDay(now)
 	hm := now.In(kst).Format("15:04")
-	if hm < t.entryStartHM() || hm >= forceCloseTime {
+	if !day.beforeForce(now) || hm < day.entryStart(t) {
 		return false
 	}
 	if deadline == 0 {

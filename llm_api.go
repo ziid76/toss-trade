@@ -42,7 +42,7 @@ var llmTools = []llmTool{
 		llmParam{Name: "wait", Type: "integer", Description: "관찰 분 3(기본), 5"},
 		llmParam{Name: "horizon", Type: "integer", Description: "신호 후 평가 종료 분 10, 15, 30(기본), 60"},
 		llmParam{Name: "filter", Type: "string", Description: "trend(기본): 신호가 상회·최근 2구간 비하락·마지막 상승. reference: 추가로 신호 VWAP·EMA5 이상. volume: 추가로 RVOL5 ≥ 1.2. adaptive: 100점 평가·상대강도·재관찰·연속 손절 제한·시간 청산"})},
-	{Name: "universe_shadow", Description: "주문 없는 후보군 비교. 기존·고정40·재선정40 신호와 편입·제외 후 15/30/60분 수익률 및 결측 건수. 시각은 09:00부터 경과 분.", Params: []llmParam{{Name: "date", Type: "string", Description: "YYYY-MM-DD (기본 오늘)"}}},
+	{Name: "universe_shadow", Description: "주문 없는 후보군 비교. 기존·고정40·재선정40 신호와 편입·제외 후 15/30/60분 수익률 및 결측 건수. 시각은 당일 정규장 개장부터 경과 분.", Params: []llmParam{{Name: "date", Type: "string", Description: "YYYY-MM-DD (기본 오늘)"}}},
 	{Name: "candidate_log", Description: "후보 종목 관측 기록: 엔진이 매 분 후보 종목마다 본 가격, 15분 모멘텀, 30분 평균 이격, 신호가 나오지 않은 사유(state), 조건 충족 순위, 지수 등락률. 신호가 나오지 않은 종목까지 사후 분석할 때 씁니다. 날짜별 조회, nextOffset으로 계속.", Params: candLogParams},
 	{Name: "status", Description: "현재 상황: 거래 모드, 적용 중인 손절·익절·신호 규칙, 한도, 보유 포지션과 평가손익, 오늘 실현손익, 판단 대기 중인 매수·매도 신호, 진입 후보, 지수 상태, 엔진 최근 실행 결과."},
 	{Name: "daily", Description: "하루 거래 결과 평가용 자료: 그날의 요약(매수·매도 건수, 실현손익, 승패), 거래 목록, 신호별 모델 판단과 최종 결정, 신호 이후 최대 상승·하락폭, 경고 로그, 오전 후보 보고서.",
@@ -60,7 +60,7 @@ var llmTools = []llmTool{
 			{Name: "minRs15", Type: "number", Description: "강화 조건의 시장 대비 강도 하한(%p, 기본 0.6). 다른 기준을 가정해 볼 때."}, {Name: "minVsVwap", Type: "number", Description: "강화 조건의 VWAP 대비 하한(%, 기본 0)."},
 			{Name: "rows", Type: "boolean", Description: "true면 신호별 결과 행(최대 500건)도 돌려줍니다."}}},
 	{Name: "settings", Description: "현재 거래 설정 전체(손절·익절선, 신호 조건, 매도 방식, 한도)와 GPT 모델 구성. 키·토큰은 포함하지 않습니다."},
-	{Name: "morning", Description: "오전 8시 GPT 후보 보고서: 실행 상태, 실패 원인, 선정 종목, 종목 정보 확인 결과, 출처, 점검 항목.",
+	{Name: "morning", Description: "개장 전 GPT 후보 보고서: 실행 상태, 실패 원인, 선정 종목, 종목 정보 확인 결과, 출처, 점검 항목.",
 		Params: []llmParam{{Name: "date", Type: "string", Description: "YYYY-MM-DD. 생략하면 가장 최근 보고서."}}},
 	{Name: "submit_judgment", Command: true, Description: "대기 중인 신호에 대한 판단을 제출합니다(Muse가 쓰는 decision 명령과 같음). model이 관리 화면의 주모델과 같으면 실제 주문 판단으로 적용되고, 다르면 참고 판단으로만 기록됩니다. 반드시 자신의 모델 이름을 쓰세요.",
 		Params: []llmParam{{Name: "decisionId", Type: "string", Description: "status의 pendingDecision.id 또는 pendingSells[].id.", Required: true}, {Name: "action", Type: "string", Description: "매수 신호: approve | reject | hold. 매도 검토: sell | hold.", Required: true}, {Name: "model", Type: "string", Description: "판단한 모델 이름(예: claude, gemini).", Required: true}, {Name: "reason", Type: "string", Description: "판단 근거(500자 이내)."}}},
@@ -327,12 +327,14 @@ func tradeJSON(t *TradeRecord) map[string]any {
 }
 
 func rulesJSON(set TradingSettings) map[string]any {
+	session := krxDay(time.Now())
 	return map[string]any{
 		"summary":       set.rulesSummary(),
 		"takeProfitPct": set.takeProfitRate() * 100, "stopLossPct": -set.stopLossRate() * 100, "stopLossAmount": set.StopLossAmount,
 		"sellMode": sellModeLabel(set.SellMode), "partialTakeProfitPct": set.PartialTakeProfitPct,
 		"trailingActivationPct": set.TrailingActivationPct, "trailingDropPct": set.TrailingDropPct,
-		"entryStart": set.entryStartHM(), "entryEnd": set.entryEndHM(), "forceClose": forceCloseTime,
+		"entryStart": session.entryStart(set), "entryEnd": set.entryEndHM(), "forceClose": session.force().Format("15:04"),
+		"krxDate": session.open.Format(time.DateOnly), "marketOpen": session.open.Format("15:04"), "marketClose": session.close.Format("15:04"), "calendarBlock": session.reason(),
 		"momentumMinPct": set.momentumMin() * 100, "momentumMaxPct": set.momentumMax() * 100,
 		"avg30DeviationCapPct": set.avg30DeviationCap() * 100, "approvalDriftPct": set.approvalDrift() * 100,
 		"indexCrashPct": set.indexCrashRate(), "indexRecoveryPP": set.indexRecoveryMin(),
@@ -644,11 +646,12 @@ func (s *server) llmPerformance(days int, mode string) map[string]any {
 }
 
 func (s *server) llmSettings() map[string]any {
+	session := krxDay(time.Now())
 	set := s.store.tradingSettings()
 	c := s.store.gptSettings()
 	return map[string]any{
 		"trading": set, "rules": rulesJSON(set), "perPositionLimit": positionLimit(set),
-		"hardCaps": map[string]any{"budget": hardBudgetCap, "maxTradesPerDay": hardMaxTrades, "maxPositions": maxPositions, "dailyLossLimit": hardDailyLossLimit, "forceClose": forceCloseTime, "marketClose": marketCloseTime},
+		"hardCaps": map[string]any{"budget": hardBudgetCap, "maxTradesPerDay": hardMaxTrades, "maxPositions": maxPositions, "dailyLossLimit": hardDailyLossLimit, "forceClose": session.force().Format("15:04"), "marketClose": session.close.Format("15:04")},
 		"ai": map[string]any{"mode": c.Mode, "leadModel": c.Model, "backupModel": c.BackupModel, "compareModels": c.CompareModels, "waitSeconds": c.Wait,
 			"morningModel": c.MorningModel, "morningInclude": c.MorningInclude, "morningLive": c.MorningLive, "keyConfigured": c.Key != ""},
 		"alertsConfigured": alertConfigured(),

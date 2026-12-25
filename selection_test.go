@@ -78,8 +78,7 @@ func TestIndependentUniverseAndReturns(t *testing.T) {
 func TestMultiSellAPI(t *testing.T) {
 	e, s := testEngine(t)
 	s.saveConfig(&Config{ProxyToken: "test"})
-	now := time.Now().In(kst)
-	now = time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, kst)
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, kst)
 	st := newState()
 	set := defaultTrading()
 	set.Mode = "paper"

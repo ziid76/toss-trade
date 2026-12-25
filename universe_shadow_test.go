@@ -123,6 +123,11 @@ func TestUniverseWindowAndPath(t *testing.T) {
 }
 
 func TestUniverseCaptureAndReplay(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { testUniverseCapture(t, krxTime(t, "2026-12-24 09:00"), 390, 11) })
+	t.Run("delayed", func(t *testing.T) { testUniverseCapture(t, krxTime(t, "2027-01-04 10:00"), 330, 9) })
+}
+
+func testUniverseCapture(t *testing.T, start time.Time, minutes, rounds int) {
 	st, err := newStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +150,6 @@ func TestUniverseCaptureAndReplay(t *testing.T) {
 	if err = writeJSONAtomic(filepath.Join(dir, "pool.json"), pool); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Date(2026, 12, 24, 9, 0, 0, 0, kst)
 	day := start.Format(time.DateOnly)
 	now := start.Add(-10 * time.Minute)
 	requests := 0
@@ -200,7 +204,7 @@ func TestUniverseCaptureAndReplay(t *testing.T) {
 	if err = os.WriteFile(st.candLogFile(day), []byte(line), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for n := 30; n <= 390; n += 30 {
+	for n := 30; n <= minutes; n += 30 {
 		now = start.Add(time.Duration(n)*time.Minute + time.Second)
 		if err = f.step(); err != nil {
 			t.Fatal(err)
@@ -211,7 +215,7 @@ func TestUniverseCaptureAndReplay(t *testing.T) {
 		}
 	}
 	d, err := f.state(day)
-	if err != nil || len(d.Rounds) != 11 || len(d.Fixed) != min(size, 40) || d.Through != 390 || d.Rounds[1].Effective != 31 {
+	if err != nil || len(d.Rounds) != rounds || len(d.Fixed) != min(size, 40) || d.Through != minutes || d.Rounds[1].Effective != 31 {
 		t.Fatal("schedule", err)
 	}
 	if size > 40 && (len(d.Rounds[1].Added) != 10 || len(d.Rounds[1].Removed) != 10 || len(d.Rounds[1].Dynamic) != 40) {
@@ -226,6 +230,9 @@ func TestUniverseCaptureAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := raw.(universeReport)
+	if !strings.Contains(report.Note, start.Format("15:04")) {
+		t.Fatal(report.Note)
+	}
 	if report.Groups["B"].Returns[60].N == 0 || (size == 2 && report.Groups["B"].Counts["signal"] != report.Groups["C"].Counts["signal"]) || report.Groups["A"].Counts["signal"] == 0 {
 		t.Fatalf("A=%+v B=%+v C=%+v", report.Groups["A"], report.Groups["B"], report.Groups["C"])
 	}

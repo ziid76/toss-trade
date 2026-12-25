@@ -42,7 +42,7 @@ func (s *store) performancePanel() string {
 	readJSON(s.path("baskets.json"), &days)
 	trades := s.loadTrades()
 	signals := s.loadSignals()
-	b.WriteString(`<section class="card ai"><h2 class="card-title">선정 주체별 성과</h2><p class="card-sub">최근 60개 기록일 · 09:10 → 15:15 동일 비중 등락률. 공동 선정은 한 번만 집계합니다. 매매 여부와 무관하며 양쪽 시세가 있는 표본만 계산합니다.</p><div style="overflow:auto"><table><thead><tr><th>선정</th><th>유효 / 전체</th><th>평균 등락</th><th>상승 비율</th><th>모의 청산 · 손익</th><th>실거래 청산 · 손익</th></tr></thead><tbody>`)
+	b.WriteString(`<section class="card ai"><h2 class="card-title">선정 주체별 성과</h2><p class="card-sub">최근 60개 기록일 · 개장 10분 후 → 마감 15분 전 동일 비중 등락률. 공동 선정은 한 번만 집계합니다. 매매 여부와 무관하며 양쪽 시세가 있는 표본만 계산합니다.</p><div style="overflow:auto"><table><thead><tr><th>선정</th><th>유효 / 전체</th><th>평균 등락</th><th>상승 비율</th><th>모의 청산 · 손익</th><th>실거래 청산 · 손익</th></tr></thead><tbody>`)
 	for _, src := range []string{"GPT", "Muse", "공동"} {
 		var all int
 		var t totals

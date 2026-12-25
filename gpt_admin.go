@@ -190,8 +190,8 @@ func (s *store) gptPanel(csrf string, p *PendingDecision) string {
 		}
 		fmt.Fprintf(&b, `<label><input type="checkbox" name="compare_model" value="%s"%s>%s</label>`, h(id), checked, h(id))
 	}
-	fmt.Fprintf(&b, `</div></fieldset><label class="field">평일 오전 8시 GPT 독립 선정 · 별도 유료 웹 검색<select name="morning_model"><option value="">사용 안 함</option>%s</select></label>
- <p class="card-sub">Muse 목록 없이 국내 주식을 검색합니다. 평일 08:00~08:59에 실행하며 실패하면 그 시간 안에서 최대 3회까지 다시 시도합니다. 평일 휴장일에도 비용이 발생합니다. 미편입 시에도 선정 성과를 추적합니다.</p>`, modelOptions(modelPresets, c.MorningModel))
+	fmt.Fprintf(&b, `</div></fieldset><label class="field">거래일 개장 전 GPT 독립 선정 · 별도 유료 웹 검색<select name="morning_model"><option value="">사용 안 함</option>%s</select></label>
+ <p class="card-sub">Muse 목록 없이 국내 주식을 검색합니다. 거래일 개장 전 1시간 동안 하루 최대 3회 시도합니다. 휴장일에는 수동 실행도 차단됩니다. 미편입 시에도 선정 성과를 추적합니다.</p>`, modelOptions(modelPresets, c.MorningModel))
 	check := func(v bool) string {
 		if v {
 			return "checked"

@@ -56,10 +56,10 @@ func roundN(v float64, n int) float64 {
 
 func (s *store) candLogFile(day string) string { return s.path("candlog-" + day + ".jsonl") }
 
-// 이번 틱의 후보 종목 상태를 기록합니다. 장중(09:00~15:30)에 시세가 있는 종목만 남깁니다.
+// 이번 틱의 후보 종목 상태를 기록합니다. 정규장 중에 시세가 있는 종목만 남깁니다.
 func (e *engine) logCandidates(st *State, set TradingSettings, prices map[string]float64, times map[string]string, now time.Time) {
-	hm, today, nowUnix := now.Format("15:04"), now.Format("2006-01-02"), now.Unix()
-	if hm < "09:00" || hm > marketCloseTime || now.Weekday() == time.Saturday || now.Weekday() == time.Sunday {
+	today, nowUnix := now.In(kst).Format(time.DateOnly), now.Unix()
+	if !krxDay(now).active(now) {
 		return
 	}
 	universe := e.store.effectiveUniverse(today)
@@ -250,8 +250,7 @@ func (s *server) candidateLog(args map[string]any, today string) (map[string]any
 				"price": r.Price, "state": r.State, "market": r.Market}
 			if r.Quote > 0 {
 				// 장 시작 전 시각이거나 조회보다 2분 넘게 이른 시세는 묵은 값입니다(전일 종가·예상가 등).
-				open := time.Unix(r.T, 0).In(kst)
-				open = time.Date(open.Year(), open.Month(), open.Day(), 9, 0, 0, 0, kst)
+				open := krxDay(time.Unix(r.T, 0)).open
 				row["quoteTime"], row["quoteAgeSec"] = time.Unix(r.Quote, 0).In(kst).Format("15:04:05"), r.T-r.Quote
 				row["staleQuote"] = r.Quote < open.Unix() || r.T-r.Quote > 120
 			}

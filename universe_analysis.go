@@ -120,7 +120,7 @@ func (f *universeFeed) report(d *shadowDay) error {
 	report := universeReport{
 		Date: d.Date, Through: d.Through, Pool: len(d.Pool), Fixed: len(d.Fixed),
 		ATRMinPct: set.minAtrPct(), RVOLMin: set.minRelVolume(), CostPct: roundTripCostRate * 100, Groups: map[string]*universeResult{},
-		Note: "KST 09:00부터 경과 분. A 기존, B 고정40, C 재선정40. 신호 후 비용 차감 가격 변화율(%), 계좌 수익률 아님. 중복 신호는 종목별 30분 간격으로 집계. 누락 구간은 수익률에서 제외."}
+		Note: "KST " + time.Unix(d.Start, 0).In(kst).Format("15:04") + " 개장부터 경과 분. A 기존, B 고정40, C 재선정40. 신호 후 비용 차감 가격 변화율(%), 계좌 수익률 아님. 중복 신호는 종목별 30분 간격으로 집계. 누락 구간은 수익률에서 제외."}
 	if d.Through == 0 {
 		report.Note = "초기 후보만 선정됨. 당일 분봉 수집 전 또는 휴장."
 	}

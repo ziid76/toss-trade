@@ -47,6 +47,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("데이터 폴더를 만들지 못했습니다: %v", err)
 	}
+	krxFile = st.path("krx-calendar.json")
+	reloadKRX()
 	if *shadow || *replay != "" {
 		if *importLogs || (*shadow && *replay != "") {
 			log.Fatal("실행 모드는 하나만 지정하세요")

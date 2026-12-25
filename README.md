@@ -482,8 +482,10 @@ Environment=TELEGRAM_CHAT_ID=...
 데이터 폴더(`/var/lib/toss-aws-server`)는 그대로 두면 설정·상태·후보·거래 이력이 유지됩니다.
 장 마감 후나 포지션이 없을 때 교체하는 것을 권장합니다.
 
-GitHub Actions 자동 배포는 평일 08:50~15:40 KST에 실패 처리됩니다. 장 마감 후 워크플로를 다시 실행하세요.
-장중에 꼭 배포해야 하면 Actions 화면에서 수동 실행하면서 `force`를 켭니다.
+GitHub Actions는 main 푸시 또는 수동 실행 시 시간·휴장일 제한 없이 실거래 서버를 재시작합니다.
+이후 같은 빌드로 관측 서비스도 설치·활성화·재시작하고 두 서비스의 실행 상태를 확인합니다.
+수집기만 다시 설치할 때는 EC2 저장소에서 `bash deploy/install-universe-shadow.sh`를 실행합니다.
+수집기 단계에서 배포가 실패해도 앞서 배포한 실거래 서버는 새 버전으로 유지됩니다. 각 서비스의 상태를 따로 확인하세요.
 서버는 종료 신호를 받으면 진행 중인 엔진 실행이 끝난 뒤 종료하고, 주문은 전송 전에 `state.json`에 먼저 기록합니다.
 `state.json`이나 `config.json`을 읽지 못하면(손상·I/O 오류) 엔진은 그 틱을 중단하고 파일을 덮어쓰지 않으며,
 관리 화면은 503을 반환합니다. `journalctl`의 "읽기 실패" 경고를 확인해 파일을 복구하세요.
@@ -505,7 +507,7 @@ git push origin main
 git clone https://github.com/<계정>/<저장소>.git ~/toss-trade
 ```
 
-이후 배포할 때마다 아래 순서로 실행합니다:
+자동 배포를 사용하지 않고 수동 배포할 때만 아래 순서로 실행합니다.
 
 ```bash
 # 1. 최신 소스 받기
@@ -521,7 +523,11 @@ sudo cp /opt/toss-aws-server/toss-server /opt/toss-aws-server/toss-server.bak
 sudo install -m 755 toss-server /opt/toss-aws-server/toss-server
 sudo systemctl restart toss-aws-server
 
-# 4. 기동 로그 확인
+# 4. 실거래 엔진 상태 확인 후 관측 서비스 업데이트
+sudo systemctl is-active toss-aws-server && bash deploy/install-universe-shadow.sh
+
+# 5. 기동 로그 확인
+sudo journalctl -u toss-universe-shadow -n 10 --no-pager
 sudo journalctl -u toss-aws-server -n 20 --no-pager
 ```
 

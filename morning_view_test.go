@@ -92,7 +92,7 @@ func TestMorningPageIntegration(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: "admin_session", Value: token})
 	w := httptest.NewRecorder()
 	srv.handleAdmin(w, req)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "오전 8시 GPT 종목 추천") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "오전 GPT 종목 추천") {
 		t.Fatal(w.Code)
 	}
 	oldIP, oldAt := publicIPValue, publicIPAt
@@ -100,7 +100,7 @@ func TestMorningPageIntegration(t *testing.T) {
 	defer func() { publicIPValue, publicIPAt = oldIP, oldAt }()
 	admin := srv.renderAdmin(&cfg, true, token, "", "", "")
 	dashboard := renderTodayHTML("{}")
-	if !strings.Contains(admin, `id="morningAdmin"`) || !strings.Contains(admin, "오전 8시 GPT 종목 추천") || !strings.Contains(dashboard, `id="morningDashboard"`) || !strings.Contains(dashboard, "d.morningHTML") {
+	if !strings.Contains(admin, `id="morningAdmin"`) || !strings.Contains(admin, "오전 GPT 종목 추천") || !strings.Contains(dashboard, `id="morningDashboard"`) || !strings.Contains(dashboard, "d.morningHTML") {
 		t.Fatal("missing morning section")
 	}
 	node, err := exec.LookPath("node")

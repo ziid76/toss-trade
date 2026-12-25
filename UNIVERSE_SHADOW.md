@@ -15,16 +15,13 @@
 
     DATA_DIR=/var/lib/toss-aws-server /tmp/universe-observer -universe-shadow
 
-### 운영 호스트에서 별도 서비스로 실행할 경우
+### 운영 호스트에서 설치와 업데이트
 
-기존 서버와 같은 소스 버전 및 운영 경로를 확인하고 Linux 호스트에서 다음을 수행한다. 기존 자동 배포는 main 푸시 시 엔진을 재시작하므로 수집기만 설치할 때는 해당 배포를 사용하지 않는다. 아래 명령은 수집기만 설치하고 기동한다. 패치 적용 스크립트에서는 이 명령을 실행하지 않는다.
+main 푸시, 수동 배포와 신규 설치 모두 기존 서버와 같은 빌드로 수집기를 설치한다. 별도 실행 파일과 서비스 파일을 갱신하고 자동 시작 설정, 재시작, 실행 상태를 확인한다. 기존 관측 자료와 pool.json은 유지한다. 수동으로 중지한 서비스도 다음 배포에서는 다시 활성화된다.
 
-    CGO_ENABLED=0 go build -trimpath -o /tmp/universe-observer .
-    sudo install -d -m 700 -o toss -g toss /var/lib/toss-aws-server/universe-shadow
-    sudo install -m 755 /tmp/universe-observer /opt/toss-aws-server/universe-observer
-    sudo install -m 644 deploy/toss-universe-shadow.service /etc/systemd/system/
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now toss-universe-shadow.service
+실거래 엔진을 재시작하지 않고 현재 배포된 버전으로 수집기만 다시 설치하려면 EC2 저장소에서 실행한다.
+
+    bash deploy/install-universe-shadow.sh
     sudo journalctl -u toss-universe-shadow.service -n 30 --no-pager
 
 중지 명령은 sudo systemctl disable --now toss-universe-shadow.service 이다. 수집 데이터는 유지된다. 이 서비스는 기존 데이터 디렉터리를 읽기 전용으로 두고 universe-shadow 하위에만 쓸 수 있다. 운영 토큰이나 설정 파일을 외부로 복사하지 않는다. 토큰 부재·만료 시 기존 엔진이 갱신할 때까지 대기한다. 요청 간격은 최소 1초, 429 발생 시 최소 5분 대기한다. 첫 수집은 120종목 × 최대 5일 × 2페이지 등 과거 자료를 준비하는 데 20분 이상 걸릴 수 있다. 회차별 시간 지연, 호출 한도와 디스크 사용량을 모니터링한다. 데이터는 자동 삭제하지 않는다.
@@ -33,7 +30,7 @@
 
 - A는 기존 후보 기록(candlog)의 분별 관측 종목을 사용한다. 기록이 없는 분에는 직전 회차의 effectiveUniverse를 사용하고 fallback_minutes에 센다. 장중에 최초 120종목 밖의 후보가 추가되면 A의 missing_price에 반영한다.
 - B는 초기 최대 40종목을 고정한다. C는 B와 동일한 명단에서 출발해 30분 간격으로 교체한다. B와 A의 차이에는 초기 선정 기준 변화도 포함된다. C와 B의 차이가 교체 효과다.
-- 평일 한국 시간 08:50부터 초기 선정, 09:30부터 14:00까지 10회 재선정한다. 14:30, 15:00, 15:30에는 추적 데이터만 보충한다. 정규장 기준이며 휴장 여부는 당일 지수 분봉으로 확인한다. 지연 개장 등 특수일은 완전한 날로 집계하지 않는다.
+- 평일 한국 시간 08:50부터 초기 선정, 09:30부터 14:00까지 10회 재선정한다. 14:30, 15:00, 15:30에는 추적 데이터만 보충한다. 주말만 사전에 제외한다. 평일 휴장일에도 08:00 GPT 후보 자동 선정과 08:50 초기 관측은 시도한다. 재선정 시 해당 시각의 두 지수 분봉이 모두 없으면 재선정을 보류하고 재시도한다. 지연 개장일에도 기준은 09:00으로 고정되므로 지표 누락과 회차 지연을 확인해야 한다.
 - 최초 모수는 기존 후보와 GPT·Muse 후보를 우선 편입한다. 선택 파일이 없으면 이전 candlog에서 최대 누적 60개까지 채운 뒤 내장 보충 목록을 사용한다. 중복을 제거하고 최대 120개로 제한한다. 전 시장 상위 120종목이라는 의미는 없다. 내장 코드는 검증 대상이며 적격성이 보장되지 않는다.
 - DATA_DIR/universe-shadow/pool.json을 첫 회차 전에 두면 과거 후보와 내장 보충 목록을 대체한다. 형식 예시는 [{"Symbol":"005930","Sector":"반도체","Theme":"메모리"}] 이다. 실제로는 충분한 개수의 6자리 종목 코드를 준비한다. 분류가 있는 경우에만 업종 8, 테마 6 상한을 적용한다. 시장별 상한은 30이다.
 - 정상 거래 가능한 국내 보통주, 거래정지·정리매매 제외, 1천 원 이상, 종목당 한도 ÷ 1.03 이하, 직전 20거래일 평균 추정 거래대금 30억 원 이상을 요구한다. 거래대금은 종가 × 거래량으로 추정한다. 장전에는 직전 종가를 사용하고 공동 후보, 단일 추천, 그 외 순으로 우선한 뒤 평균 거래대금순으로 채운다.

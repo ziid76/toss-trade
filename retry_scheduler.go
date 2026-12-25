@@ -66,6 +66,7 @@ func (e *engine) runRetryScheduler() {
 }
 
 func (e *engine) dispatchRetries(clock func() time.Time, collect func(*Config, retryJob) retryData) {
+	reloadKRX()
 	cfg, jobs := e.planRetries(clock)
 	for _, job := range jobs {
 		go e.runRetryJob(cfg, job, clock, collect)
@@ -107,7 +108,7 @@ func (e *engine) planRetries(clock func() time.Time) (*Config, []retryJob) {
 	pending := st.PendingDecision
 	e.pruneWatches(st, c, set, now)
 	var jobs []retryJob
-	if st.Date == now.Format("2006-01-02") && set.RequireMuse && now.Weekday() != time.Saturday && now.Weekday() != time.Sunday {
+	if st.Date == now.Format("2006-01-02") && set.RequireMuse && krxDay(now).beforeForce(now) {
 		jobs = e.processWatches(st, c, set, s.effectiveUniverse(st.Date), now.Unix(), false)
 	}
 	if e.retryBusy == nil {
@@ -171,6 +172,9 @@ func (e *engine) runRetryJob(cfg *Config, j retryJob, clock func() time.Time, co
 			e.log("재판단 처리 오류 · 다음 주기 재시도 " + j.signal.Symbol)
 		}
 	}()
+	if now := clock(); !krxDay(now).beforeForce(now) {
+		return
+	}
 	d := collect(cfg, j)
 	e.store.mu.Lock()
 	defer e.store.mu.Unlock()

@@ -1,6 +1,6 @@
 package main
 
-// Independent observation only. All selection times are KST minutes from 09:00.
+// Independent observation only. All selection times are KST minutes from the regular session open.
 import (
 	"slices"
 	"sort"

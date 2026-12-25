@@ -196,7 +196,7 @@ func (e *engine) sample(cfg *Config, sym string) *Indicators {
 		}
 		return data
 	}
-	q := e.sampleAt(sym, time.Now().In(kst), get)
+	q := e.sampleAt(sym, e.now().In(kst), get)
 	if q != nil {
 		q.At = time.Now().Unix()
 		e.store.quant.Store(sym, q)
@@ -206,9 +206,11 @@ func (e *engine) sample(cfg *Config, sym string) *Indicators {
 
 // The caller serializes samples per symbol. Only completed regular-session bars are eligible.
 func (e *engine) sampleAt(sym string, now time.Time, get func(string, url.Values) any) *Indicators {
-	start := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, kst)
+	now = now.In(kst)
+	session := krxDay(now)
+	start := session.open
 	end := now.Truncate(time.Minute).Add(-time.Minute)
-	if end.Before(start) || end.Sub(start) >= 390*time.Minute || now.Weekday() == time.Saturday || now.Weekday() == time.Sunday {
+	if !session.active(end) {
 		return nil
 	}
 	market, estimated := marketForSymbol(sym, e.store.candidateMarkets())
@@ -256,8 +258,8 @@ func (e *engine) sampleAt(sym string, now time.Time, get func(string, url.Values
 		target := time.Date(d.Year(), d.Month(), d.Day(), end.Hour(), end.Minute(), 0, 0, kst)
 		if _, ok := cache.bars.volume5(target.Unix()); !ok {
 			before := target.Add(90 * time.Minute)
-			if before.Hour()*60+before.Minute() > 929 {
-				before = time.Date(d.Year(), d.Month(), d.Day(), 15, 29, 0, 0, kst)
+			if close := krxDay(d).close; !before.Before(close) {
+				before = close.Add(-time.Minute)
 			}
 			data := candles(before)
 			if data == nil {
@@ -278,7 +280,7 @@ func (e *engine) refreshSamples(cfg *Config, st *State) {
 	if len(st.positions()) == 0 && st.PendingDecision == nil && len(st.Rechecks) == 0 {
 		return
 	}
-	if !e.quantMu.TryLock() {
+	if now := e.now(); !krxDay(now).active(now) || !e.quantMu.TryLock() {
 		return
 	}
 	syms := map[string]bool{}

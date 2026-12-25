@@ -18,11 +18,12 @@ import (
 
 // No accessToken(), apiCall(), order, account or engine client in this process.
 type universeFeed struct {
-	st    *store
-	dir   string
-	now   func() time.Time
-	next  time.Time
-	fetch func(string, url.Values) (any, error)
+	st                       *store
+	dir                      string
+	now                      func() time.Time
+	next                     time.Time
+	sessionStart, checkAfter time.Time
+	fetch                    func(string, url.Values) (any, error)
 }
 
 func (f *universeFeed) get(path string, params url.Values) (any, error) {
@@ -36,6 +37,15 @@ func (f *universeFeed) get(path string, params url.Values) (any, error) {
 	}
 	if wait := time.Until(f.next); wait > 0 {
 		time.Sleep(wait)
+	}
+	// 초기 과거 분봉 준비에 수십 분이 걸려도 변경된 휴장을 다음 분에 반영한다.
+	if now := f.now(); !f.sessionStart.IsZero() && !now.Before(f.checkAfter) {
+		reloadKRX()
+		start, slot := universeSlot(now)
+		if slot < 0 || !start.Equal(f.sessionStart) {
+			return nil, errors.New("shadow schedule changed")
+		}
+		f.checkAfter = now.Add(time.Minute)
 	}
 	tok := f.st.loadToken()
 	if tok == nil || tok.ExpiresAt <= time.Now().Unix()+10 {
@@ -185,7 +195,7 @@ func (f *universeFeed) daily(s *shadowStock, day string) error {
 		if t.IsZero() || t.Format(time.DateOnly) >= day || !positive(c) || !ok || v < 0 {
 			continue
 		}
-		byDate[time.Date(t.Year(), t.Month(), t.Day(), 9, 0, 0, 0, kst).Unix()] = [2]float64{c, c * v}
+		byDate[krxDay(t).open.Unix()] = [2]float64{c, c * v}
 	}
 	var dates []int64
 	for t := range byDate {
@@ -268,7 +278,7 @@ func (f *universeFeed) collect(sym string, start int64, n int, prior bool) error
 	if err != nil {
 		return err
 	}
-	if prior && len(raw) >= 380 {
+	if prior && len(raw) >= n-10 {
 		return nil
 	}
 	// Each request covers at most 200 closed minutes. The requested upper bound
@@ -315,7 +325,8 @@ func (f *universeFeed) load(d *shadowDay, s shadowStock) (quantBars, error) {
 
 func (f *universeFeed) refresh(d *shadowDay, n int) error {
 	idx := map[string]map[int64]float64{}
-	if n <= 300 || d.Through == 0 {
+	rotate := n <= krxDay(time.Unix(d.Start, 0)).lastRotation()
+	if rotate || d.Through == 0 {
 		for _, mkt := range []string{"KOSPI", "KOSDAQ"} {
 			data, err := f.get("market-indicators/"+mkt+"/candles", url.Values{"interval": {"1m"}, "count": {"20"}, "before": {time.Unix(d.at(n)-1, 0).In(kst).Format(time.RFC3339)}})
 			if err != nil {
@@ -352,7 +363,7 @@ func (f *universeFeed) refresh(d *shadowDay, n int) error {
 		if err := f.collect(s.Symbol, d.Start, n, false); err != nil {
 			return err
 		}
-		if n > 300 {
+		if !rotate {
 			continue
 		}
 		b, err := f.load(d, s)
@@ -378,7 +389,7 @@ func (f *universeFeed) refresh(d *shadowDay, n int) error {
 		}
 		r.Scores = append(r.Scores, x)
 	}
-	if n <= 300 {
+	if rotate {
 		r.Captured = f.now().Unix()
 		r.Effective = d.minute(f.now())
 		if r.Effective >= n+30 {

@@ -77,7 +77,7 @@ func newBETrial(p *Position, set TradingSettings, c gptSettings, price float64, 
 		return nil
 	}
 	at := time.Unix(now, 0).In(kst)
-	if at.Format("2006-01-02") != p.Date || at.Add(time.Minute).Format("15:04") >= forceCloseTime {
+	if at.Format("2006-01-02") != p.Date || !krxDay(at).beforeForce(at.Add(time.Minute)) {
 		return nil
 	}
 	return &beTrial{Start: now, Until: now + duration, Floor: floor, Base: price, Buy: p.EntryPrice, Qty: p.Qty, Model: c.Model, Revision: c.Revision}

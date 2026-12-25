@@ -31,6 +31,7 @@ func minutePath(sig *SignalRecord, raw [][2]float64) ([]minutePoint, map[int]min
 	if sig.CreatedAt <= 0 || !positive(sig.SignalPrice) || unixText(sig.CreatedAt)[:10] != sig.Date {
 		return points, bins
 	}
+	forceHM := krxDay(time.Unix(sig.CreatedAt, 0)).force().Format("15:04")
 	sort.SliceStable(raw, func(i, j int) bool { return raw[i][0] < raw[j][0] })
 	for _, q := range raw {
 		at := int64(q[0])
@@ -38,7 +39,7 @@ func minutePath(sig *SignalRecord, raw [][2]float64) ([]minutePoint, map[int]min
 			continue
 		}
 		stamp := unixText(at)
-		if stamp[:10] != sig.Date || stamp[11:16] > forceCloseTime {
+		if stamp[:10] != sig.Date || stamp[11:16] > forceHM {
 			continue
 		}
 		sec := at - sig.CreatedAt

@@ -346,7 +346,7 @@ func TestReleaseIndexWatches(t *testing.T) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	// defaultTrading().entryWindow(09:10~14:30) 안에서만 해제되므로 해제 시각을 장중으로 고정합니다.
-	releaseAt := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, kst)
+	releaseAt := time.Date(2026, 12, 18, 10, 0, 0, 0, kst)
 	st := newState()
 	st.Cooldown["267260"] = releaseAt.Unix() + 1200
 	if !markIndexWatch(st, "267260", "KOSPI", releaseAt.Add(-5*time.Minute)) {

@@ -158,16 +158,16 @@ func (f *followUp) observe(ts int64, price float64) bool {
 	return changed
 }
 func (s *store) sampleDay(now time.Time, prices map[string]float64, times map[string]string) {
-	day := now.Format("2006-01-02")
-	hm := now.Format("15:04")
-	if hm < basketOpenTime || hm > "15:16" {
+	day := now.In(kst).Format(time.DateOnly)
+	session := krxDay(now)
+	if !session.basketWindow(now) {
 		return
 	}
 	path := s.path("baskets.json")
 	var days []basket
 	readJSON(path, &days)
 	if len(days) == 0 || days[len(days)-1].Day != day {
-		if hm > "09:11" {
+		if !now.Before(session.force()) {
 			return
 		}
 		b := basket{day, map[string]*sample{}}
@@ -178,18 +178,16 @@ func (s *store) sampleDay(now time.Time, prices map[string]float64, times map[st
 		if len(days) > 60 {
 			days = days[len(days)-60:]
 		}
-	} else if hm > "09:11" && hm < forceCloseTime {
-		return
 	}
 	for sym, row := range days[len(days)-1].Rows {
 		t := indexTime(map[string]any{"timestamp": times[sym]})
 		if !positive(prices[sym]) || !freshRetryQuote(times[sym], now.Unix()) || t.Format("2006-01-02") != day {
 			continue
 		}
-		if hm < forceCloseTime && t.Format("15:04") >= basketOpenTime && row.Open == 0 {
+		if now.Before(session.force()) && !t.Before(session.open.Add(10*time.Minute)) && row.Open == 0 {
 			row.Open = prices[sym]
 		}
-		if hm >= forceCloseTime && t.Format("15:04") >= forceCloseTime && row.Close == 0 {
+		if !now.Before(session.force()) && !t.Before(session.force()) && row.Close == 0 {
 			row.Close = prices[sym]
 		}
 	}

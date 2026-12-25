@@ -11,8 +11,13 @@ import (
 )
 
 func TestMorningSelection(t *testing.T) {
+	for _, when := range []string{"2026-12-17 08:00", "2027-01-04 09:00"} {
+		t.Run(when, func(t *testing.T) { testMorningSelection(t, krxTime(t, when)) })
+	}
+}
+func testMorningSelection(t *testing.T, tm time.Time) {
 	_, s := testEngine(t)
-	tm := time.Date(2026, 12, 17, 8, 0, 2, 0, kst)
+	day := tm.Format(time.DateOnly)
 	cfg := gptSettings{MorningModel: "gpt-6-luna", Key: "sk-example", Revision: "a"}
 	if err := writeJSONAtomic(s.path("gpt.json"), cfg); err != nil {
 		t.Fatal(err)
@@ -31,7 +36,7 @@ func TestMorningSelection(t *testing.T) {
 	set := defaultTrading()
 	s.mu.Lock()
 	s.scheduleMorning(set, tm.Add(-time.Minute))
-	s.scheduleMorning(set, tm.AddDate(0, 0, 2))
+	s.scheduleMorning(set, tm.Add(-time.Hour))
 	s.scheduleMorning(set, tm.Add(61*time.Minute))
 	var none morningReport
 	if readJSON(s.path("morning.json"), &none) || calls.Load() != 0 {
@@ -45,7 +50,7 @@ func TestMorningSelection(t *testing.T) {
 		panel := s.morningPanel("")
 		s.mu.Unlock()
 		if strings.Contains(panel, "검토 완료") {
-			if len(s.dailyPicks("2026-12-17")) != 1 || calls.Load() != 1 || !strings.Contains(panel, "example.org") || strings.Contains(panel, "javascript:") || strings.Contains(panel, "<script>") || s.loadCandidates() != nil {
+			if len(s.dailyPicks(day)) != 1 || calls.Load() != 1 || !strings.Contains(panel, "example.org") || strings.Contains(panel, "javascript:") || strings.Contains(panel, "<script>") || s.loadCandidates() != nil {
 				t.Fatal(panel)
 			}
 			return

@@ -29,29 +29,40 @@ func (f *universeFeed) save(d *shadowDay) error {
 	return writeJSONAtomic(filepath.Join(f.dir, d.Date+".json"), d)
 }
 
-// Slot 30 = 09:30. No retrospective replacement for a missed slot.
-// Slots 330, 360 and 390 only collect forward paths.
+// Use elapsed session minutes. Reserve the last 90 minutes for tracking
+// after the final rotation, including on shortened trading days.
+func (d krxSession) lastRotation() int { return min(300, d.minutes()-90) }
+
 func universeSlot(now time.Time) (time.Time, int) {
 	t := now.In(kst)
-	start := time.Date(t.Year(), t.Month(), t.Day(), 9, 0, 0, 0, kst)
+	session := krxDay(t)
+	start := session.open
 	elapsed := int(t.Sub(start) / time.Minute)
-	if t.Weekday() == time.Saturday || t.Weekday() == time.Sunday || t.Before(start.Add(-10*time.Minute)) || elapsed >= 450 {
+	if session.reason() != "" || t.Before(start.Add(-10*time.Minute)) || !t.Before(session.close.Add(time.Hour)) {
 		return start, -1
 	}
-	return start, min(390, max(0, elapsed/30*30))
+	if !t.Before(session.close) {
+		return start, session.minutes()
+	}
+	return start, max(0, elapsed/30*30)
 }
 func (f *universeFeed) step() error {
+	reloadKRX()
 	start, slot := universeSlot(f.now())
 	if slot < 0 {
 		return nil
 	}
+	f.sessionStart = start
 	day := start.Format(time.DateOnly)
 	d, err := f.state(day)
 	if err != nil {
 		return err
 	}
+	if d != nil && d.Start != start.Unix() {
+		return errors.New("shadow session start changed")
+	}
 	if d == nil {
-		if slot > 300 {
+		if slot > krxDay(start).lastRotation() {
 			return nil
 		}
 		d, err = f.initial(start)
@@ -66,7 +77,7 @@ func (f *universeFeed) step() error {
 	if !d.Warm {
 		for _, s := range d.Pool {
 			for _, t := range s.Days {
-				if err = f.collect(s.Symbol, t, 390, true); err != nil {
+				if err = f.collect(s.Symbol, t, krxDay(time.Unix(t, 0)).minutes(), true); err != nil {
 					return err
 				}
 			}
@@ -76,7 +87,11 @@ func (f *universeFeed) step() error {
 			return err
 		}
 	}
-	_, slot = universeSlot(f.now())
+	reloadKRX()
+	current, slot := universeSlot(f.now())
+	if slot < 0 || !current.Equal(start) {
+		return nil
+	}
 	if slot > d.Through {
 		if err = f.refresh(d, slot); err != nil {
 			return err

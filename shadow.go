@@ -133,7 +133,7 @@ func (r *shadowReview) sample(t *TradeRecord, q shadowQuote, now int64, capRate 
 }
 
 func (s *store) reviewShadow(st *State, set TradingSettings, prices map[string]float64, times map[string]string, now time.Time) {
-	if set.DisableShadowReview || now.Format("15:04") >= forceCloseTime || now.Format("15:04") < "09:00" {
+	if set.DisableShadowReview || !krxDay(now).beforeForce(now) {
 		s.observeTrades(prices)
 		return
 	}

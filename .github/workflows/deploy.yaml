@@ -21,13 +21,15 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
 
-      - name: Pull, test, build, install, and restart service
+      - name: Deploy and verify trading engine and universe observer
         run: |
           ssh -i ~/.ssh/deploy_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" '
             set -e
             export PATH="$PATH:/usr/local/go/bin"
             cd ~/toss-trade
             git pull --ff-only origin main
+            bash -n deploy/install-universe-shadow.sh
+            test -s deploy/toss-universe-shadow.service
             go test ./...
             CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o toss-server .
             if [ -f /opt/toss-aws-server/toss-server ]; then
@@ -36,5 +38,8 @@ jobs:
             sudo install -m 755 toss-server /opt/toss-aws-server/toss-server
             sudo systemctl restart toss-aws-server
             sudo systemctl is-active toss-aws-server
+            bash deploy/install-universe-shadow.sh
+            sudo systemctl is-active toss-aws-server
+            sudo journalctl -u toss-universe-shadow -n 10 --no-pager
             sudo journalctl -u toss-aws-server -n 20 --no-pager
           '

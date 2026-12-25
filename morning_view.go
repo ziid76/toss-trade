@@ -28,6 +28,7 @@ func (s *store) morningSummary(now time.Time, day string) string {
 		day = today
 	}
 	current := day == today
+	session := krxDay(now)
 	var r morningReport
 	if !readJSON(s.path("morning.json"), &r) || r.Date != day {
 		r = morningReport{}
@@ -46,11 +47,11 @@ func (s *store) morningSummary(now time.Time, day string) string {
 			status = "오전 추천 모델 미설정"
 		case c.Key == "":
 			status = "GPT 키 미설정"
-		case now.Weekday() == time.Saturday || now.Weekday() == time.Sunday:
-			status = "주말 · 자동 실행 없음"
-		case now.Hour() < 8:
-			status = "08:00 실행 예정"
-		case now.Hour() == 8:
+		case session.reason() != "":
+			status = session.reason() + " · 자동 실행 없음"
+		case now.Before(session.morning()):
+			status = session.morning().Format("15:04") + " 실행 예정"
+		case now.Before(session.open):
 			status = "실행 대기 중"
 		default:
 			status = "오늘 실행 기록 없음"
@@ -61,7 +62,7 @@ func (s *store) morningSummary(now time.Time, day string) string {
 		status = "검색 지연 · 실행 상태 확인 필요"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, `<section class="card morning-box"><div class="morning-head"><h2>오전 8시 GPT 종목 추천</h2><b class="%s">%s</b><small>%s`, style, h(status), h(day))
+	fmt.Fprintf(&b, `<section class="card morning-box"><div class="morning-head"><h2>오전 GPT 종목 추천</h2><b class="%s">%s</b><small>%s`, style, h(status), h(day))
 	if r.StartedAt > 0 {
 		fmt.Fprintf(&b, " · %s 시작 · %d번째 시도", time.Unix(r.StartedAt, 0).In(kst).Format("15:04:05"), r.Attempts)
 	}

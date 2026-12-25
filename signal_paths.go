@@ -28,7 +28,7 @@ func (s *store) loadPaths(day string) signalPaths {
 
 // 오늘 발생한 매수 신호의 현재가를 경로에 추가합니다. 장 마감 전 강제 청산 시각까지만 기록합니다.
 func (s *store) recordSignalPaths(signals []*SignalRecord, prices map[string]float64, today, hm string, nowUnix int64) {
-	if hm > forceCloseTime {
+	if hm > krxDay(time.Unix(nowUnix, 0)).force().Format("15:04") {
 		return
 	}
 	var paths signalPaths
