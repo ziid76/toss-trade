@@ -1,0 +1,23 @@
+[Unit]
+Description=Toss read-only universe comparison
+After=network-online.target toss-aws-server.service
+
+[Service]
+Type=simple
+User=toss
+Group=toss
+WorkingDirectory=/opt/toss-aws-server
+ExecStart=/opt/toss-aws-server/universe-observer -universe-shadow
+Environment=DATA_DIR=/var/lib/toss-aws-server
+Restart=on-failure
+RestartSec=60
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/toss-aws-server/universe-shadow
+
+[Install]
+WantedBy=multi-user.target

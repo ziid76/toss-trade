@@ -42,6 +42,7 @@ var llmTools = []llmTool{
 		llmParam{Name: "wait", Type: "integer", Description: "관찰 분 3(기본), 5"},
 		llmParam{Name: "horizon", Type: "integer", Description: "신호 후 평가 종료 분 10, 15, 30(기본), 60"},
 		llmParam{Name: "filter", Type: "string", Description: "trend(기본): 신호가 상회·최근 2구간 비하락·마지막 상승. reference: 추가로 신호 VWAP·EMA5 이상. volume: 추가로 RVOL5 ≥ 1.2. adaptive: 100점 평가·상대강도·재관찰·연속 손절 제한·시간 청산"})},
+	{Name: "universe_shadow", Description: "주문 없는 후보군 비교. 기존·고정40·재선정40 신호와 편입·제외 후 15/30/60분 수익률 및 결측 건수. 시각은 09:00부터 경과 분.", Params: []llmParam{{Name: "date", Type: "string", Description: "YYYY-MM-DD (기본 오늘)"}}},
 	{Name: "candidate_log", Description: "후보 종목 관측 기록: 엔진이 매 분 후보 종목마다 본 가격, 15분 모멘텀, 30분 평균 이격, 신호가 나오지 않은 사유(state), 조건 충족 순위, 지수 등락률. 신호가 나오지 않은 종목까지 사후 분석할 때 씁니다. 날짜별 조회, nextOffset으로 계속.", Params: candLogParams},
 	{Name: "status", Description: "현재 상황: 거래 모드, 적용 중인 손절·익절·신호 규칙, 한도, 보유 포지션과 평가손익, 오늘 실현손익, 판단 대기 중인 매수·매도 신호, 진입 후보, 지수 상태, 엔진 최근 실행 결과."},
 	{Name: "daily", Description: "하루 거래 결과 평가용 자료: 그날의 요약(매수·매도 건수, 실현손익, 승패), 거래 목록, 신호별 모델 판단과 최종 결정, 신호 이후 최대 상승·하락폭, 경고 로그, 오전 후보 보고서.",
@@ -181,6 +182,12 @@ func (s *server) llmQuery(name string, args map[string]any) (any, error) {
 			"note": "pnl은 수수료·세금을 뺀 실현손익(원), returnRatePct는 매수 금액 대비 %. mfePct·maePct는 보유 중 최대 상승·하락폭(%)."}, nil
 	case "signal_paths", "entry_shadow":
 		return s.entryAnalysis(args, today, name == "entry_shadow")
+	case "universe_shadow":
+		day, err := argDate(args, "date", today)
+		if err != nil {
+			return nil, err
+		}
+		return s.store.universeSummary(day)
 	case "candidate_log":
 		return s.candidateLog(args, today)
 	case "signals":

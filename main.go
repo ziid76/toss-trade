@@ -29,8 +29,15 @@ func init() {
 }
 
 func main() {
+	shadow := flag.Bool("universe-shadow", false, "주문 없이 후보 40종목 비교 수집기만 실행")
+	replay := flag.String("universe-replay", "", "저장된 후보 비교 자료로 보고서 재생성 (YYYY-MM-DD)")
 	importLogs := flag.Bool("import-logs", false, "기존 engine.log에서 매수/매도 거래 이력을 trades.json으로 복구하고 종료합니다.")
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "universe-replay" && *replay == "" {
+			log.Fatal("재생 날짜가 필요합니다")
+		}
+	})
 
 	dataDir := os.Getenv("DATA_DIR")
 	if dataDir == "" {
@@ -39,6 +46,15 @@ func main() {
 	st, err := newStore(dataDir)
 	if err != nil {
 		log.Fatalf("데이터 폴더를 만들지 못했습니다: %v", err)
+	}
+	if *shadow || *replay != "" {
+		if *importLogs || (*shadow && *replay != "") {
+			log.Fatal("실행 모드는 하나만 지정하세요")
+		}
+		if err := runUniverse(st, *replay); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	if *importLogs {
 		added, updated, skipped, impErr := importTradesFromLog(st)
