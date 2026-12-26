@@ -68,6 +68,7 @@ type todayTradeView struct {
 
 // 선택한 날짜의 거래 현황 요약.
 type todayDaySummary struct {
+	soldCost    float64 // 당일 매도 물량의 매수 원금
 	Date        string  `json:"date"`
 	BuyCount    int     `json:"buyCount"`
 	BuyAmount   float64 `json:"buyAmount"`
@@ -182,6 +183,7 @@ type todayDashboardData struct {
 	PrevDate         string               `json:"prevDate"`
 	NextDate         string               `json:"nextDate"`
 	IsTodaySelected  bool                 `json:"isTodaySelected"`
+	History          dashboardHistory     `json:"history"`
 	DaySummary       todayDaySummary      `json:"daySummary"`
 	DayTrades        []todayTradeView     `json:"dayTrades"`
 	Mode             string               `json:"mode"`
@@ -310,14 +312,17 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 	rawTrades := s.store.loadTrades()
 	tradeViews := make([]todayTradeView, 0, len(rawTrades)+len(positions))
 	dayTrades := make([]todayTradeView, 0)
-	day := todayDaySummary{Date: selectedDate}
-	soldCost := 0.0 // 선택일에 매도한 거래의 매수 원금 합계(수익률 분모)
+	days := dashboardDays{}
+	day := days.day(selectedDate)
 	openSymbolsInTrades := map[string]bool{}
 	cumRealized := 0.0
 	closedCount := 0
 	winCount := 0
 
 	for _, tr := range rawTrades {
+		if tr == nil {
+			continue
+		}
 		name := tr.Name
 		if name == "" {
 			name = names[tr.Symbol]
@@ -338,6 +343,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			Status:      tr.Status,
 			IsToday:     tr.Date == today,
 		}
+		sellDate := ""
 		if tr.Status == "CLOSED" {
 			closedCount++
 			cumRealized += tr.PnL
@@ -345,8 +351,11 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 				winCount++
 			}
 			tv.SellPrice = tr.SellPrice
+			sellDate = tr.Date // 매도 시각이 없는 이전 기록
 			if tr.SellTime > 0 {
-				tv.SellTime = time.Unix(tr.SellTime, 0).In(kst).Format("2006-01-02 15:04")
+				soldAt := time.Unix(tr.SellTime, 0).In(kst)
+				sellDate = soldAt.Format(time.DateOnly)
+				tv.SellTime = soldAt.Format("2006-01-02 15:04")
 			}
 			tv.SellReason = tr.SellReason
 			tv.PnL = tr.PnL
@@ -362,31 +371,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		}
 		tradeViews = append(tradeViews, tv)
 
-		// 선택한 날짜의 거래 현황 집계: 매수는 매수일, 매도·실현손익은 매도일 기준
-		sellDate := ""
-		if tr.SellTime > 0 {
-			sellDate = time.Unix(tr.SellTime, 0).In(kst).Format("2006-01-02")
-		} else if tr.Status == "CLOSED" {
-			sellDate = tr.Date
-		}
-		if tr.Date == selectedDate {
-			day.BuyCount++
-			day.BuyAmount += tr.BuyPrice * float64(tr.Qty)
-			if tr.Status != "CLOSED" || sellDate > selectedDate {
-				day.OpenCount++
-			}
-		}
-		if tr.Status == "CLOSED" && sellDate == selectedDate {
-			day.SellCount++
-			day.SellAmount += tr.SellPrice * float64(tr.Qty)
-			day.RealizedPnL += tr.PnL
-			soldCost += tr.BuyPrice * float64(tr.Qty)
-			if tr.PnL > 0 {
-				day.WinCount++
-			} else if tr.PnL < 0 {
-				day.LossCount++
-			}
-		}
+		days.addTrade(tv, sellDate)
 		if tr.Date == selectedDate || sellDate == selectedDate {
 			// 과거 조회에는 그날 이후의 매도 결과나 현재 평가액을 섞지 않는다.
 			if selectedDate != today && (tv.Status == "OPEN" || sellDate > selectedDate) {
@@ -398,18 +383,16 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			dayTrades = append(dayTrades, tv)
 		}
 	}
-	if soldCost > 0 {
-		day.ReturnRate = day.RealizedPnL / soldCost * 100
-	}
 	signals := s.store.loadSignals()
 	for _, sig := range signals {
-		if sig == nil || sig.Date != selectedDate {
+		if sig == nil {
 			continue
 		}
+		d := days.day(sig.Date)
 		if sig.Side == "SELL" {
-			day.SellSignals++
+			d.SellSignals++
 		} else {
-			day.BuySignals++
+			d.BuySignals++
 		}
 	}
 
@@ -434,19 +417,17 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 				IsToday:      p.EntryDate == today,
 			}
 			tradeViews = append(tradeViews, synthetic)
+			days.addTrade(synthetic, "")
 			if p.EntryDate == selectedDate {
 				if selectedDate != today {
 					synthetic.CurrentPrice, synthetic.PnL, synthetic.ReturnRate = 0, 0, 0
 					synthetic.HasLivePrice = false
 				}
 				dayTrades = append(dayTrades, synthetic)
-				day.BuyCount++
-				day.BuyAmount += p.EntryPrice * float64(p.Qty)
-				day.OpenCount++
 			}
 		}
 	}
-	day.TradeCount = len(dayTrades)
+	history := days.history(now)
 	sort.SliceStable(dayTrades, func(i, j int) bool {
 		return dayTrades[i].BuyTimeUnix > dayTrades[j].BuyTimeUnix
 	})
@@ -656,7 +637,8 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		PrevDate:         prevDate,
 		NextDate:         nextDate,
 		IsTodaySelected:  selectedDate == today,
-		DaySummary:       day,
+		DaySummary:       *day,
+		History:          history,
 		DayTrades:        dayTrades,
 		Mode:             set.Mode,
 		RequireMuse:      set.RequireMuse,
@@ -1084,7 +1066,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
 .feed-row summary{cursor:pointer;color:var(--primary);font-weight:600;margin-top:5px}
 .feed-explain{border-left:3px solid var(--line);padding:4px 10px;margin:8px 0}
 @media(max-width:760px){.feed-main{grid-template-columns:1fr 1fr;gap:8px}.feed-main>div:first-child{grid-column:span 2;display:flex;align-items:center;flex-wrap:wrap;gap:6px}.feed-main strong{font-size:14px}}
-` + morningCSS + `
+` + morningCSS + historyCSS + `
 </style>
 </head>
 <body>
@@ -1109,7 +1091,8 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
 
   <section class="overview" aria-labelledby="allTitle">
     <div class="card-head"><div class="scope-title"><h2 id="allTitle">전체 누적</h2><span class="card-sub" id="allMeta"></span></div>
-      <span class="card-sub">실거래 · 모의투자 합산</span></div>
+      <div class="actions"><span class="card-sub">실거래 · 모의투자 합산</span>
+        <button class="pill" type="button" id="historyBtn" aria-haspopup="dialog" aria-controls="historyDialog">상세 조회</button></div></div>
     <div class="metrics" id="kpiGrid"></div>
   </section>
   <section class="current" aria-label="현재 운영 상태">
@@ -1120,7 +1103,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     </details>
   </section>
 
-  <section class="day-section" aria-labelledby="dayTitle">
+  <section id="daySection" class="day-section" aria-labelledby="dayTitle">
     <div class="card-head">
       <div class="scope-title"><h2 id="dayTitle">일별 거래</h2><span class="card-sub" id="selectedDateLabel"></span></div>
       <div class="date-nav">
@@ -1188,6 +1171,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     </div>
   </section>
 
+` + historyDialogHTML + `
   <dialog id="logDialog" aria-labelledby="logTitle">
     <div class="card-head">
       <div><h2 class="card-title" id="logTitle">서버 로그</h2>
@@ -1259,6 +1243,7 @@ const el=id=>document.getElementById(id);
 function metric(label,value,note,sign=0){
   return '<div class="metric"><span>'+esc(label)+'</span><strong class="num '+pnlClass(sign)+'">'+esc(value)+'</strong><small>'+esc(note)+'</small></div>';
 }
+` + historyScript + `
 function render(d) {
   currentData = d;
   el('subtitle').textContent = d.generatedAt+' KST 갱신 · 30초 간격';
@@ -1303,6 +1288,7 @@ function render(d) {
     metric('보유 평가손익',priced?fmtSignedNum(d.unrealizedPnL)+'원':'시세 대기',
       d.positions.length?'투입 '+fmtNum(d.investedAmount)+'원':'투입 금액 0원',priced?d.unrealizedPnL:0)+
     metric('누적 승률',d.closedCount?d.winRate.toFixed(1)+'%':'—','수익 거래 '+d.winCount+'건 / 청산 '+d.closedCount+'건');
+  if (historyDialog.open) renderHistory(d.history);
   const day=d.daySummary;
   el('daySummary').innerHTML=
     metric('실현손익',fmtSignedNum(day.realizedPnL)+'원',day.sellCount?'매도 원금 대비 '+fmtPct(day.returnRate):'매도 내역 없음',day.realizedPnL)+
