@@ -21,21 +21,33 @@ const morningCSS = `
 .morning-box pre{white-space:pre-wrap;font:inherit;max-height:360px;overflow:auto}
 `
 
+func (s *store) morningForDay(day string, current bool) morningReport {
+	var r morningReport
+	if readJSON(s.path("morning.json"), &r) && r.Date == day {
+		return r
+	}
+	if !current && dateRe.MatchString(day) {
+		r = morningReport{}
+		if readJSON(s.path("morning-"+day+".json"), &r) && r.Date == day {
+			return r
+		}
+	}
+	return morningReport{}
+}
+
 func (s *store) morningSummary(now time.Time, day string) string {
-	now = now.In(kst)
-	today := now.Format("2006-01-02")
+	today := now.In(kst).Format(time.DateOnly)
 	if day == "" {
 		day = today
 	}
-	current := day == today
+	return s.renderMorning(now, day, s.morningForDay(day, day == today), true)
+}
+
+// 관리 화면은 독립 목록을, 거래 화면은 통합 목록 아래 보고서만 표시한다.
+func (s *store) renderMorning(now time.Time, day string, r morningReport, showList bool) string {
+	now = now.In(kst)
+	current := day == now.Format(time.DateOnly)
 	session := krxDay(now)
-	var r morningReport
-	if !readJSON(s.path("morning.json"), &r) || r.Date != day {
-		r = morningReport{}
-		if !current {
-			readJSON(s.path("morning-"+day+".json"), &r)
-		}
-	}
 	c := s.gptSettings()
 	status, style := r.Status, "wait"
 	if r.Date != day || status == "" {
@@ -80,52 +92,54 @@ func (s *store) morningSummary(now time.Time, day string) string {
 		return b.String() + "</section>"
 	}
 	var labels, notes []string
-	var included, excluded, pending, shared int
-	var active, muse []string
-	var f stockInfoFile
-	if current {
-		active = s.effectiveUniverse(day)
-		muse = s.museUniverse(day)
-		f = s.loadStockInfo(day)
-	}
-	for _, p := range r.Picks {
-		label := h(p.Name) + " " + h(p.Symbol)
-		class := ""
+	if showList {
+		var included, excluded, pending, shared int
+		var active, muse []string
+		var f stockInfoFile
 		if current {
-			info, known := f.Rows[p.Symbol]
-			why := pickProblem(p, info, known)
-			switch {
-			case !known || why == "거래대금 미확인":
-				pending++
-				notes = append(notes, label+" · "+h(why))
-				continue
-			case why != "":
-				excluded++
-				notes = append(notes, label+" · "+h(why))
-				continue
-			case !slices.Contains(active, p.Symbol):
-				label += " · 미편입"
-				class = "wait"
-			default:
-				included++
-				class = "ok"
-				if slices.Contains(muse, p.Symbol) {
-					shared++
-					label += " · Muse 중복"
+			active = s.effectiveUniverse(day)
+			muse = s.museUniverse(day)
+			f = s.loadStockInfo(day)
+		}
+		for _, p := range r.Picks {
+			label := h(p.Name) + " " + h(p.Symbol)
+			class := ""
+			if current {
+				info, known := f.Rows[p.Symbol]
+				why := pickProblem(p, info, known)
+				switch {
+				case !known || why == "거래대금 미확인":
+					pending++
+					notes = append(notes, label+" · "+h(why))
+					continue
+				case why != "":
+					excluded++
+					notes = append(notes, label+" · "+h(why))
+					continue
+				case !slices.Contains(active, p.Symbol):
+					label += " · 미편입"
+					class = "wait"
+				default:
+					included++
+					class = "ok"
+					if slices.Contains(muse, p.Symbol) {
+						shared++
+						label += " · Muse 중복"
+					}
 				}
 			}
+			labels = append(labels, `<span class="`+class+`">`+label+"</span>")
 		}
-		labels = append(labels, `<span class="`+class+`">`+label+"</span>")
-	}
-	fmt.Fprintf(&b, `<div class="morning-counts"><b>추천 %d종목</b>`, len(r.Picks))
-	if current {
-		fmt.Fprintf(&b, `<b class="ok">감시 목록 포함 %d종목</b><b class="wait">제외 %d종목</b>`, included, excluded)
-		if pending > 0 {
-			fmt.Fprintf(&b, `<b>검증 대기 %d종목</b>`, pending)
+		fmt.Fprintf(&b, `<div class="morning-counts"><b>추천 %d종목</b>`, len(r.Picks))
+		if current {
+			fmt.Fprintf(&b, `<b class="ok">감시 목록 포함 %d종목</b><b class="wait">제외 %d종목</b>`, included, excluded)
+			if pending > 0 {
+				fmt.Fprintf(&b, `<b>검증 대기 %d종목</b>`, pending)
+			}
+			fmt.Fprintf(&b, "<small>전체 감시 %d종목 · 추천 중 Muse 중복 %d종목</small>", len(active), shared)
 		}
-		fmt.Fprintf(&b, "<small>전체 감시 %d종목 · 추천 중 Muse 중복 %d종목</small>", len(active), shared)
+		b.WriteString("</div>")
 	}
-	b.WriteString("</div>")
 	if current {
 		var note string
 		switch {

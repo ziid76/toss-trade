@@ -4,7 +4,7 @@ package main
 // 보유 상황, 누적 수익률, 후보 목록, 매수/매도 신호 생성 여부, 매수·매도 체결 및 보유 이력을
 // 모바일과 데스크톱 모두에서 직관적으로 확인할 수 있습니다.
 // ?date=YYYY-MM-DD로 날짜를 골라 그날의 거래 현황·거래 목록·시스템 로그(표)를 볼 수 있고,
-// 기본값은 오늘입니다. 보유·후보·신호 카드는 날짜와 무관하게 현재 상태를 보여줍니다.
+// 기본값은 오늘입니다. 전체 누적과 현재 보유는 날짜 선택과 무관하며 거래·추천·신호는 조회일 기준입니다.
 
 import (
 	"crypto/subtle"
@@ -32,15 +32,17 @@ type todayPositionView struct {
 }
 
 type todayCandidateView struct {
-	Symbol      string  `json:"symbol"`
-	Name        string  `json:"name"`
-	Reason      string  `json:"reason"`
-	Price       float64 `json:"price"`
-	Avg30       float64 `json:"avg30"`
-	MomentumPct float64 `json:"momentumPct"`
-	HasMetrics  bool    `json:"hasMetrics"`
-	SignalState string  `json:"signalState"` // "HOLDING" | "PENDING" | "COOLDOWN" | "BUY_SIGNAL" | "WATCHING" | "COLLECTING"
-	SignalLabel string  `json:"signalLabel"`
+	Source       string  `json:"source,omitempty"`
+	Verification string  `json:"verification,omitempty"`
+	Symbol       string  `json:"symbol"`
+	Name         string  `json:"name"`
+	Reason       string  `json:"reason"`
+	Price        float64 `json:"price"`
+	Avg30        float64 `json:"avg30"`
+	MomentumPct  float64 `json:"momentumPct"`
+	HasMetrics   bool    `json:"hasMetrics"`
+	SignalState  string  `json:"signalState"` // "HOLDING" | "PENDING" | "COOLDOWN" | "BUY_SIGNAL" | "WATCHING" | "COLLECTING"
+	SignalLabel  string  `json:"signalLabel"`
 }
 
 type todayTradeView struct {
@@ -75,7 +77,7 @@ type todayDaySummary struct {
 	ReturnRate  float64 `json:"returnRate"` // 실현손익 / 매도 원금(%)
 	WinCount    int     `json:"winCount"`
 	LossCount   int     `json:"lossCount"`
-	OpenCount   int     `json:"openCount"` // 그날 매수해 아직 보유 중
+	OpenCount   int     `json:"openCount"` // 그날 매수해 해당일 종료 시점까지 보유
 	BuySignals  int     `json:"buySignals"`
 	SellSignals int     `json:"sellSignals"`
 	TradeCount  int     `json:"tradeCount"` // 표에 표시되는 거래 건수
@@ -168,6 +170,8 @@ func renderLogTable(lines []string, newestFirst bool) string {
 }
 
 type todayDashboardData struct {
+	Recommendations  []todayCandidateView `json:"recommendations"`
+	MarketStatus     string               `json:"marketStatus"`
 	MorningHTML      string               `json:"morningHTML"`
 	Signals          []dashboardSignal    `json:"signals"`
 	MuseBuys         []string             `json:"museBuys"`
@@ -236,7 +240,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 	nowUnix := now.Unix()
 	today := now.Format("2006-01-02")
 	selTime, err := time.ParseInLocation("2006-01-02", selectedDate, kst)
-	if err != nil {
+	if err != nil || selectedDate > today {
 		selTime = now
 		selectedDate = today
 	}
@@ -368,7 +372,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		if tr.Date == selectedDate {
 			day.BuyCount++
 			day.BuyAmount += tr.BuyPrice * float64(tr.Qty)
-			if tr.Status != "CLOSED" {
+			if tr.Status != "CLOSED" || sellDate > selectedDate {
 				day.OpenCount++
 			}
 		}
@@ -384,6 +388,13 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			}
 		}
 		if tr.Date == selectedDate || sellDate == selectedDate {
+			// 과거 조회에는 그날 이후의 매도 결과나 현재 평가액을 섞지 않는다.
+			if selectedDate != today && (tv.Status == "OPEN" || sellDate > selectedDate) {
+				tv.Status = "OPEN"
+				tv.SellTime, tv.SellReason = "", ""
+				tv.SellPrice, tv.CurrentPrice, tv.PnL, tv.ReturnRate = 0, 0, 0, 0
+				tv.HasLivePrice = false
+			}
 			dayTrades = append(dayTrades, tv)
 		}
 	}
@@ -424,6 +435,10 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			}
 			tradeViews = append(tradeViews, synthetic)
 			if p.EntryDate == selectedDate {
+				if selectedDate != today {
+					synthetic.CurrentPrice, synthetic.PnL, synthetic.ReturnRate = 0, 0, 0
+					synthetic.HasLivePrice = false
+				}
 				dayTrades = append(dayTrades, synthetic)
 				day.BuyCount++
 				day.BuyAmount += p.EntryPrice * float64(p.Qty)
@@ -473,7 +488,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		signalBadge = "매도 신호"
 		signalTone = "sell"
 		signalTitle = "보유 포지션 강제 청산 진행"
-		signalDetail = "강제 청산 요청에 따라 다음 틱에서 시장가 매도를 실행합니다."
+		signalDetail = "정규장 중 미체결 확인 후 시장가 매도를 시도합니다."
 	case st.Pending != nil:
 		signalActive = true
 		if st.Pending.Side == "BUY" {
@@ -547,62 +562,76 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			if name == "" {
 				name = names[c.Symbol]
 			}
-			cv := todayCandidateView{
-				Symbol: c.Symbol,
-				Name:   name,
-				Reason: c.Reason,
-			}
-			cur, hasLive := latestSnap(c.Symbol)
-			if hasLive {
-				cv.Price = cur
-			}
-			var past float64
-			hasPast := false
-			sum30, cnt30 := 0.0, 0
-			if st.Date == today {
-				for _, pt := range st.Snapshots[c.Symbol] {
-					ts := int64(pt[0])
-					if ts <= nowUnix-720 && ts >= nowUnix-1500 {
-						past = pt[1]
-						hasPast = true
-					}
-					if ts >= nowUnix-1800 {
-						sum30 += pt[1]
-						cnt30++
-					}
+			candViews = append(candViews, todayCandidateView{Symbol: c.Symbol, Name: name, Reason: c.Reason})
+		}
+	}
+	morning := s.store.morningForDay(selectedDate, selectedDate == today)
+	recommendations := s.store.dashboardRecommendations(selectedDate, selectedDate == today, cand, candActive, morning, names)
+	fillMetrics := func(cv *todayCandidateView) {
+		cur, hasLive := latestSnap(cv.Symbol)
+		if hasLive {
+			cv.Price = cur
+		}
+		var past float64
+		hasPast := false
+		sum30, cnt30 := 0.0, 0
+		if st.Date == today {
+			for _, pt := range st.Snapshots[cv.Symbol] {
+				ts := int64(pt[0])
+				if ts <= nowUnix-720 && ts >= nowUnix-1500 {
+					past = pt[1]
+					hasPast = true
+				}
+				if ts >= nowUnix-1800 {
+					sum30 += pt[1]
+					cnt30++
 				}
 			}
-			if hasLive && hasPast && cnt30 >= 8 && past > 0 {
-				cv.Avg30 = sum30 / float64(cnt30)
-				cv.MomentumPct = (cur - past) / past * 100
-				cv.HasMetrics = true
-			}
-
-			switch {
-			case st.findPosition(c.Symbol) != nil:
-				cv.SignalState = "HOLDING"
-				cv.SignalLabel = "보유 중"
-			case st.PendingDecision != nil && st.PendingDecision.Symbol == c.Symbol:
-				cv.SignalState = "PENDING"
-				cv.SignalLabel = "매수 신호"
-			case st.watching(c.Symbol):
-				cv.SignalState = "PENDING"
-				cv.SignalLabel = "매수 재판단 대기"
-			case st.Cooldown[c.Symbol] > nowUnix:
-				cv.SignalState = "COOLDOWN"
-				cv.SignalLabel = "쿨다운"
-			case cv.HasMetrics && cv.MomentumPct >= 0.3 && cv.MomentumPct <= 3.0 && cv.Price > cv.Avg30:
-				cv.SignalState = "BUY_SIGNAL"
-				cv.SignalLabel = "조건 충족"
-			case cv.HasMetrics:
-				cv.SignalState = "WATCHING"
-				cv.SignalLabel = "감시 중"
-			default:
-				cv.SignalState = "COLLECTING"
-				cv.SignalLabel = "시세 대기"
-			}
-			candViews = append(candViews, cv)
 		}
+		if hasLive && hasPast && cnt30 >= 8 && past > 0 {
+			cv.Avg30 = sum30 / float64(cnt30)
+			cv.MomentumPct = (cur - past) / past * 100
+			cv.HasMetrics = true
+		}
+
+		switch {
+		case st.findPosition(cv.Symbol) != nil:
+			cv.SignalState = "HOLDING"
+			cv.SignalLabel = "보유 중"
+		case st.PendingDecision != nil && st.PendingDecision.Symbol == cv.Symbol:
+			cv.SignalState = "PENDING"
+			cv.SignalLabel = "매수 신호"
+		case st.watching(cv.Symbol):
+			cv.SignalState = "PENDING"
+			cv.SignalLabel = "매수 재판단 대기"
+		case st.Cooldown[cv.Symbol] > nowUnix:
+			cv.SignalState = "COOLDOWN"
+			cv.SignalLabel = "쿨다운"
+		case cv.HasMetrics && cv.MomentumPct >= set.momentumMin()*100 && cv.MomentumPct <= set.momentumMax()*100 && cv.Price > cv.Avg30:
+			cv.SignalState = "BUY_SIGNAL"
+			cv.SignalLabel = "모멘텀 조건 충족"
+		case cv.HasMetrics:
+			cv.SignalState = "WATCHING"
+			cv.SignalLabel = "감시 중"
+		default:
+			cv.SignalState = "COLLECTING"
+			cv.SignalLabel = "시세 대기"
+		}
+	}
+	for i := range candViews {
+		fillMetrics(&candViews[i])
+	}
+	if selectedDate == today {
+		for i := range recommendations {
+			if recommendations[i].SignalLabel == "" {
+				fillMetrics(&recommendations[i])
+			}
+		}
+	}
+	session := krxDay(selTime)
+	marketStatus := session.reason()
+	if marketStatus == "" {
+		marketStatus = "정규장 " + session.open.Format("15:04") + "–" + session.close.Format("15:04")
 	}
 
 	lastRunAt := "없음"
@@ -615,7 +644,9 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 	}
 
 	return todayDashboardData{
-		MorningHTML:      s.store.morningSummary(now, selectedDate),
+		MorningHTML:      s.store.renderMorning(now, selectedDate, morning, false),
+		Recommendations:  recommendations,
+		MarketStatus:     marketStatus,
 		Signals:          s.dashboardSignals(cfg, st, signals, rawTrades, selectedDate, now),
 		MuseBuys:         s.store.museBuySummary(selectedDate),
 		InternalGPT:      s.store.gptSettings().internal(),
@@ -878,20 +909,73 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:
 .pill.mode-off{background:var(--slate-soft);color:var(--muted)}
 .pill:hover{filter:brightness(.98)}
 
-/* KPI Grid */
-.kpi-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px}
-@media(min-width:860px){.kpi-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}}
-.kpi{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:15px 16px;box-shadow:var(--shadow)}
-.kpi-label{font-size:12px;font-weight:600;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:6px}
-.kpi-val{font-size:22px;font-weight:800;letter-spacing:-.02em;margin:8px 0 4px;line-height:1.15}
-@media(min-width:768px){.kpi-val{font-size:24px}}
-.kpi-sub{font-size:12px;color:var(--muted);line-height:1.4}
-.pos{color:var(--pos)}
-.neg{color:var(--neg)}
+/* 누적 지표와 일별 지표는 같은 순서로 정렬하고 배경으로 구분한다. */
+[hidden]{display:none!important}
+button,input,select{font:inherit}
+button,a,summary,select{touch-action:manipulation}
+:focus-visible{outline:3px solid #60a5fa;outline-offset:3px}
+.wrap{max-width:1180px;overflow-wrap:anywhere}
+.overview{background:#152844;color:#fff;border-radius:19px;padding:21px 24px;margin-bottom:12px}
+.overview .card-sub,.overview .metric span,.overview .metric small{color:#b7c7dc}
+.overview .pos{color:#65e4c0}.overview .neg{color:#ff9baf}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0}
+.metric{min-width:0;padding:0 18px;border-left:1px solid var(--line)}
+.metric:first-child{padding-left:0;border:0}
+.metric:last-child{padding-right:0}
+.overview .metric{border-color:#354864}
+.metric span,.metric small{font-size:12px;display:block;color:var(--muted);line-height:1.5}
+.metric span{font-weight:600;font-size:13px}
+.metric strong{display:block;font-size:clamp(18px,2vw,24px);font-weight:750;letter-spacing:-.035em;margin:5px 0}
+.overview .metric:first-child strong{font-size:clamp(20px,2.4vw,28px);line-height:1.05}
+.pos{color:var(--pos)}.neg{color:var(--neg)}
+.current{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:0 20px;margin-bottom:24px}
+.current summary{padding:14px 0;gap:8px;justify-content:flex-start;flex-wrap:wrap}
+.current summary:after,.feed-row summary:after,#morningDashboard summary:after{content:'＋';margin-left:auto;color:var(--primary)}
+.current[open] summary:after,.feed-row details[open] summary:after,#morningDashboard details[open] summary:after{content:'−'}
+#posContainer{padding-bottom:16px}
+.scope-title{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.scope-title h2{font-size:18px;letter-spacing:-.03em;margin:0}
+.day-section{border:1px solid #d6e4fb;background:#fff;border-radius:17px;padding:20px 22px;margin-bottom:20px}
+.day-section .card-head{padding-bottom:16px;border-bottom:1px solid var(--line);margin-bottom:16px}
+.day-section h2{color:#1d4ed8}
+.views{display:flex;gap:24px;border-bottom:1px solid var(--line);margin-bottom:16px;overflow-x:auto}
+.views button{border:0;border-bottom:3px solid transparent;padding:6px 1px 14px;white-space:nowrap;font-size:15px;font-weight:700;background:none;color:var(--muted);cursor:pointer}
+.views button[aria-pressed=true]{border-color:var(--primary);color:var(--primary)}
+.views button span{margin-left:5px;font-size:12px;font-variant-numeric:tabular-nums}
+.toolbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+.toolbar select{font-size:13px;font-weight:650;background:#fff;color:var(--text);border:1px solid var(--line);padding:7px 10px;border-radius:9px}
+#morningDashboard .morning-box{border:0;border-top:1px solid var(--line);box-shadow:none;border-radius:0;margin:16px 0 0;padding:16px 0 0}
+#morningDashboard .morning-head h2{font-size:14px}
+#morningDashboard pre{overflow-wrap:anywhere}
+#tradeContainer td{white-space:nowrap}
+#tradeContainer .trade-table-wrap{max-height:64vh}
+#tradeContainer th{background:#f6f8fc;position:sticky;top:0}
+#tradeContainer .card-sub{margin-top:4px}
+@media(max-width:850px){
+ .metrics{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:18px}
+ .metric:nth-child(odd){padding-left:0;border-left:0}
+ .metric{padding:0 10px}
+ .metric:nth-child(even){padding-right:0}
+}
+@media(max-width:580px){
+ .wrap{padding:14px 10px 40px}
+ .overview,.day-section,.wrap .card{padding:16px 14px}
+ .current{padding:0 14px;margin-bottom:16px}
+ .brand h1{font-size:18px}
+ .topbar .actions{gap:6px}
+ .pill{padding:7px 9px}
+ .views{gap:16px}.views button{font-size:14px}
+ .views button span{margin-left:3px}
+ .metric strong,.overview .metric:first-child strong{font-size:clamp(15px,4.4vw,19px);line-height:1.25}
+ .metric small{font-size:11px}
+ .date-nav form{width:100%;order:-1}
+ .date-nav form input{flex:1;min-width:0}
+ #posSummary{order:2;width:100%}
+ .tab{padding:6px 9px}
+}
 
 /* Signal Banner */
-.signal-card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:15px 18px;margin-bottom:16px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:8px}
-@media(min-width:768px){.signal-card{flex-direction:row;align-items:center;justify-content:space-between}}
+.signal-card{padding:14px 0;display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);flex-wrap:wrap}
 .signal-left{display:flex;align-items:flex-start;gap:12px}
 .badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;white-space:nowrap}
 .badge.buy{background:var(--primary-soft);color:var(--primary)}
@@ -904,10 +988,7 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:
 .signal-meta{font-size:12px;color:var(--muted);white-space:nowrap}
 
 /* Sections */
-.grid-2{display:grid;grid-template-columns:1fr;gap:16px;margin-bottom:16px}
-@media(min-width:920px){.grid-2{grid-template-columns:1.15fr .85fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px}
-.grid-2 .card{margin-bottom:0}
 .card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
 .card-title{font-size:16px;font-weight:800;letter-spacing:-.01em;margin:0}
 .card-sub{font-size:12px;color:var(--muted)}
@@ -929,7 +1010,11 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:
 .bar-labels{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:4px}
 
 /* Candidates */
-.cand-list{display:flex;flex-direction:column;gap:10px}
+.cand-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:10px}
+.cand-item .badge{white-space:normal}
+.cand-top>div{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+.source{font-size:11px;font-weight:700;border-radius:6px;padding:4px 7px;color:#455c86;background:#eaf0fa}
+.source.shared{color:#6340b8;background:#f1edff}
 .cand-item{border:1px solid var(--line-soft);border-radius:13px;padding:12px 14px;background:#fcfdff}
 .cand-top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px}
 .cand-reason{font-size:12px;color:var(--muted);line-height:1.45;margin-top:4px}
@@ -940,21 +1025,24 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:
 .tab{padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid var(--line);background:#fff;color:var(--muted);cursor:pointer}
 .tab.active{background:var(--text);color:#fff;border-color:var(--text)}
 
-/* Trades: cards on mobile, table on desktop */
-.trade-cards{display:flex;flex-direction:column;gap:10px}
-.trade-card{border:1px solid var(--line);border-radius:14px;padding:14px;background:#fff}
-.trade-card-top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:10px}
-.trade-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;font-size:12px;color:var(--muted);padding-top:10px;border-top:1px dashed var(--line)}
-.trade-grid strong{display:block;color:var(--text);font-size:13px;margin-top:2px}
-.trade-table-wrap{display:none;overflow-x:auto}
+/* 한 거래 행을 좁은 화면에서는 카드로 표시한다. */
+.trade-table-wrap{overflow:auto}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th{text-align:left;font-size:12px;font-weight:700;color:var(--muted);padding:10px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:12px 10px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
 tr:last-child td{border-bottom:none}
 .td-right{text-align:right}
-@media(min-width:768px){
-  .trade-cards{display:none}
-  .trade-table-wrap{display:block}
+@media(max-width:767px){
+  #tradeContainer .trade-table-wrap{max-height:none}
+  #tradeContainer thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #tradeContainer table,#tradeContainer tbody{display:block}
+  #tradeContainer tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px 8px;padding:14px 12px;border:1px solid var(--line);border-radius:14px;margin-top:10px}
+  #tradeContainer td{border:0;padding:0;white-space:normal;line-height:1.45}
+  #tradeContainer td[data-label]:before{content:attr(data-label);display:block;color:var(--muted);font-size:11px}
+  #tradeContainer td:nth-child(2){text-align:right}
+  #tradeContainer td:last-child{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px}
+  #tradeContainer td:last-child:before{float:left}
+  #tradeContainer .badge{white-space:normal;text-align:left}
 }
 
 .empty{padding:24px 12px;text-align:center;color:var(--muted);font-size:13px;background:#fafbfd;border:1px dashed var(--line);border-radius:14px}
@@ -967,16 +1055,6 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
 .date-nav form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .date-nav input[type=date]{padding:7px 10px;border:1px solid var(--line);border-radius:999px;font-size:13px;font-weight:700;background:var(--card);color:var(--text);font-family:inherit}
 .date-nav .pill[aria-disabled=true]{opacity:.45;pointer-events:none}
-
-/* Scrollable tables (mobile: horizontal scroll) */
-.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
-.table-scroll table{min-width:760px}
-.day-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:14px}
-@media(min-width:860px){.day-summary{grid-template-columns:repeat(4,minmax(0,1fr))}}
-.day-box{background:#fafbfd;border:1px solid var(--line-soft);border-radius:12px;padding:10px 12px}
-.day-box span{display:block;font-size:11px;color:var(--muted);font-weight:600}
-.day-box strong{display:block;font-size:15px;margin-top:2px}
-.day-box small{display:block;font-size:11px;color:var(--muted);margin-top:2px}
 
 /* Log table */
 #logDialog{width:min(960px,94vw);max-height:90dvh;padding:20px;border:0;border-radius:18px;color:inherit;background:var(--card,#fff);box-shadow:0 20px 80px #0f172a33}
@@ -1029,9 +1107,23 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
     </div>
   </header>
 
-  <div id="morningDashboard"></div>
-  <section class="card" style="padding:14px 18px">
-    <div class="date-nav">
+  <section class="overview" aria-labelledby="allTitle">
+    <div class="card-head"><div class="scope-title"><h2 id="allTitle">전체 누적</h2><span class="card-sub" id="allMeta"></span></div>
+      <span class="card-sub">실거래 · 모의투자 합산</span></div>
+    <div class="metrics" id="kpiGrid"></div>
+  </section>
+  <section class="current" aria-label="현재 운영 상태">
+    <div class="signal-card" id="signalCard"></div>
+    <details id="positionsPanel">
+      <summary>현재 보유 <span class="card-sub num" id="posSummary"></span></summary>
+      <div id="posContainer"></div>
+    </details>
+  </section>
+
+  <section class="day-section" aria-labelledby="dayTitle">
+    <div class="card-head">
+      <div class="scope-title"><h2 id="dayTitle">일별 거래</h2><span class="card-sub" id="selectedDateLabel"></span></div>
+      <div class="date-nav">
       <a class="pill" id="prevDateLink" href="today">← 이전 날</a>
       <form method="get" action="today">
         <input type="date" name="date" id="dateInput" aria-label="조회 날짜">
@@ -1039,14 +1131,45 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
       </form>
       <a class="pill" id="nextDateLink" href="today">다음 날 →</a>
       <a class="pill" href="today">오늘</a>
-      <span class="card-sub" id="selectedDateLabel"></span>
+      </div>
     </div>
+    <div class="metrics" id="daySummary"></div>
   </section>
 
-  <section class="kpi-grid" id="kpiGrid"></section>
-
-  <section class="signal-card" id="signalCard"></section>
-  <section class="card">
+  <section class="card" aria-label="상세 내역">
+    <nav class="views" id="views" aria-label="상세 내역 선택">
+      <button type="button" aria-pressed="true" aria-controls="tradesView">거래 내역<span id="tradeCount"></span></button>
+      <button type="button" aria-pressed="false" aria-controls="picksView">추천 종목<span id="pickCount"></span></button>
+      <button type="button" aria-pressed="false" aria-controls="signalsView">시그널<span id="signalCount"></span></button>
+    </nav>
+    <div id="tradesView">
+      <div class="toolbar">
+        <div class="actions">
+          <select id="tradeScope" aria-label="거래 내역 기간"><option value="day">조회일</option><option value="all">전체 기간</option></select>
+          <div class="tabs" id="tradeTabs" aria-label="거래 상태">
+            <button class="tab active" data-filter="all" aria-pressed="true" type="button">전체</button>
+            <button class="tab" data-filter="open" aria-pressed="false" type="button">보유 중</button>
+            <button class="tab" data-filter="closed" aria-pressed="false" type="button">매도 완료</button>
+          </div>
+        </div>
+        <span class="card-sub" id="tradeMeta"></span>
+      </div>
+      <div id="tradeContainer"></div>
+    </div>
+    <div id="picksView" hidden>
+      <div class="toolbar">
+        <div class="tabs" id="sourceTabs" aria-label="추천 출처">
+          <button class="tab active" data-source="all" aria-pressed="true" type="button">전체</button>
+          <button class="tab" data-source="GPT" aria-pressed="false" type="button">GPT</button>
+          <button class="tab" data-source="Muse" aria-pressed="false" type="button">Muse</button>
+          <button class="tab" data-source="공동" aria-pressed="false" type="button">공동</button>
+        </div>
+        <span class="card-sub" id="candMeta"></span>
+      </div>
+      <div id="candContainer"></div>
+      <div id="morningDashboard"></div>
+    </div>
+    <div id="signalsView" hidden>
     <div class="card-head"><div><h2 class="card-title" id="feedTitle">금일 시그널</h2>
       <div class="card-sub" id="feedMeta"></div></div>
       <div class="tabs" id="feedTabs" aria-label="시그널 필터">
@@ -1059,56 +1182,10 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
       </div>
     </div>
     <div id="signalFeed"></div>
-  </section>
-  <section class="card" id="museBuyCard" hidden>
-    <div class="card-head"><h2 class="card-title">Muse 매수 판단</h2><a class="pill" href="backtest">모델별 비교</a></div>
-    <div id="museBuys" style="overflow-wrap:anywhere;line-height:1.7;font-size:13px"></div>
-  </section>
-
-  <section class="card">
-    <div class="card-head">
-      <div>
-        <h2 class="card-title" id="dayTitle">선택 날짜 거래 현황</h2>
-        <div class="card-sub">매수는 매수일, 매도·실현손익은 매도일 기준입니다. 표는 좌우로 스크롤할 수 있습니다.</div>
-      </div>
-      <span class="card-sub num" id="dayMeta"></span>
+      <details id="museBuyCard" hidden><summary>최근 Muse 매수 판단</summary>
+        <div id="museBuys" style="overflow-wrap:anywhere;line-height:1.7;font-size:13px"></div>
+      </details>
     </div>
-    <div class="day-summary" id="daySummary"></div>
-    <div id="dayTradeContainer"></div>
-  </section>
-
-  <div class="grid-2">
-    <section class="card">
-      <div class="card-head">
-        <h2 class="card-title">현재 보유 현황</h2>
-        <span class="card-sub num" id="posSummary"></span>
-      </div>
-      <div id="posContainer"></div>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <h2 class="card-title">Muse 후보 목록</h2>
-        <span class="card-sub" id="candMeta"></span>
-      </div>
-      <div id="candContainer"></div>
-    </section>
-  </div>
-
-  <section class="card" style="margin-top:16px">
-    <div class="card-head">
-      <div>
-        <h2 class="card-title">매수 · 매도 내역</h2>
-        <div class="card-sub" id="tradeMeta"></div>
-      </div>
-      <div class="tabs" id="tradeTabs">
-        <button class="tab active" data-filter="all" type="button">전체</button>
-        <button class="tab" data-filter="open" type="button">보유 중</button>
-        <button class="tab" data-filter="closed" type="button">매도 완료</button>
-        <button class="tab" data-filter="today" type="button">오늘</button>
-      </div>
-    </div>
-    <div id="tradeContainer"></div>
   </section>
 
   <dialog id="logDialog" aria-labelledby="logTitle">
@@ -1177,17 +1254,28 @@ document.getElementById('feedTabs').addEventListener('click',event=>{
   renderSignalFeed(currentData);document.getElementById('signalFeed').scrollTop=0;
 });
 let lastMorningHTML;
+let sourceFilter='all';
+const el=id=>document.getElementById(id);
+function metric(label,value,note,sign=0){
+  return '<div class="metric"><span>'+esc(label)+'</span><strong class="num '+pnlClass(sign)+'">'+esc(value)+'</strong><small>'+esc(note)+'</small></div>';
+}
 function render(d) {
-  renderSignalFeed(d);
   currentData = d;
-  document.getElementById('subtitle').textContent = '오늘 ' + d.today + ' · 조회 날짜 ' + d.selectedDate + (d.isTodaySelected ? ' (오늘)' : '') + ' · 업데이트 ' + d.generatedAt;
-  document.getElementById('prevDateLink').href = 'today?date=' + encodeURIComponent(d.prevDate);
-  const nextLink = document.getElementById('nextDateLink');
-  nextLink.href = 'today?date=' + encodeURIComponent(d.nextDate);
-  nextLink.setAttribute('aria-disabled', d.isTodaySelected ? 'true' : 'false');
-  document.getElementById('dateInput').value = d.selectedDate;
-  document.getElementById('dateInput').max = d.today;
-  document.getElementById('selectedDateLabel').textContent = d.selectedDate + (d.isTodaySelected ? ' · 오늘 거래를 보고 있습니다' : ' · 지난 날짜 거래를 보고 있습니다 (보유·후보·신호는 현재 상태)');
+  el('subtitle').textContent = d.generatedAt+' KST 갱신 · 30초 간격';
+  el('prevDateLink').href = 'today?date=' + encodeURIComponent(d.prevDate);
+  const nextLink = el('nextDateLink');
+  if (d.isTodaySelected) nextLink.removeAttribute('href');
+  else nextLink.href='today?date='+encodeURIComponent(d.nextDate);
+  nextLink.setAttribute('aria-disabled',String(d.isTodaySelected));
+  const input=el('dateInput');
+  if (document.activeElement!==input) input.value = d.selectedDate;
+  input.max = d.today;
+  el('selectedDateLabel').textContent=d.marketStatus;
+  el('dayTitle').textContent=d.isTodaySelected?'오늘 거래':d.selectedDate+' 거래';
+  el('tradeScope').options[0].textContent=d.isTodaySelected?'오늘':d.selectedDate;
+  el('signalCount').textContent=(d.signals||[]).length;
+  el('pickCount').textContent=(d.recommendations||[]).length;
+  renderSignalFeed(d);
   const dot = document.getElementById('modeDot');
   dot.className = 'brand-dot ' + (d.mode === 'live' ? 'live' : (d.mode === 'paper' ? 'paper' : ''));
   const badge = document.getElementById('modeBadge');
@@ -1205,38 +1293,30 @@ function render(d) {
   document.getElementById('museBuyCard').hidden=!museBuys.length;
   document.getElementById('museBuys').innerHTML=museBuys.map(x=>'<div>'+esc(x)+'</div>').join('');
 
-  // KPIs
-  const kpiHTML = ` + "`" + `
-    <div class="kpi">
-      <div class="kpi-label"><span>누적 수익률</span><span class="num">${d.closedCount}건 청산</span></div>
-      <div class="kpi-val num ${pnlClass(d.cumReturnRate)}">${fmtPct(d.cumReturnRate)}</div>
-      <div class="kpi-sub num">총 손익 ${fmtSignedNum(d.totalPnL)}원 (한도 ${fmtNum(d.budget)}원 기준)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label"><span>누적 실현손익</span><span class="num">승률 ${d.winRate.toFixed(0)}%</span></div>
-      <div class="kpi-val num ${pnlClass(d.cumRealizedPnL)}">${fmtSignedNum(d.cumRealizedPnL)}원</div>
-      <div class="kpi-sub num">오늘 실현 ${fmtSignedNum(d.todayRealizedPnL)}원 · 평가 ${fmtSignedNum(d.unrealizedPnL)}원</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label"><span>현재 보유 / 투입</span><span class="num">${d.positions.length}/${d.maxPositions}종목</span></div>
-      <div class="kpi-val num">${fmtNum(d.investedAmount)}원</div>
-      <div class="kpi-sub num">잔여 한도 ${fmtNum(d.remainingBudget)}원</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label"><span>오늘 진입 횟수</span><span class="num">최대 ${d.maxTrades}회</span></div>
-      <div class="kpi-val num">${d.tradesToday}회</div>
-      <div class="kpi-sub num">오늘 수익률 ${fmtPct(d.todayReturnRate)}</div>
-    </div>
-  ` + "`" + `;
-  document.getElementById('kpiGrid').innerHTML = kpiHTML;
+  // 현재 보유분의 가격이 없으면 총 손익이 확정된 것처럼 표시하지 않는다.
+  const priced=d.positions.every(p=>p.hasLivePrice);
+  el('allMeta').textContent=d.today+' 기준';
+  el('kpiGrid').innerHTML=
+    metric('총 손익',priced?fmtSignedNum(d.totalPnL)+'원':'평가 대기',
+      priced && d.budget>0?'투입 한도 대비 '+fmtPct(d.cumReturnRate):'실현손익 + 평가손익',priced?d.totalPnL:0)+
+    metric('누적 실현손익',fmtSignedNum(d.cumRealizedPnL)+'원',d.budget>0?'투입 한도 대비 '+fmtPct(d.realizedRate):'매도 완료 기준',d.cumRealizedPnL)+
+    metric('보유 평가손익',priced?fmtSignedNum(d.unrealizedPnL)+'원':'시세 대기',
+      d.positions.length?'투입 '+fmtNum(d.investedAmount)+'원':'투입 금액 0원',priced?d.unrealizedPnL:0)+
+    metric('누적 승률',d.closedCount?d.winRate.toFixed(1)+'%':'—','수익 거래 '+d.winCount+'건 / 청산 '+d.closedCount+'건');
+  const day=d.daySummary;
+  el('daySummary').innerHTML=
+    metric('실현손익',fmtSignedNum(day.realizedPnL)+'원',day.sellCount?'매도 원금 대비 '+fmtPct(day.returnRate):'매도 내역 없음',day.realizedPnL)+
+    metric('매수 금액',fmtNum(day.buyAmount)+'원','매수 '+day.buyCount+'건'+(d.isTodaySelected?' · 진입 '+d.tradesToday+'/'+d.maxTrades+'회':''))+
+    metric('매도 금액',fmtNum(day.sellAmount)+'원','매도 '+day.sellCount+'건 · '+day.winCount+'승 '+day.lossCount+'패')+
+    metric('매매 신호',(day.buySignals+day.sellSignals)+'건','매수 '+day.buySignals+'건 · 매도 '+day.sellSignals+'건');
 
   // Signal Banner
-  const lastSig = d.lastSignalAt ? ` + "`" + `<div class="signal-meta">최근 신호: ${esc(d.lastSignalAt)}</div>` + "`" + ` : '';
+  const lastSig = d.lastSignalAt ? ` + "`" + `<div class="signal-meta">최근 신호 · ${esc(d.lastSignalAt)}</div>` + "`" + ` : '';
   document.getElementById('signalCard').innerHTML = ` + "`" + `
     <div class="signal-left">
       <span class="badge ${esc(d.signalTone)}">${esc(d.signalBadge)}</span>
       <div>
-        <div class="signal-title">${esc(d.signalTitle)}</div>
+        <div class="signal-title">현재 · ${esc(d.signalTitle)}</div>
         <div class="signal-desc">${esc(d.signalDetail)}</div>
       </div>
     </div>
@@ -1244,7 +1324,7 @@ function render(d) {
   ` + "`" + `;
 
   // Positions
-  document.getElementById('posSummary').textContent = d.positions.length + '종목 보유 · 평가 ' + fmtSignedNum(d.unrealizedPnL) + '원';
+  document.getElementById('posSummary').textContent = d.positions.length + '/' + d.maxPositions + '종목 · 잔여 한도 ' + fmtNum(d.remainingBudget) + '원 / ' + fmtNum(d.budget) + '원';
   if (!d.positions.length) {
     document.getElementById('posContainer').innerHTML = '<div class="empty">현재 보유 중인 종목이 없습니다.</div>';
   } else {
@@ -1283,80 +1363,48 @@ function render(d) {
     }).join('') + '</div>';
   }
 
-  // Candidates
-  if (!d.candidates || !d.candidates.length) {
-    document.getElementById('candMeta').textContent = '후보 없음';
-    document.getElementById('candContainer').innerHTML = '<div class="empty">수신된 Muse 후보 목록이 없습니다.</div>';
-  } else {
-    document.getElementById('candMeta').textContent = (d.candidatesDate || '') + (d.candidatesActive ? ' · 활성' : ' · 만료됨');
-    document.getElementById('candContainer').innerHTML = '<div class="cand-list">' + d.candidates.map(c => {
-      let badgeCls = 'idle';
-      if (c.signalState === 'HOLDING') badgeCls = 'pos';
-      else if (c.signalState === 'PENDING' || c.signalState === 'BUY_SIGNAL') badgeCls = 'buy';
-      else if (c.signalState === 'COOLDOWN') badgeCls = 'warn';
-      const pricePart = c.price > 0 ? ` + "`" + `현재가 <strong class="num">${fmtNum(c.price)}원</strong>` + "`" + ` : '시세 대기';
-      const metricPart = c.hasMetrics ? ` + "`" + ` · 15분 모멘텀 <strong class="num ${pnlClass(c.momentumPct)}">${fmtPct(c.momentumPct)}</strong> · 30분 평균 <span class="num">${fmtNum(c.avg30)}원</span>` + "`" + ` : '';
-      return ` + "`" + `
-        <div class="cand-item">
-          <div class="cand-top">
-            <div><span class="sym-name">${esc(c.name || c.symbol)}</span><span class="sym-code">${esc(c.symbol)}</span></div>
-            <span class="badge ${badgeCls}">${esc(c.signalLabel)}</span>
-          </div>
-          <div class="cand-metrics">${pricePart}${metricPart}</div>
-          ${c.reason ? ` + "`" + `<div class="cand-reason">${esc(c.reason)}</div>` + "`" + ` : ''}
-        </div>
-      ` + "`" + `;
-    }).join('') + '</div>';
-  }
-
-  renderDay(d);
+  renderPicks();
   renderTrades();
 }
 
-function renderDay(d) {
-  const s = d.daySummary || {};
-  document.getElementById('dayTitle').textContent = d.selectedDate + ' 거래 현황';
-  document.getElementById('dayMeta').textContent = '거래 ' + (s.tradeCount || 0) + '건 · 매수 신호 ' + (s.buySignals || 0) + '건 · 매도 신호 ' + (s.sellSignals || 0) + '건';
-  const boxes = [
-    ['매수', (s.buyCount || 0) + '건 · ' + fmtNum(s.buyAmount) + '원', '그날 매수해 보유 중 ' + (s.openCount || 0) + '건'],
-    ['매도', (s.sellCount || 0) + '건 · ' + fmtNum(s.sellAmount) + '원', (s.winCount || 0) + '승 ' + (s.lossCount || 0) + '패'],
-    ['실현손익 합계', fmtSignedNum(s.realizedPnL) + '원', '매도 원금 대비 ' + fmtPct(s.returnRate)],
-    ['신호', '매수 ' + (s.buySignals || 0) + '건 · 매도 ' + (s.sellSignals || 0) + '건', '트레일링 등 매도 신호 포함']
-  ];
-  document.getElementById('daySummary').innerHTML = boxes.map(function(b) {
-    const cls = b[0] === '실현손익 합계' ? pnlClass(s.realizedPnL) : '';
-    return '<div class="day-box"><span>' + esc(b[0]) + '</span><strong class="num ' + cls + '">' + esc(b[1]) + '</strong><small>' + esc(b[2]) + '</small></div>';
-  }).join('');
-
-  const list = d.dayTrades || [];
-  if (!list.length) {
-    document.getElementById('dayTradeContainer').innerHTML = '<div class="empty">이 날짜에 매수하거나 매도한 거래가 없습니다.</div>';
-    return;
-  }
-  const rows = list.map(function(t) {
-    const isOpen = t.status === 'OPEN';
-    const status = isOpen ? '<span class="badge buy">보유 중</span>'
-      : '<span class="badge ' + (t.pnl >= 0 ? 'pos' : 'sell') + '">' + esc(t.sellReason || '매도 완료') + '</span>';
-    const sellCell = isOpen
-      ? (t.hasLivePrice ? '<span class="num">' + fmtNum(t.currentPrice) + '원</span> <span class="card-sub">(현재가)</span>' : '<span class="card-sub">보유 중</span>')
-      : '<span class="num">' + fmtNum(t.sellPrice) + '원</span>';
-    const pnlCell = (isOpen && !t.hasLivePrice) ? '-'
-      : '<span class="num ' + pnlClass(t.pnl) + '" style="font-weight:700">' + fmtSignedNum(t.pnl) + '원 (' + fmtPct(t.returnRate) + ')</span>';
-    return '<tr>' +
-      '<td><strong>' + esc(t.name) + '</strong> <span class="sym-code">' + esc(t.symbol) + '</span><div class="card-sub">' + esc(modeLabel(t.mode)) + '</div></td>' +
-      '<td>' + status + '</td>' +
-      '<td class="num">' + esc(t.buyTime) + '</td>' +
-      '<td class="td-right num">' + fmtNum(t.buyPrice) + '원 · ' + t.qty + '주<div class="card-sub">' + fmtNum(t.buyPrice * t.qty) + '원</div></td>' +
-      '<td class="num">' + esc(isOpen ? '-' : (t.sellTime || '-')) + '</td>' +
-      '<td class="td-right">' + sellCell + '</td>' +
-      '<td class="td-right">' + pnlCell + '</td></tr>';
-  }).join('');
-  document.getElementById('dayTradeContainer').innerHTML =
-    '<div class="table-scroll" tabindex="0"><table><thead><tr>' +
-    '<th>종목</th><th>상태</th><th>매수 일시</th><th class="td-right">매수가 · 수량 · 금액</th>' +
-    '<th>매도 일시</th><th class="td-right">매도가 / 현재가</th><th class="td-right">손익 (수익률)</th>' +
-    '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+function renderPicks(){
+  const d=currentData, all=d.recommendations||[];
+  const list=all.filter(c=>sourceFilter==='all'||c.source===sourceFilter||c.source==='공동');
+  const sourceDate=d.isTodaySelected&&d.candidatesActive?' · Muse 기준일 '+d.candidatesDate:'';
+  el('candMeta').textContent=d.selectedDate+' · '+list.length+'종목'+sourceDate;
+  el('candContainer').innerHTML=list.length?'<div class="cand-list">'+list.map(c=>{
+    const tone={HOLDING:'pos',PENDING:'buy',BUY_SIGNAL:'buy',COOLDOWN:'warn'}[c.signalState]||'idle';
+    const quote=c.price>0?'최근가 '+fmtNum(c.price)+'원':'';
+    const metrics=c.hasMetrics?' · 15분 '+fmtPct(c.momentumPct)+' · 30분 평균 '+fmtNum(c.avg30)+'원':'';
+    return '<article class="cand-item"><div class="cand-top"><div><span class="source '+(c.source==='공동'?'shared':'')+'">'+
+      (c.source==='공동'?'GPT + Muse':esc(c.source))+'</span><span class="sym-name">'+esc(c.name||c.symbol)+'</span>'+
+      (c.name&&c.name!==c.symbol?'<span class="sym-code">'+esc(c.symbol)+'</span>':'')+'</div>'+
+      (c.signalLabel?'<span class="badge '+tone+'">'+esc(c.signalLabel)+'</span>':'')+'</div>'+
+      (quote?'<div class="cand-metrics num">'+esc(quote+metrics)+'</div>':'')+
+      (c.reason?'<div class="cand-reason">'+esc(c.reason)+'</div>':'')+
+      (c.verification?'<div class="cand-reason">'+esc(c.verification)+'</div>':'')+'</article>';
+  }).join('')+'</div>':'<div class="empty">이 조건에 해당하는 추천 기록이 없습니다.</div>';
 }
+
+function selectButton(group,btn){
+  el(group).querySelectorAll('button').forEach(b=>{
+    b.classList.toggle('active',b===btn);
+    b.setAttribute('aria-pressed',String(b===btn));
+  });
+}
+el('views').addEventListener('click',e=>{
+  const btn=e.target.closest('button');
+  if(!btn)return;
+  selectButton('views',btn);
+  el('views').querySelectorAll('button').forEach(b=>el(b.getAttribute('aria-controls')).hidden=b!==btn);
+});
+el('sourceTabs').addEventListener('click',e=>{
+  const btn=e.target.closest('button');if(!btn)return;
+  sourceFilter=btn.dataset.source;
+  selectButton('sourceTabs',btn);
+  renderPicks();
+});
+el('tradeScope').addEventListener('change',renderTrades);
 
 const logDialog=document.getElementById('logDialog');
 let logRequest;
@@ -1399,75 +1447,40 @@ function renderLog(d) {
 }
 
 function renderTrades() {
-  const all = currentData.trades || [];
-  const list = all.filter(t => {
-    if (currentFilter === 'open') return t.status === 'OPEN';
-    if (currentFilter === 'closed') return t.status === 'CLOSED';
-    if (currentFilter === 'today') return t.isToday;
-    return true;
-  });
-  const openCnt = all.filter(t => t.status === 'OPEN').length;
-  const closedCnt = all.filter(t => t.status === 'CLOSED').length;
-  document.getElementById('tradeMeta').textContent = ` + "`" + `총 ${all.length}건 (보유 중 ${openCnt}건 · 매도 완료 ${closedCnt}건)` + "`" + `;
+  const dayOnly=el('tradeScope').value==='day';
+  const historical=dayOnly&&!currentData.isTodaySelected;
+  const all = (dayOnly?currentData.dayTrades:currentData.trades)||[];
+  const list = all.filter(t => currentFilter==='all'||t.status===currentFilter.toUpperCase());
+  el('tradeCount').textContent=all.length;
+  el('tradeMeta').textContent=(dayOnly?'매수일 · 매도일 기준':'전체 기간')+' · '+list.length+'건'+(historical?' · 조회일 종료 기준':'');
+  el('tradeTabs').querySelector('[data-filter="open"]').textContent=historical?'당시 보유':'보유 중';
 
   if (!list.length) {
     document.getElementById('tradeContainer').innerHTML = '<div class="empty">표시할 매수 · 매도 내역이 없습니다.</div>';
     return;
   }
 
-  const cardsHTML = '<div class="trade-cards">' + list.map(t => {
-    const isOpen = t.status === 'OPEN';
-    const statusBadge = isOpen
-      ? '<span class="badge buy">매수 후 보유 중</span>'
-      : ` + "`" + `<span class="badge ${t.pnl >= 0 ? 'pos' : 'sell'}">매도 완료 · ${esc(t.sellReason || '청산')}</span>` + "`" + `;
-    const sellLabel = isOpen ? '현재 평가' : '매도';
-    const sellVal = isOpen
-      ? (t.hasLivePrice ? fmtNum(t.currentPrice) + '원 (보유 중)' : '장중 시세 대기')
-      : fmtNum(t.sellPrice) + '원';
-    const sellTime = isOpen ? '아직 매도하지 않음' : (t.sellTime || '-');
-    const pnlText = (isOpen && !t.hasLivePrice) ? '-' : (fmtSignedNum(t.pnl) + '원 (' + fmtPct(t.returnRate) + ')');
-    return ` + "`" + `
-      <div class="trade-card">
-        <div class="trade-card-top">
-          <div>
-            <span class="sym-name">${esc(t.name)}</span>
-            <span class="sym-code">${esc(t.symbol)}</span>
-          </div>
-          ${statusBadge}
-        </div>
-        <div class="trade-grid">
-          <div>매수 일시<strong class="num">${esc(t.buyTime)}</strong></div>
-          <div>매수가 · 수량<strong class="num">${fmtNum(t.buyPrice)}원 · ${t.qty}주</strong></div>
-          <div>${sellLabel}<strong class="num">${esc(sellVal)}</strong></div>
-          <div>매도 일시<strong class="num">${esc(sellTime)}</strong></div>
-          <div>실현/평가 손익<strong class="num ${pnlClass(t.pnl)}">${pnlText}</strong></div>
-          <div>구분<strong>${esc(modeLabel(t.mode))}</strong></div>
-        </div>
-      </div>
-    ` + "`" + `;
-  }).join('') + '</div>';
-
   const rowsHTML = list.map(t => {
     const isOpen = t.status === 'OPEN';
     const statusBadge = isOpen
-      ? '<span class="badge buy">보유 중</span>'
+      ? '<span class="badge buy">'+(historical?'당시 보유':'보유 중')+'</span>'
       : ` + "`" + `<span class="badge ${t.pnl >= 0 ? 'pos' : 'sell'}">${esc(t.sellReason || '매도 완료')}</span>` + "`" + `;
     const sellPriceCell = isOpen
-      ? (t.hasLivePrice ? ` + "`" + `<span class="num">${fmtNum(t.currentPrice)}원</span> <span class="card-sub">(현재가)</span>` + "`" + ` : '<span class="card-sub">보유 중</span>')
+      ? (t.hasLivePrice ? ` + "`" + `<span class="num">${fmtNum(t.currentPrice)}원</span> <span class="card-sub">(현재가)</span>` + "`" + ` : '—')
       : ` + "`" + `<span class="num">${fmtNum(t.sellPrice)}원</span>` + "`" + `;
-    const sellTimeCell = isOpen ? '<span class="card-sub">매수 후 보유 중</span>' : ` + "`" + `<span class="num">${esc(t.sellTime || '-')}</span>` + "`" + `;
+    const sellTimeCell = isOpen ? '—' : '<span class="num">'+esc(t.sellTime || '—')+'</span>';
     const pnlCell = (isOpen && !t.hasLivePrice)
       ? '-'
       : ` + "`" + `<span class="num ${pnlClass(t.pnl)}" style="font-weight:700">${fmtSignedNum(t.pnl)}원 (${fmtPct(t.returnRate)})</span>` + "`" + `;
     return ` + "`" + `
       <tr>
-        <td><strong>${esc(t.name)}</strong> <span class="sym-code">${esc(t.symbol)}</span></td>
+        <td><strong>${esc(t.name)}</strong> <span class="sym-code">${esc(t.symbol)}</span><div class="card-sub">${esc(modeLabel(t.mode))}</div></td>
         <td>${statusBadge}</td>
-        <td class="num">${esc(t.buyTime)}</td>
-        <td class="td-right num">${fmtNum(t.buyPrice)}원 · ${t.qty}주</td>
-        <td>${sellTimeCell}</td>
-        <td class="td-right">${sellPriceCell}</td>
-        <td class="td-right">${pnlCell}</td>
+        <td class="num" data-label="매수 일시">${esc(t.buyTime)}</td>
+        <td class="td-right num" data-label="매수가 · 수량">${fmtNum(t.buyPrice)}원 · ${t.qty}주<div class="card-sub">${fmtNum(t.buyPrice*t.qty)}원</div></td>
+        <td data-label="매도 일시">${sellTimeCell}</td>
+        <td class="td-right" data-label="${isOpen ? (historical ? '매도가' : '현재가') : '매도가'}">${sellPriceCell}</td>
+        <td class="td-right" data-label="손익 (수익률)">${pnlCell}</td>
       </tr>
     ` + "`" + `;
   }).join('');
@@ -1491,14 +1504,14 @@ function renderTrades() {
     </div>
   ` + "`" + `;
 
-  document.getElementById('tradeContainer').innerHTML = cardsHTML + tableHTML;
+  document.getElementById('tradeContainer').innerHTML = tableHTML;
 }
 
 document.getElementById('tradeTabs').addEventListener('click', (e) => {
   const btn = e.target.closest('.tab');
   if (!btn) return;
   currentFilter = btn.dataset.filter;
-  document.querySelectorAll('#tradeTabs .tab').forEach(el => el.classList.toggle('active', el === btn));
+  selectButton('tradeTabs',btn);
   renderTrades();
 });
 
@@ -1506,17 +1519,16 @@ async function refreshData() {
   const btn = document.getElementById('refreshBtn');
   btn.textContent = '갱신 중...';
   try {
-    const dateParam = currentData && currentData.selectedDate ? '&date=' + encodeURIComponent(currentData.selectedDate) : '';
+    const dateParam = new URLSearchParams(location.search).has('date') ? '&date=' + encodeURIComponent(currentData.selectedDate) : '';
     const res = await fetch('today?format=json' + dateParam, {cache: 'no-store'});
     if (res.status === 401) {
       location.reload();
       return;
     }
-    if (res.ok) {
-      const data = await res.json();
-      render(data);
-    }
+    if (!res.ok) throw Error();
+    render(await res.json());
   } catch (err) {
+    el('subtitle').textContent='갱신 실패 · 마지막 확인 '+currentData.generatedAt;
     console.error(err);
   } finally {
     btn.textContent = '새로고침';

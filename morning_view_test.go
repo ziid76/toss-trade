@@ -34,7 +34,7 @@ func TestMorningSummaryViews(t *testing.T) {
 	bad.Name = "SK하이닉스"
 	bad.Turnover = 100
 	save("stock-info.json", stockInfoFile{Day: day, Rows: map[string]stockInfo{"005930": good, "000660": bad}})
-	summary := srv.buildTodayDataForDate(day).MorningHTML
+	summary := s.morningSummary(now,day)
 	for _, key := range []string{"검토 완료", "추천 3종목", "감시 목록 포함 1종목", "제외 1종목", "검증 대기 1종목", "삼성전자", "거래대금 부족", "현대차", "종료", "&lt;script&gt;", "https://example.org"} {
 		if !strings.Contains(summary, key) {
 			t.Errorf("missing %s: %s", key, summary)
