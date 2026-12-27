@@ -54,13 +54,16 @@ func (s *store) dashboardRecommendations(day string, current bool, cand *Candida
 		}
 	}
 	if report.Date != day || report.Status != morningDone {
-		return out
+		report.Picks = nil
 	}
 	var info stockInfoFile
+	var extra []pick
 	watched := map[string]bool{}
 	if current {
 		info = s.loadStockInfo(day)
-		for _, sym := range s.effectiveUniverse(day) {
+		var base []string
+		base, extra = s.candidateGroups(day)
+		for _, sym := range base {
 			watched[sym] = true
 		}
 	}
@@ -79,8 +82,19 @@ func (s *store) dashboardRecommendations(day string, current bool, cand *Candida
 		case !watched[p.Symbol]:
 			row.Verification = "GPT 미편입"
 		}
-		if !watched[p.Symbol] {
-			row.SignalLabel = "미편입"
+	}
+	if current {
+		for _, p := range extra {
+			watched[p.Symbol] = true
+			row := add(p.Symbol, p.Name, supplementOrigin)
+			row.Source = supplementOrigin
+			row.Reason = "장전 선별 · 20거래일 평균 거래대금 순"
+		}
+		for i := range out {
+			out[i].Active = watched[out[i].Symbol]
+			if !out[i].Active {
+				out[i].SignalLabel = "미편입"
+			}
 		}
 	}
 	return out

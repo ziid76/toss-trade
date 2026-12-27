@@ -833,8 +833,8 @@ setInterval(async function(){
 
 		day := time.Now().In(kst).Format("2006-01-02")
 		origins := s.store.origins(day)
-		b.WriteString(`<div class="sub-title">현재 진입 후보 · 선정 주체</div><ul class="list-clean">`)
 		active := s.store.effectiveUniverse(day)
+		fmt.Fprintf(&b, `<div class="sub-title">현재 진입 후보 %d종목 · 선정 주체</div><ul class="list-clean">`, len(active))
 		if len(active) == 0 {
 			b.WriteString("<li>진입 후보 없음</li>")
 		}

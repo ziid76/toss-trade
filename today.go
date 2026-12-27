@@ -32,6 +32,7 @@ type todayPositionView struct {
 }
 
 type todayCandidateView struct {
+	Active       bool    `json:"active,omitempty"`
 	Source       string  `json:"source,omitempty"`
 	Verification string  `json:"verification,omitempty"`
 	Symbol       string  `json:"symbol"`
@@ -1146,6 +1147,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
           <button class="tab" data-source="GPT" aria-pressed="false" type="button">GPT</button>
           <button class="tab" data-source="Muse" aria-pressed="false" type="button">Muse</button>
           <button class="tab" data-source="공동" aria-pressed="false" type="button">공동</button>
+          <button class="tab" data-source="장전 보충" aria-pressed="false" type="button">장전 보충</button>
         </div>
         <span class="card-sub" id="candMeta"></span>
       </div>
@@ -1355,9 +1357,10 @@ function render(d) {
 
 function renderPicks(){
   const d=currentData, all=d.recommendations||[];
-  const list=all.filter(c=>sourceFilter==='all'||c.source===sourceFilter||c.source==='공동');
+  const list=all.filter(c=>sourceFilter==='all'||c.source===sourceFilter||(c.source==='공동'&&['GPT','Muse'].includes(sourceFilter)));
   const sourceDate=d.isTodaySelected&&d.candidatesActive?' · Muse 기준일 '+d.candidatesDate:'';
-  el('candMeta').textContent=d.selectedDate+' · '+list.length+'종목'+sourceDate;
+  const active=d.isTodaySelected?' · 진입 후보 '+all.filter(c=>c.active).length+'종목':'';
+  el('candMeta').textContent=d.selectedDate+active+' · 표시 '+list.length+'종목'+sourceDate;
   el('candContainer').innerHTML=list.length?'<div class="cand-list">'+list.map(c=>{
     const tone={HOLDING:'pos',PENDING:'buy',BUY_SIGNAL:'buy',COOLDOWN:'warn'}[c.signalState]||'idle';
     const quote=c.price>0?'최근가 '+fmtNum(c.price)+'원':'';

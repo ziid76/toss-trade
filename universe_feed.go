@@ -78,7 +78,7 @@ func (f *universeFeed) get(path string, params url.Values) (any, error) {
 const shadowSeed = "005930 000660 035420 035720 005380 000270 105560 373220 012330 086520 247540 196170 141080 277810 028300 091990 214150 068270 207940 012450 042660 064350 329180 009540 010140 034020 267260 010120 000810 055550 316140 086790 024110 006800 039490 003490 096770 051910 006400 005490 003670 066570 009150 011070 042700 000100 028260 032830 017670 030200 033780 015760 352820 259960 018260 323410 377300 128940 034730 011200 058470 240810 095340 039030 036930 084370 403870 140860 357780 035900 041510 263750 293490 112040 078600 145020 086900 237690 214370 298380 028080 039200 090710 058610 036540 319660 067310 348370 089030 031980 108490 122870 000250 085660 222800 232140 041190 215600 160190 025900 095610 131970 101490 066970 328130 376300 290650 005290 357550 056190 035760 178320 036810 067160 056080 032820 053800 042000 064760 084850"
 
 func (f *universeFeed) pool(day string, base []string) ([]shadowStock, error) {
-	origins := f.st.origins(day)
+	origins := f.st.recommendationOrigins(day)
 	var extra []struct{ Symbol, Sector, Theme string }
 	path := filepath.Join(f.dir, "pool.json")
 	if _, err := os.Stat(path); err == nil {
@@ -221,7 +221,7 @@ func (f *universeFeed) initial(start time.Time) (*shadowDay, error) {
 		return nil, errors.New("engine config unavailable")
 	}
 	d := &shadowDay{Date: day, Start: start.Unix(), Rules: cfg.settings()}
-	base := f.st.effectiveUniverse(day)
+	base := f.st.recommendedUniverse(day, d.Rules)
 	pool, err := f.pool(day, base)
 	if err != nil {
 		return nil, err

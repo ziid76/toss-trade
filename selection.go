@@ -57,7 +57,7 @@ func (s *store) dailyPicks(day string) []pick {
 	}
 	return r.Picks
 }
-func (s *store) origins(day string) map[string]string {
+func (s *store) recommendationOrigins(day string) map[string]string {
 	m := map[string]string{}
 	for _, sym := range s.museUniverse(day) {
 		m[sym] = "Muse"
@@ -71,17 +71,12 @@ func (s *store) origins(day string) map[string]string {
 	}
 	return m
 }
-func (s *store) effectiveUniverse(day string) []string {
+func (s *store) recommendedUniverse(day string, t TradingSettings) []string {
 	list := s.museUniverse(day)
 	c := s.gptSettings()
 	if !c.MorningInclude || c.Key == "" || c.MorningModel == "" {
 		return list
 	}
-	cfg := s.loadConfig()
-	if cfg == nil {
-		return list
-	}
-	t := cfg.settings()
 	if t.Mode != "paper" && !(t.Mode == "live" && c.MorningLive) {
 		return list
 	}

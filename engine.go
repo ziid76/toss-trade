@@ -707,6 +707,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			msg = "정규장 개장 대기 · " + session.open.Format("15:04")
 			if !now.Before(session.morning()) {
 				e.refreshStockInfo(cfg, today, e.store.museUniverse(today))
+				e.prepareLiveUniverse(now, session, set)
 				// 읽기 전용 수집기는 직접 토큰을 발급할 수 없다.
 				if source == "scheduler" && !now.Before(session.open.Add(-11*time.Minute)) {
 					if _, err := e.toss.accessToken(cfg, false); err != nil {
@@ -736,6 +737,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	var symbols []string
 	if session.issue == "" {
 		e.refreshStockInfo(cfg, today, e.store.museUniverse(today))
+		e.prepareLiveUniverse(now, session, set)
 		symbols = e.store.effectiveUniverse(today)
 	} else if !hasPosition {
 		e.store.saveState(st)

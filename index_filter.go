@@ -348,6 +348,9 @@ func indexTrend(data any, now time.Time) *float64 {
 func (s *store) candidateMarkets() map[string]string {
 	markets := map[string]string{}
 	day := time.Now().In(kst).Format("2006-01-02")
+	for _, p := range s.liveList(day).Extra {
+		markets[p.Symbol] = p.Market
+	}
 	for _, p := range s.dailyPicks(day) {
 		markets[p.Symbol] = p.Market
 	}

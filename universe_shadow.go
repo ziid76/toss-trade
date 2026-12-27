@@ -132,6 +132,29 @@ func (d *shadowDay) score(s shadowStock, b quantBars, idx map[int64]float64, n i
 	return r
 }
 
+const universeTarget = 40
+
+func universeFits(stocks map[string]shadowStock, seats map[string]shadowSeat, sym, except string) bool {
+	s := stocks[sym]
+	var market, sector, theme int
+	for k := range seats {
+		if k == except {
+			continue
+		}
+		cur := stocks[k]
+		if cur.Info.Market == s.Info.Market {
+			market++
+		}
+		if s.Sector != "" && cur.Sector == s.Sector {
+			sector++
+		}
+		if s.Theme != "" && cur.Theme == s.Theme {
+			theme++
+		}
+	}
+	return market < 30 && sector < 8 && theme < 6
+}
+
 func (d *shadowDay) rotate(r *shadowRound, initial bool) {
 	stocks := map[string]shadowStock{}
 	for _, s := range d.Pool {
@@ -171,24 +194,7 @@ func (d *shadowDay) rotate(r *shadowRound, initial bool) {
 		return
 	}
 	fits := func(sym, except string) bool {
-		s := stocks[sym]
-		var market, sector, theme int
-		for k := range d.Seats {
-			if k == except {
-				continue
-			}
-			cur := stocks[k]
-			if cur.Info.Market == s.Info.Market {
-				market++
-			}
-			if s.Sector != "" && cur.Sector == s.Sector {
-				sector++
-			}
-			if s.Theme != "" && cur.Theme == s.Theme {
-				theme++
-			}
-		}
-		return market < 30 && sector < 8 && theme < 6
+		return universeFits(stocks, d.Seats, sym, except)
 	}
 	var weak []string
 	for k, seat := range d.Seats {
@@ -237,7 +243,7 @@ func (d *shadowDay) rotate(r *shadowRound, initial bool) {
 		if !initial && len(r.Added) >= 10 {
 			break
 		}
-		if len(d.Seats) >= 40 {
+		if len(d.Seats) >= universeTarget {
 			if initial || len(r.Removed) >= 10 {
 				break
 			}
@@ -248,7 +254,7 @@ func (d *shadowDay) rotate(r *shadowRound, initial bool) {
 				}
 			}
 		}
-		if len(d.Seats) < 40 && fits(k, "") {
+		if len(d.Seats) < universeTarget && fits(k, "") {
 			d.Seats[k] = shadowSeat{Since: r.Effective}
 			r.Added = append(r.Added, k)
 		}

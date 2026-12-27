@@ -821,7 +821,11 @@ func (s *store) museUniverse(today string) []string {
 
 func (s *store) candidateNames() map[string]string {
 	names := universeNames()
-	for _, p := range s.dailyPicks(time.Now().In(kst).Format("2006-01-02")) {
+	day := time.Now().In(kst).Format(time.DateOnly)
+	for _, p := range s.liveList(day).Extra {
+		names[p.Symbol] = p.Name
+	}
+	for _, p := range s.dailyPicks(day) {
 		names[p.Symbol] = p.Name
 	}
 	if cand := s.loadCandidates(); cand != nil {
