@@ -48,6 +48,7 @@ type todayCandidateView struct {
 }
 
 type todayTradeView struct {
+	EntryID      string  `json:"-"`
 	SellUnix     int64   `json:"-"`
 	ID           string  `json:"id"`
 	Date         string  `json:"date"`
@@ -336,6 +337,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			name = tr.Symbol
 		}
 		tv := todayTradeView{
+			EntryID:     tr.EntryID,
 			ID:          tr.ID,
 			Date:        tr.Date,
 			Symbol:      tr.Symbol,
@@ -1073,7 +1075,7 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
 .feed-row summary{cursor:pointer;color:var(--primary);font-weight:600;margin-top:5px}
 .feed-explain{border-left:3px solid var(--line);padding:4px 10px;margin:8px 0}
 @media(max-width:760px){.feed-main{grid-template-columns:1fr 1fr;gap:8px}.feed-main>div:first-child{grid-column:span 2;display:flex;align-items:center;flex-wrap:wrap;gap:6px}.feed-main strong{font-size:14px}}
-` + morningCSS + historyCSS + `
+` + morningCSS + historyCSS + timelineCSS + `
 </style>
 </head>
 <body>

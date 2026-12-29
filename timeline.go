@@ -13,14 +13,18 @@ import (
 //go:embed timeline.js
 var timelineScript string
 
+//go:embed timeline.css
+var timelineCSS string
+
 type stockEvent struct {
 	At                  int64
 	Price               float64
 	Kind, Label, Detail string
 }
 type stockTimeline struct {
-	Prices [][2]float64
-	Events []stockEvent
+	Prices      [][2]float64
+	Events      []stockEvent
+	Comparisons []tradeComparison
 }
 
 func (s *store) stockTimelines(day string, trades []todayTradeView, signals []*SignalRecord) map[string]*stockTimeline {
@@ -49,16 +53,15 @@ func (s *store) stockTimelines(day string, trades []todayTradeView, signals []*S
 		}
 		c.Events = append(c.Events, stockEvent{at, p, k, l, d})
 	}
-	// Read only the quote fields, ignoring indicator maps.
+	// T is when the engine saw the quote. Qt can be earlier, so only the
+	// observed series is plotted at Qt. Simulations always advance at T.
+	paths := make(map[string][]replayQuote)
+	session := krxDay(start)
 	if f, err := os.Open(s.candLogFile(day)); err == nil {
 		defer f.Close()
 		scan := bufio.NewScanner(f)
 		for scan.Scan() {
-			var row struct {
-				T, Qt int64
-				S     string
-				P     float64
-			}
+			var row replayQuote
 			if json.Unmarshal(scan.Bytes(), &row) != nil || out[row.S] == nil || !positive(row.P) {
 				continue
 			}
@@ -69,6 +72,9 @@ func (s *store) stockTimelines(day string, trades []todayTradeView, signals []*S
 			if within(at) {
 				c := out[row.S]
 				c.Prices = append(c.Prices, [2]float64{float64(at - midnight), row.P})
+				if row.Qt >= session.open.Unix() && row.T < session.close.Unix() && row.Qt <= row.T && row.T-row.Qt <= 75 {
+					paths[row.S] = append(paths[row.S], row)
+				}
 			}
 		}
 	}
@@ -120,6 +126,7 @@ func (s *store) stockTimelines(day string, trades []todayTradeView, signals []*S
 			add(a.Symbol, a.DecisionAt, 0, "decision", label+" 판단 · "+signalVerdict(a.FinalDecision, side), "")
 		}
 	}
+	s.compareTimeline(day, out, paths, trades, signals)
 	for _, t := range trades {
 		if out[t.Symbol] == nil {
 			continue

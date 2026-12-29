@@ -1,0 +1,41 @@
+#stockChart{--sim:#08736c;--trail:#b45309;margin-bottom:20px;padding-bottom:18px;border-bottom:1px solid var(--line)}
+#stockChart .toolbar{margin-bottom:10px}
+#stockChart select{max-width:100%}
+#chartBody{font-size:13px;font-variant-numeric:tabular-nums}
+#stockChart .comparison{padding:14px 16px;border-radius:12px;background:#f6f9fc;border:1px solid #e2e8f0}
+#stockChart .comparison .toolbar{justify-content:flex-start}
+#stockChart .comparison .badge{color:var(--sim);background:#dcf5f0;white-space:normal}
+#stockChart .comparison .card-sub{line-height:1.55;color:#53657a}
+#stockChart .compare-pnl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:8px}
+#stockChart .compare-pnl div{padding:0 14px;border-left:1px solid #dae3ed;color:#475569;font-size:12px}
+#stockChart .compare-pnl div:first-child{padding-left:0;border:0}
+#stockChart .compare-pnl strong{display:block;font-size:clamp(16px,2vw,20px);letter-spacing:-.03em;margin-top:3px}
+#stockChart .compare-pnl .neg{color:#be123c}
+#stockChart .compare-pnl .pos{color:#047857}
+#stockChart .plot-legend{display:flex;align-items:center;flex-wrap:wrap;gap:2px 18px;color:#475569;margin-top:6px;font-size:12px}
+#stockChart .plot-legend label{display:flex;align-items:center;gap:5px;min-height:36px;cursor:pointer;font-weight:650}
+#stockChart .plot-legend input{margin:0;width:16px;height:16px;accent-color:var(--sim)}
+#stockChart .trail-key{width:18px;border-top:2px dashed var(--trail)}
+#stockChart .plot-scroll{overflow-x:auto;overscroll-behavior-x:contain}
+#stockChart svg{display:block;font-size:12px;fill:#475569}
+#stockChart svg g[data-index]{cursor:pointer}
+#stockChart .plot-meta{padding:6px 0 10px;line-height:1.6}
+#stockChart .event-list{overflow:auto;max-height:260px;border:1px solid var(--line);border-radius:10px;scrollbar-gutter:stable}
+#stockChart .event-list button{display:grid;grid-template-columns:64px 1fr;gap:3px 10px;width:100%;text-align:left;padding:10px 12px;border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer;line-height:1.5;overflow-wrap:anywhere}
+#stockChart .event-list button:last-child{border-bottom:0}
+#stockChart .event-list button.sim{background:#f5fbfa}
+#stockChart .event-list button:hover{background:var(--slate-soft)}
+#stockChart .event-list button[aria-pressed=true]{background:var(--primary-soft);box-shadow:inset 3px 0 0 var(--primary)}
+#stockChart .event-list button:focus-visible{outline-offset:-3px}
+#stockChart .event-list .card-sub{grid-column:2;color:#526275}
+#stockChart .event-list b{margin-right:12px}
+#stockChart .event-list time{font-size:12px;font-weight:600;color:#475569}
+@media(max-width:580px){
+  #stockChart .comparison{padding:12px}
+  #stockChart .compare-pnl{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 0}
+  #stockChart .compare-pnl div{padding-right:0}
+  #stockChart .compare-pnl div:last-child{display:flex;grid-column:1/-1;align-items:baseline;justify-content:space-between;padding:6px 0 0;border:0;border-top:1px solid #dae3ed}
+  #stockChart .plot-legend{column-gap:12px}
+  #stockChart .event-list button{padding:10px 8px;column-gap:6px}
+  #stockChart .event-list .card-sub{grid-column:1/-1}
+}

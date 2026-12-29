@@ -1725,6 +1725,7 @@ func (e *engine) runScheduler() {
 	// 시작 직후와 10분 간격으로 하트비트 로그를 남깁니다.
 	time.Sleep(5 * time.Second)
 	res := e.tickSafe("scheduler")
+	go e.store.observeReplay(time.Now().In(kst))
 	e.log("엔진 스케줄러 시작: 첫 틱 결과 - " + res)
 	lastBeat := time.Now()
 	for {
@@ -1732,6 +1733,7 @@ func (e *engine) runScheduler() {
 		next := now.Truncate(time.Minute).Add(time.Minute + 2*time.Second)
 		time.Sleep(time.Until(next))
 		res = e.tickSafe("scheduler")
+		go e.store.observeReplay(time.Now().In(kst))
 		if time.Since(lastBeat) >= 10*time.Minute {
 			e.log("엔진 하트비트: 스케줄러 정상 작동 중, 최근 틱 결과 - " + res)
 			lastBeat = time.Now()
