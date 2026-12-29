@@ -1624,6 +1624,9 @@ func (e *engine) recordSignal(sig *SignalRecord) {
 	} else if sig.FinalDecision == "hold" {
 		sig.Follow = &followUp{At: sig.CreatedAt, Base: sig.SignalPrice}
 	}
+	if sig.FinalDecision != "" {
+		sig.DecisionAt = sig.CreatedAt
+	}
 	signals = append(signals, sig)
 	e.store.saveSignals(signals)
 }

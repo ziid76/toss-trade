@@ -17,6 +17,7 @@ import (
 )
 
 type todayPositionView struct {
+	EntryUnix      int64   `json:"-"`
 	Symbol         string  `json:"symbol"`
 	Name           string  `json:"name"`
 	Qty            int64   `json:"qty"`
@@ -47,6 +48,7 @@ type todayCandidateView struct {
 }
 
 type todayTradeView struct {
+	SellUnix     int64   `json:"-"`
 	ID           string  `json:"id"`
 	Date         string  `json:"date"`
 	Symbol       string  `json:"symbol"`
@@ -172,59 +174,60 @@ func renderLogTable(lines []string, newestFirst bool) string {
 }
 
 type todayDashboardData struct {
-	Recommendations  []todayCandidateView `json:"recommendations"`
-	MarketStatus     string               `json:"marketStatus"`
-	MorningHTML      string               `json:"morningHTML"`
-	Signals          []dashboardSignal    `json:"signals"`
-	MuseBuys         []string             `json:"museBuys"`
-	InternalGPT      bool                 `json:"internalGPT"`
-	GeneratedAt      string               `json:"generatedAt"`
-	Today            string               `json:"today"`
-	SelectedDate     string               `json:"selectedDate"`
-	PrevDate         string               `json:"prevDate"`
-	NextDate         string               `json:"nextDate"`
-	IsTodaySelected  bool                 `json:"isTodaySelected"`
-	History          dashboardHistory     `json:"history"`
-	DaySummary       todayDaySummary      `json:"daySummary"`
-	DayTrades        []todayTradeView     `json:"dayTrades"`
-	Mode             string               `json:"mode"`
-	RequireMuse      bool                 `json:"requireMuse"`
-	Budget           int64                `json:"budget"`
-	MaxTrades        int                  `json:"maxTrades"`
-	MaxPositions     int                  `json:"maxPositions"`
-	DailyLossLimit   int64                `json:"dailyLossLimit"`
-	StopLossPct      float64              `json:"stopLossPct"`
-	TakeProfitPct    float64              `json:"takeProfitPct"`
-	StopLossAmount   int64                `json:"stopLossAmount"`
-	Rules            string               `json:"rules"`
-	TradesToday      int                  `json:"tradesToday"`
-	InvestedAmount   float64              `json:"investedAmount"`
-	RemainingBudget  float64              `json:"remainingBudget"`
-	TodayRealizedPnL float64              `json:"todayRealizedPnL"`
-	TodayReturnRate  float64              `json:"todayReturnRate"`
-	CumRealizedPnL   float64              `json:"cumRealizedPnL"`
-	UnrealizedPnL    float64              `json:"unrealizedPnL"`
-	TotalPnL         float64              `json:"totalPnL"`
-	CumReturnRate    float64              `json:"cumReturnRate"`
-	RealizedRate     float64              `json:"realizedRate"`
-	ClosedCount      int                  `json:"closedCount"`
-	WinCount         int                  `json:"winCount"`
-	WinRate          float64              `json:"winRate"`
-	LastRunAt        string               `json:"lastRunAt"`
-	LastTickResult   string               `json:"lastTickResult"`
-	SignalActive     bool                 `json:"signalActive"`
-	SignalBadge      string               `json:"signalBadge"`
-	SignalTone       string               `json:"signalTone"` // "buy" | "sell" | "warn" | "idle" | "off"
-	SignalTitle      string               `json:"signalTitle"`
-	SignalDetail     string               `json:"signalDetail"`
-	LastSignalAt     string               `json:"lastSignalAt"`
-	LastSignalMsg    string               `json:"lastSignalMsg"`
-	CandidatesDate   string               `json:"candidatesDate"`
-	CandidatesRecAt  string               `json:"candidatesReceivedAt"`
-	CandidatesActive bool                 `json:"candidatesActive"`
-	Positions        []todayPositionView  `json:"positions"`
-	Candidates       []todayCandidateView `json:"candidates"`
-	Trades           []todayTradeView     `json:"trades"`
+	Timeline         map[string]*stockTimeline `json:"timeline"`
+	Recommendations  []todayCandidateView      `json:"recommendations"`
+	MarketStatus     string                    `json:"marketStatus"`
+	MorningHTML      string                    `json:"morningHTML"`
+	Signals          []dashboardSignal         `json:"signals"`
+	MuseBuys         []string                  `json:"museBuys"`
+	InternalGPT      bool                      `json:"internalGPT"`
+	GeneratedAt      string                    `json:"generatedAt"`
+	Today            string                    `json:"today"`
+	SelectedDate     string                    `json:"selectedDate"`
+	PrevDate         string                    `json:"prevDate"`
+	NextDate         string                    `json:"nextDate"`
+	IsTodaySelected  bool                      `json:"isTodaySelected"`
+	History          dashboardHistory          `json:"history"`
+	DaySummary       todayDaySummary           `json:"daySummary"`
+	DayTrades        []todayTradeView          `json:"dayTrades"`
+	Mode             string                    `json:"mode"`
+	RequireMuse      bool                      `json:"requireMuse"`
+	Budget           int64                     `json:"budget"`
+	MaxTrades        int                       `json:"maxTrades"`
+	MaxPositions     int                       `json:"maxPositions"`
+	DailyLossLimit   int64                     `json:"dailyLossLimit"`
+	StopLossPct      float64                   `json:"stopLossPct"`
+	TakeProfitPct    float64                   `json:"takeProfitPct"`
+	StopLossAmount   int64                     `json:"stopLossAmount"`
+	Rules            string                    `json:"rules"`
+	TradesToday      int                       `json:"tradesToday"`
+	InvestedAmount   float64                   `json:"investedAmount"`
+	RemainingBudget  float64                   `json:"remainingBudget"`
+	TodayRealizedPnL float64                   `json:"todayRealizedPnL"`
+	TodayReturnRate  float64                   `json:"todayReturnRate"`
+	CumRealizedPnL   float64                   `json:"cumRealizedPnL"`
+	UnrealizedPnL    float64                   `json:"unrealizedPnL"`
+	TotalPnL         float64                   `json:"totalPnL"`
+	CumReturnRate    float64                   `json:"cumReturnRate"`
+	RealizedRate     float64                   `json:"realizedRate"`
+	ClosedCount      int                       `json:"closedCount"`
+	WinCount         int                       `json:"winCount"`
+	WinRate          float64                   `json:"winRate"`
+	LastRunAt        string                    `json:"lastRunAt"`
+	LastTickResult   string                    `json:"lastTickResult"`
+	SignalActive     bool                      `json:"signalActive"`
+	SignalBadge      string                    `json:"signalBadge"`
+	SignalTone       string                    `json:"signalTone"` // "buy" | "sell" | "warn" | "idle" | "off"
+	SignalTitle      string                    `json:"signalTitle"`
+	SignalDetail     string                    `json:"signalDetail"`
+	LastSignalAt     string                    `json:"lastSignalAt"`
+	LastSignalMsg    string                    `json:"lastSignalMsg"`
+	CandidatesDate   string                    `json:"candidatesDate"`
+	CandidatesRecAt  string                    `json:"candidatesReceivedAt"`
+	CandidatesActive bool                      `json:"candidatesActive"`
+	Positions        []todayPositionView       `json:"positions"`
+	Candidates       []todayCandidateView      `json:"candidates"`
+	Trades           []todayTradeView          `json:"trades"`
 }
 
 func (s *server) buildTodayData() todayDashboardData {
@@ -285,6 +288,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			Name:           name,
 			Qty:            p.Qty,
 			EntryPrice:     p.EntryPrice,
+			EntryUnix:      p.EntryTime,
 			EntryTime:      time.Unix(p.EntryTime, 0).In(kst).Format("2006-01-02 15:04"),
 			EntryDate:      p.Date,
 			Mode:           p.Mode,
@@ -354,6 +358,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 			tv.SellPrice = tr.SellPrice
 			sellDate = tr.Date // 매도 시각이 없는 이전 기록
 			if tr.SellTime > 0 {
+				tv.SellUnix = tr.SellTime
 				soldAt := time.Unix(tr.SellTime, 0).In(kst)
 				sellDate = soldAt.Format(time.DateOnly)
 				tv.SellTime = soldAt.Format("2006-01-02 15:04")
@@ -409,7 +414,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 				Qty:          p.Qty,
 				BuyPrice:     p.EntryPrice,
 				BuyTime:      p.EntryTime,
-				BuyTimeUnix:  0,
+				BuyTimeUnix:  p.EntryUnix,
 				Status:       "OPEN",
 				CurrentPrice: p.CurrentPrice,
 				HasLivePrice: p.HasLivePrice,
@@ -629,6 +634,7 @@ func (s *server) buildTodayDataForDate(selectedDate string) todayDashboardData {
 		MorningHTML:      s.store.renderMorning(now, selectedDate, morning, false),
 		Recommendations:  recommendations,
 		MarketStatus:     marketStatus,
+		Timeline:         s.store.stockTimelines(selectedDate, dayTrades, signals),
 		Signals:          s.dashboardSignals(cfg, st, signals, rawTrades, selectedDate, now),
 		MuseBuys:         s.store.museBuySummary(selectedDate),
 		InternalGPT:      s.store.gptSettings().internal(),
@@ -1127,6 +1133,10 @@ pre.logbox{margin:12px 0 0;background:#0f172a;color:#e2e8f0;padding:12px;border-
       <button type="button" aria-pressed="false" aria-controls="signalsView">시그널<span id="signalCount"></span></button>
     </nav>
     <div id="tradesView">
+      <section id="stockChart" hidden>
+        <div class="toolbar"><strong>거래 타임라인</strong><select id="chartSymbol" aria-label="차트 종목"></select></div>
+        <div id="chartBody"></div>
+      </section>
       <div class="toolbar">
         <div class="actions">
           <select id="tradeScope" aria-label="거래 내역 기간"><option value="day">조회일</option><option value="all">전체 기간</option></select>
@@ -1203,6 +1213,7 @@ const fmtPct = (n) => {
 const pnlClass = (n) => Number(n || 0) > 0 ? 'pos' : (Number(n || 0) < 0 ? 'neg' : '');
 const modeLabel = (m) => m === 'live' ? '실거래' : (m === 'paper' ? '모의투자' : '꺼짐');
 
+` + timelineScript + `
 let feedKind='all';
 function renderSignalFeed(d){
   const box=document.getElementById('signalFeed'), all=d.signals||[];
@@ -1263,6 +1274,7 @@ function render(d) {
   el('signalCount').textContent=(d.signals||[]).length;
   el('pickCount').textContent=(d.recommendations||[]).length;
   renderSignalFeed(d);
+  renderTimeline(d);
   const dot = document.getElementById('modeDot');
   dot.className = 'brand-dot ' + (d.mode === 'live' ? 'live' : (d.mode === 'paper' ? 'paper' : ''));
   const badge = document.getElementById('modeBadge');

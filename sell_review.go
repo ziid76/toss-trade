@@ -114,6 +114,9 @@ func (s *store) updateSignalResult(id, finalDecision string, pnl float64, hasRes
 			if sig.Side == "SELL" && finalDecision == "hold" && sig.Follow == nil {
 				sig.Follow = &followUp{At: time.Now().Unix()}
 			}
+			if sig.FinalDecision != finalDecision {
+				sig.DecisionAt = time.Now().Unix()
+			}
 			sig.FinalDecision = finalDecision
 			changed = true
 		}

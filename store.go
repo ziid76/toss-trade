@@ -488,7 +488,8 @@ type DecisionData struct {
 
 // SignalRecord는 매수/매도 신호 발생 시점과 이후 실제 가격 추적 결과를 저장합니다.
 type SignalRecord struct {
-	BE *beTrial `json:"breakeven,omitempty"`
+	DecisionAt int64    `json:"decision_at,omitempty"`
+	BE         *beTrial `json:"breakeven,omitempty"`
 
 	OrderStatus    string      `json:"order_status,omitempty"`
 	Origin         string      `json:"origin,omitempty"`

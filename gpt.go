@@ -73,8 +73,9 @@ type opinion struct {
 	Reason  string
 }
 type modelReview struct {
-	Model string
-	Usage *tokenUsage `json:",omitempty"`
+	ReceivedAt int64 `json:",omitempty"`
+	Model      string
+	Usage      *tokenUsage `json:",omitempty"`
 	opinion
 }
 type comparison struct {
@@ -334,6 +335,7 @@ func (s *store) runReview(client *http.Client, c gptSettings, p PendingDecision)
 			for i, v := range round.Votes {
 				if v.Model == c.Model {
 					round.Votes[i].opinion = result
+					round.Votes[i].ReceivedAt = stamp.at
 					round.Votes[i].Usage = usage
 				}
 			}
