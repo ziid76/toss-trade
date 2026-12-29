@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	br "toss-aws-server/buyreview"
 )
 
 const tossAPIBase = "https://openapi.tossinvest.com"
@@ -325,6 +326,9 @@ type UnknownOrder struct {
 }
 
 type PendingDecision struct {
+	roleTask        string
+	trendData       string
+	V2              bool        `json:"entry_v2,omitempty"`
 	ConsentOnly     bool        `json:"consent_only,omitempty"`
 	RetryDue        int64       `json:"retry_due,omitempty"`
 	RetryDelay      string      `json:"retry_delay,omitempty"`
@@ -372,6 +376,8 @@ type IndexWatch struct {
 }
 
 type State struct {
+	FirstBuy        map[string]br.Point     `json:"first_buy,omitempty"`
+	BuyRetry        map[string]buyRetry     `json:"buy_retry,omitempty"`
 	Entered         map[string]bool         `json:"entered_today,omitempty"`
 	IndexQuotes     map[string]*IndexQuote  `json:"index_quotes,omitempty"`
 	IndexFailStreak int                     `json:"index_fail_streak,omitempty"`
@@ -576,6 +582,9 @@ type tokenCache struct {
 
 // store는 데이터 파일 접근을 직렬화합니다.
 type store struct {
+	journalOnce  sync.Once
+	journal      br.Journal
+	shadowSlot   chan struct{}
 	screenQuotes dashboardQuotes
 	quant        sync.Map
 	dir          string

@@ -4,7 +4,7 @@ package main
 // 안전 원칙: 기본 꺼짐, 총 투입 2,000만 원 하드캡(전 포지션 합산), 동시 보유 최대 3종목,
 // 하루 거래/손실 제한, 익절 +2% / 손절 -1.2%(포지션별, 매도 방식은 sell_mode.go) / 장 마감 15분 전 전 포지션 강제 청산(오버나잇 금지),
 // 미체결·상태 불명 시 신규 주문 금지. 고가 종목 1주를 사고 남은 한도로 다른 종목에 추가 진입할 수 있습니다.
-// 진입 신호 시 Muse 판단을 최대 20분 기다리며, 손절/익절/강제 청산은 판단과 무관하게 기계적으로 실행됩니다.
+// 신규 매수 신호는 60초 안에 재검증하며, 손절/익절/강제 청산은 판단과 무관하게 기계적으로 실행됩니다.
 
 import (
 	"fmt"
@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	br "toss-aws-server/buyreview"
 )
 
 type engine struct {
@@ -85,6 +86,7 @@ func (e *engine) processDecisionFile(st *State) {
 			if d.Reason != "" {
 				msg += " - " + d.Reason
 			}
+			e.finishBuyReview(st, pending, "reject", d.Reason, e.now().Unix())
 			st.Cooldown[pending.Symbol] = time.Now().Unix() + 1800
 			if rejectIsIndexRelated(pending, d.Reason, e.store.tradingSettings()) && markIndexWatch(st, pending.Symbol, pending.Market, time.Now()) {
 				msg += " - 해당 종목 30분 쿨다운(지수 회복 확인 시 재신호)"
@@ -564,6 +566,11 @@ func (e *engine) tick(source string) string {
 	defer e.tickMu.Unlock()
 	e.store.mu.Lock()
 	defer e.store.mu.Unlock()
+	if id, ok := strings.CutPrefix(source, "buy-review:"); ok {
+		if p := e.store.loadState().PendingDecision; p == nil || p.ID != id {
+			return "이미 처리된 검토"
+		}
+	}
 	res := e.tickLocked(source)
 	if cfg := e.store.loadConfig(); cfg != nil && cfg.ClientID != "" && cfg.ClientSecret != "" {
 		st := e.store.loadState()
@@ -613,6 +620,8 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		st.Snapshots = map[string][][2]float64{}
 		st.TradesToday = 0
 		st.StopLossCount = nil
+		st.FirstBuy = nil
+		st.BuyRetry = nil
 		st.StopPlan = nil
 		st.DayHigh = nil
 		st.Entered = nil
@@ -1189,6 +1198,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	} else {
 		st.ExcludedHoldings = nil
 	}
+	e.observeDenied(cfg, st, prices, times, nowUnix)
 	e.processWatches(st, roles, set, universe, nowUnix, true)
 	// 4-1) 주도 모델 판단 대기 중인 신호 처리
 	if st.PendingDecision != nil {
@@ -1227,13 +1237,46 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 				return "재판단 진입 조건 이탈"
 			}
 		}
+		if !pd.V2 || nowUnix-pd.CreatedAt > 60 {
+			if pd.V2 {
+				e.store.buys().Update(keyFor(*pd), func(r *br.Pair) error {
+					if !r.Claimed {
+						r.Improved = br.Decision{Action: br.Recheck, Reason: "만료 · 새 신호 필요"}
+					}
+					return nil
+				})
+			}
+			e.store.recordOrderStatus(pd.ID, "당일 추세 신호 만료 · 새 신호 필요")
+			st.PendingDecision, st.Approved = nil, nil
+			e.store.saveState(st)
+			return "당일 추세 신호 만료"
+		}
+		review, err := e.store.buys().Lookup(keyFor(*pd))
+		if err != nil || review.Claimed {
+			st.PendingDecision, st.Approved = nil, nil
+			e.store.saveState(st)
+			return "판정 누락 또는 중복"
+		}
+		if review.Panel.Action == "" {
+			e.store.saveState(st)
+			return "당일 추세 검토 대기"
+		}
 		approved := st.Approved != nil && st.Approved.ID == pd.ID
 		if pd.TwoStage || e.store.gptSettings().internal() {
 			approved = false
-			switch e.store.reviewAction(pd, nowUnix) {
+			switch action := e.store.reviewAction(pd, nowUnix); action {
 			case "approve":
 				approved = true
 			case "reject", "cancel":
+				reason := "주도 모델 검토 종료"
+				if r := e.store.comparisons().find(pd.ID); r != nil {
+					if roles.internal() {
+						reason = roles.pick(r, nowUnix).Reason
+					} else {
+						reason = r.MuseReason
+					}
+				}
+				e.finishBuyReview(st, pd, action, reason, nowUnix)
 				st.PendingDecision, st.Approved = nil, nil
 				st.Cooldown[pd.Symbol] = nowUnix + 1800
 				if rejectIsIndexRelated(pd, "", set) {
@@ -1252,6 +1295,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 				approved = true
 				e.log("GPT 백업 승인 반영 (" + mode + "): " + pd.Symbol)
 			case "reject":
+				e.finishBuyReview(st, pd, "reject", "백업 모델 거절", nowUnix)
 				st.PendingDecision, st.Approved = nil, nil
 				st.Cooldown[pd.Symbol] = nowUnix + 1800
 				if rejectIsIndexRelated(pd, "", set) {
@@ -1262,9 +1306,31 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			}
 		}
 		if approved {
-			defer func() { e.store.recordOrderStatus(pd.ID, resultMessage) }()
+			defer func() { e.store.finishBuyAttempt(keyFor(*pd), resultMessage) }()
+			reason := "기존 필수 승인 통과"
+			if row := e.store.comparisons().find(pd.ID); row != nil {
+				if roles.internal() {
+					reason = roles.pick(row, nowUnix).Reason
+				} else if row.MuseReason != "" {
+					reason = row.MuseReason
+				}
+			}
+			if err := e.finishBuyReview(st, pd, "approve", reason, nowUnix); err != nil {
+				st.PendingDecision, st.Approved = nil, nil
+				e.store.saveState(st)
+				return "판정 저장 실패"
+			}
 			st.PendingDecision = nil
 			st.Approved = nil
+			if review.Panel.Action != br.Buy {
+				if review.Panel.Action == br.Reject {
+					st.Cooldown[pd.Symbol] = max(st.Cooldown[pd.Symbol], nowUnix+1800)
+				} else if review.Panel.Action == br.Recheck {
+					st.Cooldown[pd.Symbol] = max(st.Cooldown[pd.Symbol], nowUnix+180)
+				}
+				e.store.saveState(st)
+				return "역할 검토 보류 · " + review.Panel.Reason
+			}
 			price, ok := prices[pd.Symbol]
 			if !ok || price <= 0 || !freshRetryQuote(times[pd.Symbol], nowUnix) {
 				e.log("승인된 신호의 현재가를 받지 못해 진입하지 않습니다: " + e.label(pd.Symbol))
@@ -1297,12 +1363,19 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			}
 			// 진입 직전 거래량 확인과 변동성 연동 손절 폭 결정(protect.go). 지표가 없으면 건너뜁니다.
 			q := e.store.latestIndicators(pd.Symbol, time.Now().Unix())
+			if q == nil {
+				q = pd.Indicators
+			}
+			if _, low := lowVolatility(set, q); low || set.minAtrPct() > 0 && (q == nil || !positive(q.Values["atr_pct"])) {
+				e.store.saveState(st)
+				return "승인 후 ATR 미달 또는 누락"
+			}
 			if msg, ok := e.prepareEntry(st, set, pd.Symbol, q, nowUnix); !ok {
 				e.store.saveState(st)
 				return msg
 			}
 			e.log(fmt.Sprintf("승인 신호 재검증 통과: %s 현재가 %s원", e.label(pd.Symbol), fmtNum(price)))
-			result := e.executeEntry(cfg, st, set, accountSeq, pd.Symbol, price, mode, pd.ExpiresAt)
+			result := e.executeEntry(cfg, st, set, accountSeq, pd.Symbol, price, mode, pd.ExpiresAt, *pd)
 			if st.Pending != nil {
 				st.Pending.SignalID = pd.ID
 			}
@@ -1335,7 +1408,8 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	}
 	var found []entrySignal
 	for _, sym := range universe {
-		if st.watching(sym) || !freshRetryQuote(times[sym], e.now().Unix()) {
+		quoteAt := indexTime(map[string]any{"timestamp": times[sym]}).Unix()
+		if quoteAt < nowUnix-10 || quoteAt > nowUnix+2 || quoteAt/60 != nowUnix/60 {
 			continue
 		}
 		price, ok := prices[sym]
@@ -1345,14 +1419,17 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		if st.findPosition(sym) != nil {
 			continue // 이미 보유 중인 종목은 중복 진입하지 않습니다
 		}
-		if until, exists := st.Cooldown[sym]; exists && until > nowUnix {
-			continue
-		}
-		if e.reentryBlocked(st, set, mode, sym) || stopLossReentryBlocked(st, sym, set) {
-			continue // 손절 후 당일 재진입 한도 초과
-		}
 		momentum, avg30, eligible := entryMetrics(st.Snapshots[sym], price, nowUnix, set)
 		if !eligible {
+			continue
+		}
+		if st.FirstBuy == nil {
+			st.FirstBuy = map[string]br.Point{}
+		}
+		if st.FirstBuy[mode+sym].At == 0 {
+			st.FirstBuy[mode+sym] = br.Point{At: nowUnix, Price: price}
+		}
+		if st.watching(sym) || st.Cooldown[sym] > nowUnix || e.reentryBlocked(st, set, mode, sym) || stopLossReentryBlocked(st, sym, set) {
 			continue
 		}
 		deviation := (price - avg30) / avg30
@@ -1372,14 +1449,14 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			e.noteOnce("failed:"+today+":"+sym, fmt.Sprintf("진입 신호 차단: %s 오늘 앞선 신호가 가상 손절로 끝나 당일에는 신호를 다시 내지 않습니다", e.label(sym)))
 			continue
 		}
-		found = append(found, entrySignal{symbol: sym, price: price, momentum: momentum, avg30: avg30, deviation: deviation})
+		found = append(found, entrySignal{id: "dec" + now.Format("060102150405") + randomHex(3), at: nowUnix, symbol: sym, price: price, momentum: momentum, avg30: avg30, deviation: deviation})
 	}
 	if len(found) == 0 {
 		e.store.saveState(st)
 		return "진입 신호 없음"
 	}
 	names := e.store.candidateNames()
-	best, metrics := e.screenSignals(cfg, st, set, found, names, mode, remainingBudget, now)
+	best, metrics, index, pair := e.screenBuys(cfg, st, set, found, names, mode, remainingBudget, now)
 	if best == nil {
 		e.store.saveState(st)
 		return "진입 신호 없음 (변동성·거래량·추세 조건 미달)"
@@ -1394,11 +1471,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	sigMsg := fmt.Sprintf("진입 신호: %s 현재가 %s원, 15분 모멘텀 %+.2f%%, 30분 평균 %s원 (이격 %+.2f%%, 보유 %d종목, 잔여 한도 %s원)",
 		e.label(best.symbol), fmtNum(best.price), best.momentum*100, fmtNum(best.avg30), best.deviation*100,
 		len(st.positions()), fmtNum(remainingBudget))
-	index, ok := e.checkIndex(cfg, st, best.symbol, "", 0)
-	if !ok {
-		e.store.saveState(st)
-		return "지수 필터로 진입 보류: " + best.symbol
-	}
+
 	sigMsg += fmt.Sprintf(" · %s %+.2f%%, 저점 대비 회복 %.2f%%p", index.Symbol, index.ChangeRate, index.RecoveryPP)
 	if index.Trend15mRate != nil {
 		sigMsg += fmt.Sprintf(", 15분 변화 %+.2f%%", *index.Trend15mRate)
@@ -1410,12 +1483,12 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	st.LastSignalMsg = sigMsg
 	e.log(sigMsg)
 
-	sigID := "dec" + now.Format("060102150405") + randomHex(3)
+	sigID := best.id
 	final := ""
 	if !set.reviewBuys() {
 		final = "mechanical"
 	}
-	e.recordSignal(&SignalRecord{
+	if !e.recordSignal(&SignalRecord{
 		FinalDecision: final,
 		Reason:        fmt.Sprintf("15분 모멘텀 %s · 30분 평균 %s원보다 %.2f%% 높음 · %s %s (저점 대비 %+.2f%%p 회복) · 후보 중 모멘텀 최상위", pctString(best.momentum), fmtNum(best.avg30), best.deviation*100, index.Symbol, pctValueString(index.ChangeRate), index.RecoveryPP),
 		Indicators:    metrics, Mode: mode, EntryID: sigID,
@@ -1431,11 +1504,14 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		CreatedAt:      nowUnix,
 		Outcome:        "PENDING",
 		QtyEst:         qtyEst,
-	})
+	}) {
+		e.store.saveState(st)
+		return "매수 신호 저장 실패"
+	}
 
 	if set.reviewBuys() {
 		reviewCfg := e.store.gptSettings()
-		st.PendingDecision = &PendingDecision{
+		st.PendingDecision = &PendingDecision{V2: true,
 			Indicators: metrics,
 			// The review revision binds a signal to the model roles in force at creation.
 			TwoStage: reviewCfg.Key != "" && len(reviewCfg.reviewModels()) > 0, ReviewRevision: reviewCfg.Revision,
@@ -1453,9 +1529,18 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			CreatedAt:      nowUnix,
 			ExpiresAt:      nowUnix + decisionWaitSeconds,
 		}
-		e.log("주도 모델 판단 대기 시작: " + e.label(best.symbol) + " (최대 20분, 승인 없으면 진입하지 않음)")
+		e.log("주도 모델 판단 대기 시작: " + e.label(best.symbol) + " (60초 이내 승인·시세 재확인 필요)")
 		if e.store.saveState(st) == nil {
 			e.store.startReview(*st.PendingDecision, nowUnix)
+			if reviewCfg.Key != "" && len(reviewCfg.reviewModels()) > 0 {
+				go e.panelBuy(reviewCfg, *st.PendingDecision, pair.Data)
+			} else {
+				e.store.buys().Update(pair.Data.Signal, func(r *br.Pair) error {
+					r.Panel = br.Decision{Action: br.Recheck, Reason: "역할 모델 미설정"}
+					r.Improved = r.Panel
+					return nil
+				})
+			}
 		}
 		return "주도 모델 판단 대기 시작: " + e.label(best.symbol)
 	}
@@ -1464,7 +1549,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 	e.log("모델 판단 없이 신호대로 진입합니다: " + e.label(best.symbol))
 	result, ok := e.prepareEntry(st, set, best.symbol, metrics, nowUnix)
 	if ok {
-		result = e.executeEntry(cfg, st, set, accountSeq, best.symbol, best.price, mode, 0)
+		result = e.executeEntry(cfg, st, set, accountSeq, best.symbol, best.price, mode, 0, PendingDecision{V2: true, ID: sigID, Symbol: best.symbol, Mode: mode, Price: best.price, Avg30: best.avg30, CreatedAt: nowUnix})
 		if st.Pending != nil && st.Pending.Symbol == best.symbol {
 			st.Pending.SignalID = sigID
 		}
@@ -1473,13 +1558,13 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		}
 	}
 	e.store.saveState(st)
-	e.store.recordOrderStatus(sigID, result)
+	e.store.finishBuyAttempt(pair.Data.Signal, result)
 	return result
 }
 
 // 진입 실행 (기계적 진입 또는 Muse 승인 후 재검증 통과 시). 호출자가 saveState 합니다.
 // 수량은 잔여 한도(총 한도 - 보유 투입액 합계) 안에서만 계산합니다.
-func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accountSeq string, symbol string, price float64, mode string, deadline int64) string {
+func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accountSeq string, symbol string, price float64, mode string, deadline int64, signal ...PendingDecision) string {
 	if e.reentryBlocked(st, set, mode, symbol) {
 		return "당일 재진입 제한: " + symbol
 	}
@@ -1498,6 +1583,17 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	if !canBuy() {
 		return "KRX 거래 일정으로 신규 매수 차단"
 	}
+	refresh := func() error {
+		if len(signal) != 1 || !signal[0].V2 || signal[0].Symbol != symbol || signal[0].Mode != mode {
+			return fmt.Errorf("당일 검증 신호 누락")
+		}
+		fresh, err := e.verifyBuy(cfg, st, set, signal[0])
+		if err != nil {
+			return err
+		}
+		price = fresh
+		return nil
+	}
 	remainingBudget := entryBudgetFor(set, st, st.StopPlan[symbol])
 	// 시장가 체결가가 신호 가격보다 높아져도 한도를 넘지 않도록 0.5% 버퍼를 둡니다.
 	qty := int64(math.Floor(remainingBudget * 0.995 / price))
@@ -1506,6 +1602,13 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	}
 
 	if mode == "paper" {
+		if err := refresh(); err != nil {
+			return err.Error()
+		}
+		qty = int64(math.Floor(remainingBudget * .995 / price))
+		if qty < 1 || !canBuy() {
+			return "모의 진입 한도 또는 시간 초과"
+		}
 		// 모의 체결도 실거래와 같은 비용 가정을 씁니다(costs.go): 불리한 체결가와 매수 수수료.
 		fill := paperBuyPrice(price)
 		e.finalizeBuy(st, symbol, "paper", "", qty, fill, fill*float64(qty)*commissionRate)
@@ -1536,6 +1639,9 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	if !ok {
 		return "매수가능금액 확인 실패로 진입 보류"
 	}
+	if err := refresh(); err != nil {
+		return err.Error()
+	}
 	spendCap := math.Min(math.Floor(remainingBudget*0.995), math.Floor(buyingPower*0.99))
 	qty = int64(math.Floor(spendCap / price))
 	if qty < 1 || st.investedAmount()+float64(qty)*price > hardBudgetCap {
@@ -1549,7 +1655,7 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	// 프로세스가 죽어도 다음 실행의 resolveUnknown이 이 주문을 찾아 정리합니다.
 	// 매수는 기록에 실패하면 보내지 않습니다(기록 없는 체결은 손절·청산 대상에서 빠집니다).
 	st.Unknown = &UnknownOrder{
-		Symbol: symbol, Side: "BUY", Qty: qty, PlacedAt: nowUnix,
+		SignalID: signal[0].ID, Symbol: symbol, Side: "BUY", Qty: qty, PlacedAt: nowUnix,
 		Reason: "진입", RefPrice: price, ClientOrderID: clientOrderID,
 	}
 	if err := e.store.saveState(st); err != nil {
@@ -1563,7 +1669,19 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 	}
 	e.log(fmt.Sprintf("매수 주문: %s %d주 시장가, 예상 금액 %s원",
 		e.label(symbol), qty, fmtNum(float64(qty)*price)))
+	last, err := e.store.buys().Lookup(keyFor(signal[0]))
+	sent := e.now().Unix()
+	if err != nil || !last.Claimed || last.Verify(last.Quote, sent, true).Action != br.Buy {
+		st.Unknown = nil
+		if err == nil {
+			e.store.buys().Update(keyFor(signal[0]), func(r *br.Pair) error { r.Improved = r.Verify(r.Quote, sent, true); return nil })
+		}
+		return "주문 전송 직전 판정 만료 또는 누락"
+	}
 	orderID, result := e.placeMarketOrder(cfg, accountSeq, symbol, "BUY", qty, clientOrderID)
+	if err := e.store.buys().Update(keyFor(signal[0]), func(r *br.Pair) error { r.SentAt = sent; return nil }); err != nil {
+		e.log(err.Error())
+	}
 	switch result {
 	case "ok":
 		st.Unknown = nil
@@ -1607,9 +1725,9 @@ func (s *store) recordOrderStatus(id, status string) {
 		}
 	}
 }
-func (e *engine) recordSignal(sig *SignalRecord) {
+func (e *engine) recordSignal(sig *SignalRecord) bool {
 	if sig == nil || sig.Symbol == "" || sig.SignalPrice <= 0 {
-		return
+		return false
 	}
 	signals := e.store.loadSignals()
 	if sig.Side == "BUY" {
@@ -1628,7 +1746,7 @@ func (e *engine) recordSignal(sig *SignalRecord) {
 		sig.DecisionAt = sig.CreatedAt
 	}
 	signals = append(signals, sig)
-	e.store.saveSignals(signals)
+	return e.store.saveSignals(signals) == nil
 }
 
 // 대기 중인 시그널의 이후 가격 변동을 추적해 익절(+2%)/손절(-1.2%)/장마감(EOD) 결과를 기록합니다.

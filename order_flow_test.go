@@ -8,10 +8,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+	br "toss-aws-server/buyreview"
 )
 
 func TestAutomaticBrokerFlow(t *testing.T) {
-	for _, tc := range []struct{ side, scenario string }{{"BUY", "filled"}, {"SELL", "filled"}, {"BUY", "cancel"}, {"SELL", "brokerReject"}, {"BUY", "reject"}, {"SELL", "unknown"}, {"BUY", "stale"}, {"BUY", "drift"}, {"BUY", "cash"}, {"BUY", "badOrders"}, {"BUY", "badHoldings"}, {"BUY", "otherHeld"}, {"BUY", "sameHeld"}, {"BUY", "heldAfterCheck"}} {
+	for _, tc := range []struct{ side, scenario string }{{"BUY", "lastJump"}, {"BUY", "missingReview"}, {"BUY", "panelReject"}, {"BUY", "filled"}, {"SELL", "filled"}, {"BUY", "cancel"}, {"SELL", "brokerReject"}, {"BUY", "reject"}, {"SELL", "unknown"}, {"BUY", "stale"}, {"BUY", "drift"}, {"BUY", "cash"}, {"BUY", "badOrders"}, {"BUY", "badHoldings"}, {"BUY", "otherHeld"}, {"BUY", "sameHeld"}, {"BUY", "heldAfterCheck"}} {
 		t.Run(tc.side+tc.scenario, func(t *testing.T) {
 			e, s, c := setupRoles(t)
 			e.toss = &tossClient{store: s}
@@ -35,7 +36,17 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 				price = "103000"
 			}
 			if tc.side == "BUY" {
-				st.PendingDecision = &PendingDecision{ID: r.ID, Symbol: r.Symbol, Mode: r.Mode, QtyEst: 2, CreatedAt: r.Created, ExpiresAt: at + 600, ReviewRevision: c.Revision, TwoStage: true, Price: 100000, Market: "KOSPI"}
+				st.PendingDecision = &PendingDecision{ID: r.ID, Symbol: r.Symbol, Mode: r.Mode, QtyEst: 2, CreatedAt: r.Created, ExpiresAt: at + 600, ReviewRevision: c.Revision, TwoStage: true, Price: 100000, Market: "KOSPI", V2: true, Indicators: &Indicators{Values: map[string]float64{"atr_pct": .8, "rvol5": 2}}}
+				if tc.scenario != "missingReview" {
+					pair := br.Pair{Config: br.Defaults(), Data: br.Context{Signal: keyFor(*st.PendingDecision), High: 110000}, Panel: br.Decision{Action: br.Buy, Reason: "테스트 승인"}}
+					pair.Data.Signal.StopPct = 2
+					if tc.scenario == "panelReject" {
+						pair.Panel.Action = br.Reject
+					}
+					if err := s.buys().Save(pair); err != nil {
+						t.Fatal(err)
+					}
+				}
 			} else {
 				r.Verdict = "sell"
 				p := &Position{Symbol: r.Symbol, Mode: r.Mode, Qty: 2, EntryTime: at - 600, Date: day, EntryPrice: 95000, HighPrice: 100000}
@@ -58,6 +69,9 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 				stamp := now.Format(time.RFC3339)
 				switch req.URL.Path {
 				case "/api/v1/prices":
+					if tc.scenario == "lastJump" && checks >= 2 {
+						price = "100600"
+					}
 					if tc.scenario == "stale" {
 						stamp = now.Add(-5 * time.Minute).Format(time.RFC3339)
 					}

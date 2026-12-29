@@ -115,6 +115,10 @@ body:has(dialog[open]){overflow:hidden}
 </div>
 <p class="card-sub" id="method-hint"></p>
 <button class="primary" type="submit">모의 결과 조회</button></form>
+<section id="buy-reviews" hidden>
+<h3>동일 신호 매수 판정</h3><p class="card-sub"></p>
+<div style="overflow:auto;max-height:480px"><table class="simulation-table"><thead><tr><th>신호 (한국 시간)</th><th>종목</th><th>신호가 → 재조회</th><th>당일 추세 · 손익비</th><th>기존 모의</th><th>개선 판정</th><th>주문 시도 / 체결 확인</th><th>사후 등락</th></tr></thead><tbody></tbody></table></div>
+<h3>저장된 가격 경로 모의 비교</h3></section>
 <div role="status" id="simulation-summary"></div>
 <div id="simulation-output" hidden>
 <div style="overflow:auto"><table class="simulation-table"><thead><tr><th>전략</th><th>진입</th><th>승률</th><th>손절</th><th>평균 순수익률</th></tr></thead><tbody></tbody></table></div>
@@ -210,7 +214,26 @@ const sim=document.getElementById('simulation'),summary=document.getElementById(
 const kstDay=days=>new Date(Date.now()+9*3600000-days*86400000).toISOString().slice(0,10);
 sim.elements.from.value=kstDay(6);sim.elements.to.value=kstDay(0);
 let request;
+const reviewBox=document.getElementById('buy-reviews');
+function showBuyReviews(rows){
+ const body=reviewBox.querySelector('tbody');body.replaceChildren();
+ const names={BUY:'승인',REJECT:'거절',WAIT:'관망',RECHECK:'재검토',MISSING:'미수집'};
+ const label=d=>(names[d.Action]||'판정 미완료')+' · '+d.Reason;
+ let compared=0,diff=0;
+ for(const x of rows){
+ const row=body.insertRow();
+ if([x.Shadow,x.Improved].every(d=>d.Action&&d.Action!=='MISSING')){compared++;if(x.Shadow.Action!==x.Improved.Action){diff++;row.style.background='var(--soft,#eff6ff)'}}
+ for(const v of [x.Time+' · '+x.Mode,x.Symbol,x.Price.toLocaleString()+' → '+(x.Quote?x.Quote.toLocaleString():'—'),x.Phase+' · '+(x.Ratio==null?'—':x.Ratio.toFixed(2)+'배'),label(x.Shadow),label(x.Improved),x.Sent+' / '+x.Fill+' '+x.Order,x.Path||'—']){
+ const cell=row.insertCell();cell.textContent=v;cell.style.cssText='white-space:normal;min-width:135px;text-align:left;vertical-align:top';
+ }
+ row.title=x.ID;
+ if(x.Votes){const detail=document.createElement('details'),head=document.createElement('summary');head.textContent='역할별 근거';detail.append(head);for(const vote of x.Votes){const p=document.createElement('p');p.textContent=vote.Role+' · '+label(vote);detail.append(p)}row.cells[5].append(detail)}
+ }
+ reviewBox.querySelector('p').textContent='전체 '+rows.length+'건 · 비교 가능 '+compared+'건 · 판정 차이 '+diff+'건. 기간과 모드만 적용합니다. 손익비는 전고점까지 상승 여력을 손절폭으로 나눈 값입니다.';
+ reviewBox.hidden=false;
+}
 function resetSim(){
+ reviewBox.hidden=true;
  if(request)request.abort();
  sim.querySelector('button').disabled=false;output.hidden=true;summary.textContent='';
  document.getElementById('method-hint').textContent={
@@ -231,6 +254,7 @@ sim.onsubmit=async e=>{
  if(!res.ok)throw Error(res.status===401?'관리자 로그인이 필요합니다.':'날짜 순서와 조회 기간을 확인하세요. 최대 120일까지 조회할 수 있습니다.');
  const data=await res.json(),s=data.summary;
  if(ctrl.signal.aborted)return;
+ showBuyReviews(data.buyReviews||[]);
  summary.textContent='전체 '+data.count+'건 · 비교 가능 '+s.complete+'건 · 제외 '+(data.count-s.complete)+'건';
  if(!s.complete){summary.textContent+=' — 비교할 수 있는 가격 경로가 없습니다.';return}
  summary.textContent+=' · 신호당 차이 '+(s.deltaPerSignalPp>0?'+':'')+s.deltaPerSignalPp.toFixed(2)+'%p';
@@ -243,6 +267,9 @@ sim.onsubmit=async e=>{
  }catch(err){if(!ctrl.signal.aborted)summary.textContent=err.message}
  finally{if(request===ctrl)button.disabled=false}
 };
+setInterval(()=>{
+ if(!document.hidden && !reviewBox.hidden && reviewBox.closest('dialog')?.open && sim.elements.to.value===kstDay(0) && !sim.querySelector('button').disabled)sim.requestSubmit();
+},60000);
 update();change();
 })();
 </script>

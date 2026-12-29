@@ -11,6 +11,7 @@ import (
 
 // Rates in this record are percentages, not fractions. A missing key means unavailable.
 type Indicators struct {
+	bars      quantBars
 	At        int64              `json:"observed_at"`
 	Bar       int64              `json:"bar_start,omitempty"`
 	Market    string             `json:"market"`
@@ -53,6 +54,7 @@ func (q *Indicators) calculate(b quantBars, start, end int64, history []float64,
 		return
 	}
 	q.Bar = end
+	q.bars = b
 	v["close"] = last.c
 	for _, n := range []int64{1, 5, 15, 30} {
 		if ref := end - n*60; ref >= start && b[ref].c > 0 {

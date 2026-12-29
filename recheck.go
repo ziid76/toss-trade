@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"time"
+	br "toss-aws-server/buyreview"
 )
 
 type retryPolicy struct {
@@ -275,6 +276,9 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 		v := c.pick(r, now)
 		if v.Verdict == "reject" || r.Human == "reject" {
 			if e.store.internalBuy(c, p, now) == "reject" {
+				if p.V2 {
+					e.finishBuyReview(st, p, "reject", v.Reason, now)
+				}
 				st.Cooldown[p.Symbol] = now + 1800
 			} else {
 				e.finishWatch(st, p, "모델 또는 관리자 거절", now)
@@ -282,6 +286,17 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 			continue
 		}
 		if v.Verdict == "approve" {
+			if p.V2 && now-p.CreatedAt > 60 {
+				// An approved watch can only release the symbol for a new evaluation.
+				e.store.recordOrderStatus(p.ID, "재판단 승인 · 신규 신호 재검증 필요")
+				e.store.buys().Update(keyFor(*p), func(r *br.Pair) error {
+					r.Shadow = verdict(v.opinion)
+					r.Improved.Action = br.Recheck
+					r.Improved.Reason = "신호 만료 · 신규 추세 평가 필요"
+					return nil
+				})
+				continue
+			}
 			e.retryStatus(p, 0, "")
 			if consume && st.PendingDecision == nil {
 				st.PendingDecision = p

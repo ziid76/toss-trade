@@ -107,7 +107,15 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, result)
+		data := result.(map[string]any)
+		pairs, err := s.store.buyComparisons(data["from"].(string), data["to"].(string), argString(args, "mode"))
+		if err != nil {
+			writeError(w, 500, "매수 비교 기록 읽기 실패")
+			return
+		}
+		data["buyReviews"] = pairs
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, data)
 		return
 	}
 	if r.Method == "GET" && r.URL.Query().Get("format") == "morning" {

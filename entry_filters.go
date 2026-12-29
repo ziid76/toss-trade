@@ -122,6 +122,8 @@ func reversing(t TradingSettings, q *Indicators) (string, bool) {
 
 // 한 틱에서 신호 조건을 충족한 종목.
 type entrySignal struct {
+	id        string
+	at        int64
 	symbol    string
 	price     float64
 	momentum  float64
@@ -145,7 +147,7 @@ func (e *engine) screenSignals(cfg *Config, st *State, set TradingSettings, foun
 		}
 		c := &found[i]
 		q := e.store.latestIndicators(c.symbol, time.Now().Unix())
-		if sampling && (q == nil || time.Now().Unix()-q.At >= 45) {
+		if sampling && (q == nil || time.Now().Unix()-q.At >= 45 || c.at > 0 && q.Bar != c.at/60*60-60) {
 			if fresh := e.sample(cfg, c.symbol); fresh != nil {
 				q = fresh
 			}
@@ -153,6 +155,9 @@ func (e *engine) screenSignals(cfg *Config, st *State, set TradingSettings, foun
 		// 거래량 하한도 신호 시점에 봅니다. 승인 뒤에야 막으면 모델 판단만 쓰고 진입하지 못합니다(2026-12-24 기아).
 		var status string
 		if set.minAtrPct() > 0 && (q == nil || !positive(q.Values["atr_pct"])) {
+			if c.id != "" {
+				e.filteredBuy(st, set, *c, q, names[c.symbol], mode, "ATR 확인 불가")
+			}
 			// ATR을 모르면 하한을 확인할 수 없으므로 이번 틱에는 신호를 내지 않고 다음 틱에 다시 봅니다.
 			// 장 시작 직후(1분봉 14개 미만)이거나 중간에 거래 없는 분이 있었거나 지표 조회에 실패한 경우입니다.
 			e.blockLog(st, fmt.Sprintf("진입 신호 보류: %s 1분 ATR을 확인하지 못해 변동성 하한을 판정할 수 없습니다(다음 틱에 재확인)", e.label(c.symbol)))
@@ -167,7 +172,12 @@ func (e *engine) screenSignals(cfg *Config, st *State, set TradingSettings, foun
 		} else {
 			return c, q
 		}
-		id := "dec" + now.Format("060102150405") + randomHex(3)
+		id := c.id
+		if id == "" {
+			id = "dec" + now.Format("060102150405") + randomHex(3)
+		} else {
+			e.filteredBuy(st, set, *c, q, names[c.symbol], mode, status)
+		}
 		e.log(fmt.Sprintf("진입 신호 차단: %s 현재가 %s원, 15분 모멘텀 %+.2f%% · %s (10분 뒤 다시 확인)", e.label(c.symbol), fmtNum(c.price), c.momentum*100, status))
 		e.recordSignal(&SignalRecord{
 			Reason:     fmt.Sprintf("15분 모멘텀 %s · 30분 평균 %s원보다 %.2f%% 높음 · %s", pctString(c.momentum), fmtNum(c.avg30), c.deviation*100, status),

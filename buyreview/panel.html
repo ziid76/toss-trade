@@ -1,0 +1,70 @@
+<!doctype html><html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';base-uri 'none';form-action 'none'">
+<title>매수 판정 비교</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#152d46;background:#f4f7fa;font:14px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1160px;margin:auto;padding:26px 20px}header,.bar,.line{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1{font-size:24px;letter-spacing:-1px;margin:5px 0}small,p,.muted{color:#526780}p{margin:4px 0 14px}small{font-size:12px}label,button,input,select{font:inherit}input,select,button,label{border:1px solid #d4dee8;background:white;color:inherit;padding:8px 12px;border-radius:8px}button,label,select,summary{cursor:pointer}button:hover,label:hover{background:#eaf5f6}#demo{color:#975100;background:#fff3d7;padding:4px 11px;border-radius:6px;font-weight:650}
+.stats,.grid,.pair{display:grid;gap:12px;margin:18px 0;grid-template-columns:repeat(4,1fr)}.stats>div,.pane{border:1px solid #dde5ee;background:white;border-radius:12px;padding:15px 18px}.stats b{display:block;font-size:25px}.stats>div:nth-child(3) b,.teal{color:#007567}
+.bar{justify-content:start;margin:20px 0 12px}.pane{margin:12px 0}h2{font-size:17px; margin:0}h3{font-size:14px;margin:0 0 8px}.pair{grid-template-columns:1fr 1fr}.pair>div{background:#f1f5f9;border-radius:9px;padding:14px}.pair>div+div{background:#ebf8f5}.badge{font-weight:700;padding:3px 8px;background:#e0e7ed;border-radius:5px;font-size:13px}.BUY{background:#ccf0e5;color:#05594a}.WAIT,.RECHECK{background:#ffedca;color:#884400}.REJECT{background:#fee0df;color:#a22020}.grid b{display:block}.grid{margin-top:12px}.reason{margin-top:10px;overflow-wrap:anywhere}details{border-top:1px solid #e0e6eb;padding-top:10px;overflow-wrap:anywhere}summary{color:#33536a}#empty{text-align:center;padding:40px}#alert{color:#aa3030}input{width:175px}#more{width:100%}
+@media(max-width:650px){main{padding:14px 10px}.stats,.grid{grid-template-columns:1fr 1fr;gap:8px}.pair{grid-template-columns:1fr}.pane{padding:12px}.stats>div{padding:10px}h1{font-size:21px}.bar>*{flex:auto}}
+</style>
+<main><header><div><small>모의 결과　/　신규 진입</small><h1>매수 판정 비교</h1></div><span id="demo" hidden>사례 재구성 · 운영 기록 아님</span><label>판정 파일 열기<input hidden type="file" id="files" multiple accept=".json"></label></header>
+<p id="intro">동일 신호의 기존 모의 판정과 개선 판정을 비교합니다. 승인은 체결을 의미하지 않습니다.</p>
+<div class="bar"><select id="date" aria-label="날짜"></select><input type="search" id="find" placeholder="종목명 또는 코드" aria-label="종목명 또는 코드"><select id="filter" aria-label="판정 필터"><option value="all">전체 판정</option><option value="diff">판정 변경</option><option value="skip">기존 승인만</option><option value="add">개선 승인만</option><option value="none">비교 불가</option></select></div>
+<div id="stats" class="stats"></div><small id="info"></small><div id="alert" role="alert"></div><div id="list"></div><button id="more" hidden>더 보기</button>
+</main><script>
+'use strict';
+const init=/*DATA*/null;
+const $=id=>document.getElementById(id), el=(a,t,c)=>{const d=document.createElement(a);if(t!=null)d.textContent=t;if(c)d.className=c;return d};
+const time=(s)=>new Date(s*1000+32400000).toISOString().slice(0,19).replace('T',' '), won=n=>n>0?n.toLocaleString('ko-KR')+'원':'—', pct=n=>Number.isFinite(n)?(n>0?'+':'')+n.toFixed(2)+'%':'—';
+const label={BUY:'승인',WAIT:'관망',RECHECK:'재검토',REJECT:'거절',MISSING:'미수집'};
+let rows=[],limit=30;
+function display(data,demo){
+ rows=data.slice().sort((a,b)=>b.Data.Signal.At-a.Data.Signal.At);$('demo').hidden=!demo;
+ $('intro').textContent=demo?'기존 판정은 첨부 화면 기록입니다. 개선 판정은 관측 고점 약 27,350원과 신호 가격을 사용한 규칙 예시입니다. 전체 분봉과 AI 재실행 결과는 없습니다.':'동일 신호의 기존 모의 판정과 개선 판정을 비교합니다. 승인은 체결을 의미하지 않습니다.';
+ $('date').replaceChildren(...[...new Set(rows.map(r=>time(r.Data.Signal.At).slice(0,10)))].map(v=>new Option(v,v)));
+ $('find').value='';$('filter').value='all';limit=30;render()
+}
+function render(){
+ const q=$('find').value.trim(),f=$('filter').value;
+ const group=rows.filter(r=>{const s=r.Data.Signal;return time(s.At).startsWith($('date').value)&&(s.Symbol+' '+s.Name).includes(q)});
+ const known=r=>r.Shadow.Action!=='MISSING'&&r.Improved.Action!=='MISSING';
+ const changed=r=>known(r)&&r.Improved.Action!==r.Shadow.Action;
+ const paired=group.filter(known);
+ const filtered=group.filter(r=>f==='all'||f==='none'&&!known(r)||changed(r)&&(f==='diff'||f==='skip'&&r.Shadow.Action==='BUY'||f==='add'&&r.Improved.Action==='BUY'));
+ $('stats').replaceChildren(...[['비교 가능',paired.length],['기존 승인',paired.filter(r=>r.Shadow.Action==='BUY').length],['개선 승인',paired.filter(r=>r.Improved.Action==='BUY').length],['판정 변경',paired.filter(changed).length]].map(([k,n])=>{const d=el('div');d.append(el('small',k),el('b',n+'건'));return d}));
+ $('info').textContent='선택일·종목 기준 총 '+group.length+'건　·　비교 불가 '+(group.length-paired.length)+'건 제외 집계　·　목록 '+filtered.length+'건';
+ $('list').replaceChildren(...filtered.slice(0,limit).map(card));$('more').hidden=filtered.length<=limit;
+ if(!filtered.length)$('list').append(el('div','해당 판정 기록이 없습니다.','pane'))
+}
+function card(r){
+ const x=r.Data,s=x.Signal,d=el('section',null,'pane'),top=el('div',null,'line');
+ top.append(el('h2',(s.Name||'')+' '+s.Symbol+'　'+won(s.Price)),el('span',time(s.At).slice(11)+' KST　·　'+x.Phase,'muted'));d.append(top);
+ const both=el('div',null,'pair');
+ for(const [title,v] of [['기존 · 모의',r.Shadow],['개선 · 매수 판단',r.Improved]]){
+ const a=el('div'),line=el('div',null,'line');line.append(el('strong',title),el('span',label[v.Action],'badge '+v.Action));a.append(line,el('div',v.Reason,'reason'));both.append(a)}
+ d.append(both);
+ const grid=el('div',null,'grid');
+ for(const [k,v] of [['최초 신호 대비',pct(x.FromFirst)],['이전 거절 대비',pct(x.FromDenied)],['전고점까지',pct(x.ToHigh)],['상승 여력 / 손절폭',x.RewardRisk==null?'—':x.RewardRisk.toFixed(2)+'배']]){
+ let z=el('div');z.append(el('small',k),el('b',v));grid.append(z)}
+ d.append(grid);
+ const det=el('details');det.append(el('summary','당일 흐름과 AI 근거 보기'));
+ det.append(el('p','관측 고점 '+won(x.High)+'　·　거래량 '+(s.RVOL||'—')+'배　·　손절폭 '+s.StopPct+'%'));
+ if(x.ROC)det.append(el('p','고점 이후 '+x.MinutesSinceHigh+'분　·　횡보 구간 '+x.RangeMinutes+'분　·　고점 후퇴 '+x.Failures+'회'),el('p',Object.entries(x.ROC).map(([m,v])=>m+'분 '+pct(v)).join('　')));
+ if(r.Quote?.At)det.append(el('p','재확인 '+time(r.Quote.At).slice(11)+'　'+won(r.Quote.Price)));
+ if(r.NextAt)det.append(el('p','재검토 예정 기준 '+time(r.NextAt).slice(11)));
+ for(const v of r.Votes||[])det.append(el('p',v.Role+' · '+label[v.Action]+'　'+v.Reason));
+ det.append(el('small',r.Version+'　·　'+s.ID));d.append(det);return d}
+for(const id of ['find','filter','date'])$(id).oninput=()=>{limit=30;render()};
+$('more').onclick=()=>{limit+=30;render()};
+$('files').onchange=async e=>{try{
+ const a=[],seen=new Set();for(const file of e.target.files){
+ if(file.size>10000000)throw Error();
+ for(const r of [JSON.parse(await file.text())].flat()){
+ const s=r.Data.Signal,k=JSON.stringify([s.Symbol,s.At,s.ID]);if(!s.ID||!Number.isInteger(s.At)||!/^\d{6}$/.test(s.Symbol)||!Object.hasOwn(label,r.Shadow.Action)||!Object.hasOwn(label,r.Improved.Action)||seen.has(k))throw Error();
+ time(s.At);card(r);a.push(r);seen.add(k)}}
+ if(a.length)display(a,false);$('alert').textContent=''
+ }catch{$('alert').textContent='파일 형식이나 중복 신호를 확인하세요. 매수 판정 JSON만 열 수 있습니다.'}e.target.value=''};
+display(init?.Rows||[],init?.Demo||false)
+</script></html>
