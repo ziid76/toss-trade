@@ -175,6 +175,9 @@ func (t TradingSettings) rulesSummary() string {
 	if t.TrailingAutoSplit && normalizeSellMode(t.SellMode) == sellModeTrailing {
 		s += fmt.Sprintf(", 트레일링 활성화 시 %.0f%% 자동 분할 익절", t.trailingPartialPct())
 	}
+	if t.openingEnabled() {
+		s += ", 개장 16~60분 미만 조건부 이격 1.5%"
+	}
 	return s + fmt.Sprintf(", 신규 신호 %s~%s, 15분 모멘텀 +%.2g%%~+%.2g%%, 30분 평균 이격 상한 %.2g%%",
 		t.entryStartHM(), t.entryEndHM(), t.momentumMin()*100, t.momentumMax()*100, t.avg30DeviationCap()*100)
 }

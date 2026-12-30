@@ -1366,6 +1366,10 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			if q == nil {
 				q = pd.Indicators
 			}
+			if pd.OpeningExtension && (!set.openingExtension(nowUnix, pd.Avg30Deviation) || !openingIndicators(q, nowUnix, set) || (price-avg30)/avg30 > openingDevCap) {
+				e.store.saveState(st)
+				return "개장 조건부 이격 재검증 미달"
+			}
 			if _, low := lowVolatility(set, q); low || set.minAtrPct() > 0 && (q == nil || !positive(q.Values["atr_pct"])) {
 				e.store.saveState(st)
 				return "승인 후 ATR 미달 또는 누락"
@@ -1433,7 +1437,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 			continue
 		}
 		deviation := (price - avg30) / avg30
-		if deviation > set.avg30DeviationCap() {
+		if deviation > set.avg30DeviationCap() && !set.openingExtension(nowUnix, deviation) {
 			// 이격 상한 초과: 고점 추격 진입 억제. 같은 종목 반복 로그는 blockLog로 1회만.
 			e.blockLog(st, fmt.Sprintf("진입 신호 억제: %s 30분 평균 이격 %+.2f%%가 상한 %.2f%%를 초과해 신호를 내지 않습니다",
 				e.label(sym), deviation*100, set.avg30DeviationCap()*100))
@@ -1472,6 +1476,9 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 		e.label(best.symbol), fmtNum(best.price), best.momentum*100, fmtNum(best.avg30), best.deviation*100,
 		len(st.positions()), fmtNum(remainingBudget))
 
+	if pair.Data.Signal.OpeningExtension {
+		sigMsg += " · 개장 조건부 이격 심사(1.5% 이내)"
+	}
 	sigMsg += fmt.Sprintf(" · %s %+.2f%%, 저점 대비 회복 %.2f%%p", index.Symbol, index.ChangeRate, index.RecoveryPP)
 	if index.Trend15mRate != nil {
 		sigMsg += fmt.Sprintf(", 15분 변화 %+.2f%%", *index.Trend15mRate)
@@ -1511,7 +1518,7 @@ func (e *engine) tickLocked(source string) (resultMessage string) {
 
 	if set.reviewBuys() {
 		reviewCfg := e.store.gptSettings()
-		st.PendingDecision = &PendingDecision{V2: true,
+		st.PendingDecision = &PendingDecision{V2: true, OpeningExtension: pair.Data.Signal.OpeningExtension,
 			Indicators: metrics,
 			// The review revision binds a signal to the model roles in force at creation.
 			TwoStage: reviewCfg.Key != "" && len(reviewCfg.reviewModels()) > 0, ReviewRevision: reviewCfg.Revision,
@@ -1671,10 +1678,16 @@ func (e *engine) executeEntry(cfg *Config, st *State, set TradingSettings, accou
 		e.label(symbol), qty, fmtNum(float64(qty)*price)))
 	last, err := e.store.buys().Lookup(keyFor(signal[0]))
 	sent := e.now().Unix()
-	if err != nil || !last.Claimed || last.Verify(last.Quote, sent, true).Action != br.Buy {
+	if err != nil || !last.Claimed || last.Verify(last.Quote, sent, true).Action != br.Buy || !openingDispatchOK(set, signal[0], last, last.Quote.Price, sent) {
 		st.Unknown = nil
 		if err == nil {
-			e.store.buys().Update(keyFor(signal[0]), func(r *br.Pair) error { r.Improved = r.Verify(r.Quote, sent, true); return nil })
+			e.store.buys().Update(keyFor(signal[0]), func(r *br.Pair) error {
+				r.Improved = r.Verify(r.Quote, sent, true)
+				if r.Improved.Action == br.Buy {
+					r.Improved = br.Decision{Action: br.Wait, Reason: "전송 직전 조건부 이격 심사 만료"}
+				}
+				return nil
+			})
 		}
 		return "주문 전송 직전 판정 만료 또는 누락"
 	}

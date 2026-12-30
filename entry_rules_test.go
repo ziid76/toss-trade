@@ -78,3 +78,47 @@ func TestEntryRuleSettingsDefaultsAndCompat(t *testing.T) {
 		t.Fatal("old state must not block")
 	}
 }
+
+func TestOpeningExtensionWindow(t *testing.T) {
+	set := defaultTrading()
+	for _, row := range []struct {
+		at  string
+		dev float64
+		ok  bool
+	}{
+		{"2026-12-30 09:15", .012, false}, {"2026-12-30 09:16", .01, false},
+		{"2026-12-30 09:16", .01001, true}, {"2026-12-30 09:59", .015, true},
+		{"2026-12-30 09:30", .015001, false}, {"2026-12-30 10:00", .012, false},
+		{"2027-01-04 09:30", .012, false}, {"2027-01-04 10:16", .012, true},
+		{"2026-12-25 09:30", .012, false},
+	} {
+		if got := set.openingExtension(krxTime(t, row.at).Unix(), row.dev); got != row.ok {
+			t.Fatal(row, got)
+		}
+	}
+	for _, cap := range []float64{.8, 1.2, 2} {
+		set.Avg30DeviationCapPct = cap
+		if set.openingEnabled() {
+			t.Fatal("changed explicit cap", cap)
+		}
+	}
+	set = defaultTrading()
+	set.DisableOpeningExtension = true
+	if set.openingEnabled() {
+		t.Fatal("disabled")
+	}
+	set = defaultTrading()
+	set.SkipBuyReview = true
+	if set.openingEnabled() {
+		t.Fatal("no AI")
+	}
+	set = defaultTrading()
+	set.MinRelVolume = floatPtr(.9)
+	if openingStrength(.99, 1, 1, set) || openingStrength(1, 0, 1, set) || openingStrength(1, 1, -1, set) || !openingStrength(1, 1, 1, set) {
+		t.Fatal("strength")
+	}
+	set.MinRelVolume = floatPtr(1.2)
+	if openingStrength(1.1, 1, 1, set) {
+		t.Fatal("configured minimum")
+	}
+}

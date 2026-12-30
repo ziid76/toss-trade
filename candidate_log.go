@@ -121,7 +121,7 @@ func (e *engine) logCandidates(st *State, set TradingSettings, prices map[string
 			row.State = "mom_high"
 		case price <= avg:
 			row.State = "below_avg"
-		case deviation > set.avg30DeviationCap():
+		case deviation > set.avg30DeviationCap() && !set.openingExtension(nowUnix, deviation):
 			row.State = "dev_cap"
 		case !set.AllowReversalSignal && trendKnown && trend < 0:
 			row.State = "downtrend"

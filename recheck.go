@@ -151,7 +151,12 @@ func retryPrice(st *State, p *PendingDecision, set TradingSettings, policy retry
 		return 0, 0, false
 	}
 	drift := (price - p.Price) / p.Price
-	return m, avg, drift <= policy.ChasePct/100 && math.Abs(drift) <= set.approvalDrift() && (price-avg)/avg <= set.avg30DeviationCap()
+	dev := (price - avg) / avg
+	allowed := dev <= set.avg30DeviationCap()
+	if p.OpeningExtension {
+		allowed = set.openingExtension(now, p.Avg30Deviation) && dev <= openingDevCap
+	}
+	return m, avg, drift <= policy.ChasePct/100 && math.Abs(drift) <= set.approvalDrift() && allowed
 }
 
 func (s *store) launchRecheck(c gptSettings, p PendingDecision, now int64, why string) bool {
@@ -290,7 +295,9 @@ func (e *engine) processWatches(st *State, c gptSettings, set TradingSettings, u
 				// An approved watch can only release the symbol for a new evaluation.
 				e.store.recordOrderStatus(p.ID, "재판단 승인 · 신규 신호 재검증 필요")
 				e.store.buys().Update(keyFor(*p), func(r *br.Pair) error {
-					r.Shadow = verdict(v.opinion)
+					if !r.Data.Signal.OpeningExtension {
+						r.Shadow = verdict(v.opinion)
+					}
 					r.Improved.Action = br.Recheck
 					r.Improved.Reason = "신호 만료 · 신규 추세 평가 필요"
 					return nil

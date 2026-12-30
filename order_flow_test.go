@@ -12,7 +12,7 @@ import (
 )
 
 func TestAutomaticBrokerFlow(t *testing.T) {
-	for _, tc := range []struct{ side, scenario string }{{"BUY", "lastJump"}, {"BUY", "missingReview"}, {"BUY", "panelReject"}, {"BUY", "filled"}, {"SELL", "filled"}, {"BUY", "cancel"}, {"SELL", "brokerReject"}, {"BUY", "reject"}, {"SELL", "unknown"}, {"BUY", "stale"}, {"BUY", "drift"}, {"BUY", "cash"}, {"BUY", "badOrders"}, {"BUY", "badHoldings"}, {"BUY", "otherHeld"}, {"BUY", "sameHeld"}, {"BUY", "heldAfterCheck"}} {
+	for _, tc := range []struct{ side, scenario string }{{"BUY", "openingFill"}, {"BUY", "openingJump"}, {"BUY", "openingNoTrend"}, {"BUY", "lastJump"}, {"BUY", "missingReview"}, {"BUY", "panelReject"}, {"BUY", "filled"}, {"SELL", "filled"}, {"BUY", "cancel"}, {"SELL", "brokerReject"}, {"BUY", "reject"}, {"SELL", "unknown"}, {"BUY", "stale"}, {"BUY", "drift"}, {"BUY", "cash"}, {"BUY", "badOrders"}, {"BUY", "badHoldings"}, {"BUY", "otherHeld"}, {"BUY", "sameHeld"}, {"BUY", "heldAfterCheck"}} {
 		t.Run(tc.side+tc.scenario, func(t *testing.T) {
 			e, s, c := setupRoles(t)
 			e.toss = &tossClient{store: s}
@@ -24,6 +24,10 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 			cfg.Trading.PerPositionLimit = 210000 // 이 테스트는 한 종목에 한도 전액(2주)을 씁니다.
 			s.saveConfig(cfg)
 			now := time.Date(2026, 12, 18, 10, 15, 0, 0, kst)
+			opening := strings.HasPrefix(tc.scenario, "opening")
+			if opening {
+				now = time.Date(2026, 12, 18, 9, 40, 2, 0, kst)
+			}
 			e.clock = func() time.Time { return now }
 			day := now.Format("2006-01-02")
 			at := now.Unix()
@@ -40,6 +44,25 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 				if tc.scenario != "missingReview" {
 					pair := br.Pair{Config: br.Defaults(), Data: br.Context{Signal: keyFor(*st.PendingDecision), High: 110000}, Panel: br.Decision{Action: br.Buy, Reason: "테스트 승인"}}
 					pair.Data.Signal.StopPct = 2
+					if opening {
+						pd := st.PendingDecision
+						pd.OpeningExtension = true
+						pd.Avg30 = 98700
+						pd.Avg30Deviation = (pd.Price - pd.Avg30) / pd.Avg30
+						pd.Indicators.Bar = at/60*60 - 60
+						pd.Indicators.Values["roc5_pct"] = 1
+						pd.Indicators.Values["roc15_pct"] = 2
+						pair.Data.Signal.OpeningExtension = true
+						pair.Data.Signal.RVOL = 2
+						pair.Data.ROC = map[int]float64{5: 1, 15: 2}
+						pair.Shadow = br.Decision{Action: br.Reject, Reason: "기존 1% 상한"}
+						for _, role := range []string{"추세", "위험", "진입"} {
+							pair.Votes = append(pair.Votes, br.Vote{Role: role, Decision: pair.Panel})
+						}
+						if tc.scenario == "openingNoTrend" {
+							pair.Votes[0].Action = br.Wait
+						}
+					}
 					if tc.scenario == "panelReject" {
 						pair.Panel.Action = br.Reject
 					}
@@ -69,6 +92,9 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 				stamp := now.Format(time.RFC3339)
 				switch req.URL.Path {
 				case "/api/v1/prices":
+					if tc.scenario == "openingJump" && checks >= 2 {
+						price = "100300"
+					}
 					if tc.scenario == "lastJump" && checks >= 2 {
 						price = "100600"
 					}
@@ -143,12 +169,21 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 			})}
 			msg := e.tickLocked("test")
 			st = s.loadState()
+			if opening {
+				rows, err := s.buys().Day(day)
+				if err != nil || len(rows) != 1 || rows[0].Shadow.Action != br.Reject || !rows[0].Claimed {
+					t.Fatalf("opening order %s %v %v", msg, rows, err)
+				}
+				if tc.scenario != "openingFill" && rows[0].Improved.Action != br.Wait {
+					t.Fatal(rows[0])
+				}
+			}
 			switch tc.scenario {
 			case "sameHeld", "heldAfterCheck":
 				if posts != 0 || st.Pending != nil || st.PendingDecision != nil || !strings.Contains(s.loadSignals()[0].OrderStatus, "005930") {
 					t.Fatalf("unexpected held order: %s checks=%d posts=%d", msg, checks, posts)
 				}
-			case "cancel", "brokerReject", "filled", "otherHeld":
+			case "cancel", "brokerReject", "filled", "otherHeld", "openingFill":
 				if tc.scenario == "otherHeld" && (len(st.ExcludedHoldings) != 1 || st.ExcludedHoldings[0] != "006400" || checks < 2) {
 					t.Fatal(st.ExcludedHoldings, checks)
 				}
@@ -157,7 +192,7 @@ func TestAutomaticBrokerFlow(t *testing.T) {
 				}
 				e.reconcilePending(cfg, st, "mock-acct")
 				status := s.loadSignals()[0].OrderStatus
-				if tc.scenario != "filled" && tc.scenario != "otherHeld" {
+				if tc.scenario != "filled" && tc.scenario != "otherHeld" && tc.scenario != "openingFill" {
 					if st.Pending != nil || !strings.Contains(status, "0/2주") || (st.findPosition(r.Symbol) != nil) != (tc.side == "SELL") {
 						t.Fatal(status)
 					}

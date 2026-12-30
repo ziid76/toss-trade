@@ -36,6 +36,8 @@ type History struct {
 	Reentries           int
 }
 type Signal struct {
+	OpeningExtension                             bool
+	DeviationPct                                 float64
 	Mode                                         string
 	ID, Symbol, Name                             string
 	Session, At                                  int64

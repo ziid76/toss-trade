@@ -58,8 +58,9 @@ func universeNames() map[string]string {
 }
 
 type TradingSettings struct {
-	BEApply  bool   `json:"be_apply,omitempty"`
-	BEPolicy string `json:"be_policy,omitempty"`
+	DisableOpeningExtension bool   `json:"disable_opening_extension,omitempty"`
+	BEApply                 bool   `json:"be_apply,omitempty"`
+	BEPolicy                string `json:"be_policy,omitempty"`
 
 	AllowSameDayReentry bool `json:"allow_same_day_reentry,omitempty"`
 	DisableShadowReview bool `json:"disable_shadow_review,omitempty"`
@@ -326,38 +327,39 @@ type UnknownOrder struct {
 }
 
 type PendingDecision struct {
-	roleTask        string
-	trendData       string
-	V2              bool        `json:"entry_v2,omitempty"`
-	ConsentOnly     bool        `json:"consent_only,omitempty"`
-	RetryDue        int64       `json:"retry_due,omitempty"`
-	RetryDelay      string      `json:"retry_delay,omitempty"`
-	RetryAttempt    int64       `json:"retry_attempt,omitempty"`
-	Round           int         `json:"round,omitempty"`
-	ReviewContext   string      `json:"-"`
-	FinalRound      bool        `json:"-"`
-	MuseAction      string      `json:"muse_action,omitempty"`
-	MuseActionAt    int64       `json:"muse_action_at,omitempty"`
-	MuseHoldCount   int         `json:"muse_hold_count,omitempty"`
-	Indicators      *Indicators `json:"indicators,omitempty"`
-	TwoStage        bool        `json:"two_stage,omitempty"`
-	ReviewRevision  string      `json:"review_revision,omitempty"`
-	Market          string      `json:"market,omitempty"`
-	IndexChangeRate float64     `json:"index_change_rate"`
-	IndexRecoveryPP float64     `json:"index_recovery_pp"`
-	IndexTrend15m   *float64    `json:"index_trend_15m,omitempty"`
-	IndexFetchedAt  int64       `json:"index_fetched_at,omitempty"`
-	ID              string      `json:"id"`
-	Symbol          string      `json:"symbol"`
-	Name            string      `json:"name"`
-	Price           float64     `json:"price"`
-	Momentum        float64     `json:"momentum"`
-	Avg30           float64     `json:"avg30"`
-	Avg30Deviation  float64     `json:"avg30_deviation,omitempty"` // 30분 평균 대비 이격(비율, 0.01=+1%)
-	QtyEst          int64       `json:"qty_est"`
-	Mode            string      `json:"mode"`
-	CreatedAt       int64       `json:"created_at"`
-	ExpiresAt       int64       `json:"expires_at"`
+	OpeningExtension bool `json:"opening_extension,omitempty"`
+	roleTask         string
+	trendData        string
+	V2               bool        `json:"entry_v2,omitempty"`
+	ConsentOnly      bool        `json:"consent_only,omitempty"`
+	RetryDue         int64       `json:"retry_due,omitempty"`
+	RetryDelay       string      `json:"retry_delay,omitempty"`
+	RetryAttempt     int64       `json:"retry_attempt,omitempty"`
+	Round            int         `json:"round,omitempty"`
+	ReviewContext    string      `json:"-"`
+	FinalRound       bool        `json:"-"`
+	MuseAction       string      `json:"muse_action,omitempty"`
+	MuseActionAt     int64       `json:"muse_action_at,omitempty"`
+	MuseHoldCount    int         `json:"muse_hold_count,omitempty"`
+	Indicators       *Indicators `json:"indicators,omitempty"`
+	TwoStage         bool        `json:"two_stage,omitempty"`
+	ReviewRevision   string      `json:"review_revision,omitempty"`
+	Market           string      `json:"market,omitempty"`
+	IndexChangeRate  float64     `json:"index_change_rate"`
+	IndexRecoveryPP  float64     `json:"index_recovery_pp"`
+	IndexTrend15m    *float64    `json:"index_trend_15m,omitempty"`
+	IndexFetchedAt   int64       `json:"index_fetched_at,omitempty"`
+	ID               string      `json:"id"`
+	Symbol           string      `json:"symbol"`
+	Name             string      `json:"name"`
+	Price            float64     `json:"price"`
+	Momentum         float64     `json:"momentum"`
+	Avg30            float64     `json:"avg30"`
+	Avg30Deviation   float64     `json:"avg30_deviation,omitempty"` // 30분 평균 대비 이격(비율, 0.01=+1%)
+	QtyEst           int64       `json:"qty_est"`
+	Mode             string      `json:"mode"`
+	CreatedAt        int64       `json:"created_at"`
+	ExpiresAt        int64       `json:"expires_at"`
 }
 
 type ApprovedDecision struct {

@@ -106,6 +106,8 @@ func (e *engine) buyPair(st *State, set TradingSettings, c entrySignal, q *Indic
 		stop = -set.stopLossRate() * 100
 	}
 	s := br.Signal{Mode: mode, Symbol: c.symbol, Name: name, ID: c.id, Session: krxDay(time.Unix(c.at, 0).In(kst)).open.Unix(), At: c.at, Price: c.price, StopPct: stop, VolumeOK: true, HardOK: block == "", BlockReason: block, History: e.store.buyHistory(st, mode, c.symbol, c.at, c.price)}
+	s.DeviationPct = c.deviation * 100
+	s.OpeningExtension = set.openingExtension(c.at, c.deviation)
 	if index != nil {
 		s.MarketPct = index.ChangeRate
 		if index.Trend15mRate != nil {
@@ -133,8 +135,13 @@ func (e *engine) buyPair(st *State, set TradingSettings, c entrySignal, q *Indic
 	if d.Action == "" && !x.Breakout && x.RewardRisk != nil && *x.RewardRisk < cfg.MinRewardRisk {
 		d = br.Decision{Action: br.Wait, Reason: "전고점까지 손익비 미달"}
 	}
+	if d.Action == "" && s.OpeningExtension && !openingStrength(s.RVOL, x.ROC[5], x.ROC[15], set) {
+		d = br.Decision{Action: br.Wait, Reason: "개장 이격 예외 미달 · RVOL 1배 이상 및 5·15분 상승 필요"}
+	}
 	p := br.Pair{Version: "v2", Data: x, Config: cfg, Improved: d, Shadow: br.Decision{Action: br.Missing, Reason: "미수집"}}
-	if block != "" {
+	if s.OpeningExtension {
+		p.Shadow = br.Decision{Action: br.Reject, Reason: fmt.Sprintf("기존 이격 상한 1%% 초과 (%+.3f%%)", s.DeviationPct)}
+	} else if block != "" {
 		p.Shadow = d
 	} else if !set.reviewBuys() {
 		p.Shadow = br.Decision{Action: br.Buy, Reason: "기계적 신호"}
@@ -240,6 +247,9 @@ func (e *engine) panelBuy(c gptSettings, p PendingDecision, x br.Context) {
 			r.Votes = append(r.Votes, br.Vote{Role: []string{"추세", "위험", "진입"}[i] + " · " + m.Model, Decision: v[i]})
 		}
 		r.Panel = br.Decide(v)
+		if r.Data.Signal.OpeningExtension && r.Panel.Action == br.Buy && v[0].Action != br.Buy {
+			r.Panel = br.Decision{Action: br.Wait, Reason: "개장 이격 예외 · 추세 담당 승인 필요"}
+		}
 		r.PanelTokens = voteTokens(votes)
 		r.ReviewMS = time.Since(start).Milliseconds()
 		if r.Panel.Action != br.Buy {
@@ -289,6 +299,9 @@ func (e *engine) verifyBuy(cfg *Config, st *State, set TradingSettings, p Pendin
 		}
 		risk := !stopLossReentryBlocked(st, p.Symbol, set) && st.Cooldown[p.Symbol] <= now && st.Pending == nil && st.Unknown == nil
 		d = r.Verify(q, now, risk)
+		if d.Action == br.Buy && (r.Data.Signal.OpeningExtension || p.OpeningExtension) && !openingDispatchOK(set, p, *r, q.Price, now) {
+			d = br.Decision{Action: br.Wait, Reason: "개장 조건부 이격 상한 또는 유효시간 이탈"}
+		}
 		stop := st.StopPlan[p.Symbol]
 		if stop == 0 {
 			stop = -set.stopLossRate() * 100
@@ -335,7 +348,9 @@ func (e *engine) finishBuyReview(st *State, p *PendingDecision, action, reason s
 		if r.Claimed {
 			return br.ErrDuplicate
 		}
-		r.Shadow = d
+		if !r.Data.Signal.OpeningExtension {
+			r.Shadow = d
+		}
 		if action != "approve" {
 			r.Improved = d
 		} else {
@@ -391,7 +406,7 @@ func (e *engine) screenBuys(cfg *Config, st *State, set TradingSettings, found [
 			st.Cooldown[c.symbol] = max(st.Cooldown[c.symbol], pair.NextAt)
 		}
 		e.log("당일 추세 보류 " + c.symbol + " · " + pair.Improved.Reason)
-		if set.reviewBuys() {
+		if set.reviewBuys() && !pair.Data.Signal.OpeningExtension {
 			e.store.shadowBuy(e.store.gptSettings(), PendingDecision{ID: c.id, CreatedAt: c.at, Symbol: c.symbol, Mode: mode, Price: c.price, Avg30: c.avg30, Momentum: c.momentum, Indicators: q, IndexFetchedAt: index.FetchedAt, IndexChangeRate: index.ChangeRate, IndexRecoveryPP: index.RecoveryPP, IndexTrend15m: index.Trend15mRate})
 		}
 	}
@@ -460,6 +475,9 @@ func (s *store) buyComparisons(from, to, mode string) ([]buyComparison, error) {
 						break
 					}
 				}
+			}
+			if x.OpeningExtension {
+				row.Phase = fmt.Sprintf("개장 예외 %+.3f%% · %s", x.DeviationPct, row.Phase)
 			}
 			rows = append(rows, row)
 		}

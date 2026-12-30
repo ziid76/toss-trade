@@ -336,7 +336,7 @@ func rulesJSON(set TradingSettings) map[string]any {
 		"entryStart": session.entryStart(set), "entryEnd": set.entryEndHM(), "forceClose": session.force().Format("15:04"),
 		"krxDate": session.open.Format(time.DateOnly), "marketOpen": session.open.Format("15:04"), "marketClose": session.close.Format("15:04"), "calendarBlock": session.reason(),
 		"momentumMinPct": set.momentumMin() * 100, "momentumMaxPct": set.momentumMax() * 100,
-		"avg30DeviationCapPct": set.avg30DeviationCap() * 100, "approvalDriftPct": set.approvalDrift() * 100,
+		"openingExtensionEnabled": set.openingEnabled(), "openingExtensionCapPct": openingDevCap * 100, "avg30DeviationCapPct": set.avg30DeviationCap() * 100, "approvalDriftPct": set.approvalDrift() * 100,
 		"indexCrashPct": set.indexCrashRate(), "indexRecoveryPP": set.indexRecoveryMin(),
 		"allowSameDayReentry": set.AllowSameDayReentry, "shadowReviewEnabled": !set.DisableShadowReview,
 		"breakEvenFloorPct": -beLossPct(set), "breakEvenMaxMinutes": beMinutes(set), "breakEvenApply": set.BEApply, "breakEvenPolicy": set.BEPolicy,
@@ -344,7 +344,7 @@ func rulesJSON(set TradingSettings) map[string]any {
 		"roundTripCostPct": roundTripCostRate * 100,
 		"profitProtectPct": set.profitProtectRate() * 100, "stopAtrMult": set.StopAtrMult, "stopLossMinPct": set.stopLossMinPct(), "minRelVolume": set.minRelVolume(), "minAtrPct": set.minAtrPct(), "blockFailedSignal": !set.AllowFailedSignal, "blockReversalSignal": !set.AllowReversalSignal, "skipBuyReview": !set.reviewBuys(), "trailingRecheckPct": set.trailingRecheckRate() * 100,
 		"trailingPartialPct": set.trailingPartialPct(), "trailingRestDropPct": set.trailingRestDropPct(), "trailingAutoSplit": set.TrailingAutoSplit,
-		"signalRule": "매 분 후보 종목 중 15분 모멘텀이 하한~상한 사이이고 현재가가 30분 평균보다 높으며 이격이 상한 이하인 종목 가운데 모멘텀이 가장 큰 1종목에 매수 신호. 1분봉 ATR이 minAtrPct보다 낮으면 주문 경로에 올리지 않고 filtered로 기록한 뒤 다음 순위 종목을 봅니다. blockFailedSignal이면 오늘 가상 손절(SL)로 끝난 신호가 있던 종목은 제외. blockReversalSignal이면 30분 전보다 낮은 종목은 신호를 내지 않고, 분봉 15·30분 변화율이 음수이면 filtered로 기록. 지수 급락 구간이면 보류. skipBuyReview면 모델 판단 없이 바로 주문(finalDecision mechanical).",
+		"signalRule": "매 분 후보 종목 중 15분 모멘텀이 하한~상한 사이이고 현재가가 30분 평균보다 높으며 이격이 상한 이하이거나 개장 예외(활성 시 개장 16분 이상 60분 미만, 이격 1.5% 이내, RVOL 1배 이상, 5·15분 상승, AI 세 역할 모두 승인 필요)에 해당하는 종목 가운데 모멘텀이 가장 큰 1종목에 매수 신호. 1분봉 ATR이 minAtrPct보다 낮으면 주문 경로에 올리지 않고 filtered로 기록한 뒤 다음 순위 종목을 봅니다. blockFailedSignal이면 오늘 가상 손절(SL)로 끝난 신호가 있던 종목은 제외. blockReversalSignal이면 30분 전보다 낮은 종목은 신호를 내지 않고, 분봉 15·30분 변화율이 음수이면 filtered로 기록. 지수 급락 구간이면 보류. skipBuyReview면 모델 판단 없이 바로 주문(finalDecision mechanical).",
 	}
 }
 

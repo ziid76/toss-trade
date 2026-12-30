@@ -262,6 +262,10 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			if form.Has("entry_filter_fields") {
 				minAtr, allowFailed, skipBuy = floatPtr(pct("min_atr_pct")), !form.Has("block_failed_signal"), form.Has("skip_buy_review")
 			}
+			disableOpening := prev.DisableOpeningExtension
+			if form.Has("opening_extension_field") {
+				disableOpening = !form.Has("opening_extension")
+			}
 			autoSplit := prev.TrailingAutoSplit
 			if form.Has("auto_split_field") {
 				autoSplit = form.Has("trailing_auto_split")
@@ -287,34 +291,35 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				BEApply:             form.Has("be_apply") && (mode == "paper" || mode == "live" && form.Has("confirm_live")),
 				BEPolicy:            form.Get("be_policy"),
 				PeriodicMinutes:     &period, PeriodicLive: form.Has("periodic_live"),
-				PartialTakeProfitPct:  partialPct,
-				TrailingActivationPct: trailActPct,
-				TrailingDropPct:       trailDropPct,
-				StopLossCooldownMin:   &stopCoolMin,
-				StopLossReentryLimit:  &stopReentry,
-				Avg30DeviationCapPct:  devCapPct,
-				StopLossPct:           pct("stop_loss_pct"),
-				TakeProfitPct:         pct("take_profit_pct"),
-				StopLossAmount:        stopAmount,
-				MomentumMinPct:        pct("momentum_min_pct"),
-				MomentumMaxPct:        pct("momentum_max_pct"),
-				ApprovalDriftPct:      pct("approval_drift_pct"),
-				IndexCrashPct:         pct("index_crash_pct"),
-				IndexRecoveryPP:       pct("index_recovery_pp"),
-				EntryStart:            strings.TrimSpace(form.Get("entry_start")),
-				EntryEnd:              strings.TrimSpace(form.Get("entry_end")),
-				ProfitProtectPct:      floatPtr(pct("profit_protect_pct")),
-				StopAtrMult:           pct("stop_atr_mult"),
-				StopLossMinPct:        pct("stop_loss_min_pct"),
-				MinRelVolume:          floatPtr(pct("min_rel_volume")),
-				MinAtrPct:             minAtr,
-				AllowFailedSignal:     allowFailed,
-				SkipBuyReview:         skipBuy,
-				AllowReversalSignal:   allowReversal,
-				TrailingRecheckPct:    floatPtr(pct("trailing_recheck_pct")),
-				TrailingPartialPct:    floatPtr(pct("trailing_partial_pct")),
-				TrailingRestDropPct:   pct("trailing_rest_drop_pct"),
-				TrailingAutoSplit:     autoSplit,
+				PartialTakeProfitPct:    partialPct,
+				TrailingActivationPct:   trailActPct,
+				TrailingDropPct:         trailDropPct,
+				StopLossCooldownMin:     &stopCoolMin,
+				StopLossReentryLimit:    &stopReentry,
+				Avg30DeviationCapPct:    devCapPct,
+				DisableOpeningExtension: disableOpening,
+				StopLossPct:             pct("stop_loss_pct"),
+				TakeProfitPct:           pct("take_profit_pct"),
+				StopLossAmount:          stopAmount,
+				MomentumMinPct:          pct("momentum_min_pct"),
+				MomentumMaxPct:          pct("momentum_max_pct"),
+				ApprovalDriftPct:        pct("approval_drift_pct"),
+				IndexCrashPct:           pct("index_crash_pct"),
+				IndexRecoveryPP:         pct("index_recovery_pp"),
+				EntryStart:              strings.TrimSpace(form.Get("entry_start")),
+				EntryEnd:                strings.TrimSpace(form.Get("entry_end")),
+				ProfitProtectPct:        floatPtr(pct("profit_protect_pct")),
+				StopAtrMult:             pct("stop_atr_mult"),
+				StopLossMinPct:          pct("stop_loss_min_pct"),
+				MinRelVolume:            floatPtr(pct("min_rel_volume")),
+				MinAtrPct:               minAtr,
+				AllowFailedSignal:       allowFailed,
+				SkipBuyReview:           skipBuy,
+				AllowReversalSignal:     allowReversal,
+				TrailingRecheckPct:      floatPtr(pct("trailing_recheck_pct")),
+				TrailingPartialPct:      floatPtr(pct("trailing_partial_pct")),
+				TrailingRestDropPct:     pct("trailing_rest_drop_pct"),
+				TrailingAutoSplit:       autoSplit,
 			})
 			cfg.TradingSet = true
 			if s.store.saveConfig(cfg) == nil {
@@ -1053,7 +1058,7 @@ setInterval(async function(){
       <h3 class="report-head">재진입과 가격 제한</h3>
       <ul class="list-clean">
         <li><strong>손절 후 재진입 제한</strong>: 손절(본전 손절 포함) 청산 종목은 설정한 대기 시간이 지난 뒤에만, 당일 정해진 횟수까지만 재진입합니다. 두 번째 손절 후에는 그날 재진입하지 않습니다(기본 대기 시간 60분, 재진입 1회).</li>
-        <li><strong>30분 평균 이격 상한</strong>: 현재가가 30분 평균 대비 상한을 초과하면 진입 신호를 내지 않습니다(기본 1.0%).</li>
+        <li><strong>30분 평균 이격 상한</strong>: 기본 상한은 1%입니다. 개장 예외는 상한이 1%이고 매수 AI 검토를 사용할 때만 적용됩니다.</li>
       </ul>
       <div class="form-grid">
         <div>
@@ -1067,6 +1072,9 @@ setInterval(async function(){
         <div>
           <label class="field">30분 평균 이격 상한 (%, 기본 1.0)</label>
           <input type="text" class="num" name="avg30_deviation_cap_pct" value="` + strconv.FormatFloat(set.Avg30DeviationCapPct, 'f', -1, 64) + `">
+          <input type="hidden" name="opening_extension_field" value="1">
+          <label class="check"><input type="checkbox" name="opening_extension" value="1"` + checked(!set.DisableOpeningExtension) + `>개장 16분 후부터 60분 미만까지 1.5% 이내 조건부 심사</label>
+          <small>상대 거래량 1배 이상, 5분·15분 상승, 추세·위험·진입 모두 승인 필요</small>
         </div>
         <div>
           <label class="field">변동성 하한: 1분봉 ATR (%, 기본 0.5 · 0=끄기 · 0.1~3)</label>
@@ -1076,7 +1084,7 @@ setInterval(async function(){
 
 </section><section class="card">
       <h3 class="report-head">매수 신호 조건</h3><div class="guide"><strong>지표 읽는 법</strong>모멘텀은 15분 전과 비교한 가격 변화율입니다. 이격은 현재가가 30분 평균가보다 얼마나 높은지를 나타냅니다. 지수 회복폭은 오늘 최저 등락률에서 올라온 차이입니다.</div>
-      <p class="card-sub">매 분 후보 종목 중 아래 조건을 모두 만족하고 15분 모멘텀이 가장 큰 1종목에 신호를 냅니다: 신규 신호 시간 안 · 15분 모멘텀이 하한~상한 사이 · 현재가가 30분 평균보다 높음 · 30분 평균 이격이 상한 이하(위 진입 규칙) · 지수 필터 통과. 모멘텀·평균 계산 기간(15분·30분)은 고정입니다.</p>
+      <p class="card-sub">매 분 후보 종목 중 아래 조건을 모두 만족하고 15분 모멘텀이 가장 큰 1종목에 신호를 냅니다: 신규 신호 시간 안 · 15분 모멘텀이 하한~상한 사이 · 현재가가 30분 평균보다 높음 · 30분 평균 이격이 기본 상한 이내 또는 개장 예외 충족 · 지수 필터 통과. 모멘텀·평균 계산 기간(15분·30분)은 고정입니다.</p>
       <div class="form-grid">
         <div>
           <label class="field">15분 모멘텀 하한 (%, 기본 0.3)</label>

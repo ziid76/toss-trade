@@ -5,13 +5,15 @@ package main
 //    같은 종목 당일 재진입은 손절 후 정해진 횟수까지만 허용합니다.
 //    예) 기본값(쿨다운 60분, 재진입 1회): 첫 손절 후 60분 뒤 1회 재진입 가능,
 //    두 번째 손절 후에는 그날 재진입 금지. 익절·트레일링 청산은 기존 10분 쿨다운 유지.
-// 2) 30분 평균 이격 상한: 현재가가 30분 평균 대비 상한을 초과하면 신호를 내지 않습니다.
+// 2) 30분 평균 이격 상한은 기본 1%. 개장 초 조건부 예외는 openingExtension 참조.
 //    고점 추격 진입(평균 회귀 한 번에 손절선 도달)을 막기 위한 규칙입니다.
 // 두 값 모두 어드민에서 조정 가능하며 기본값은 아래 상수입니다.
 
 import (
 	"fmt"
 	"strings"
+	"time"
+	br "toss-aws-server/buyreview"
 )
 
 const (
@@ -88,4 +90,44 @@ func applyStopLossReentryRule(st *State, symbol string, set TradingSettings, now
 // 오늘 손절 횟수가 재진입 허용 횟수를 초과했으면 신호를 막습니다.
 func stopLossReentryBlocked(st *State, symbol string, set TradingSettings) bool {
 	return st.StopLossCount[symbol] > set.stopLossReentryLimit()
+}
+
+const openingDevCap = 0.015
+
+// Only the historical 1% setting is eligible. Explicit custom limits stay fixed.
+func (t TradingSettings) openingEnabled() bool {
+	return t.reviewBuys() && !t.DisableOpeningExtension && t.avg30DeviationCap() == defaultAvg30DeviationCapPct/100
+}
+
+func (t TradingSettings) openingExtension(at int64, dev float64) bool {
+	if !t.openingEnabled() || !(dev > t.avg30DeviationCap() && dev <= openingDevCap) {
+		return false
+	}
+	now := time.Unix(at, 0).In(kst)
+	day := krxDay(now)
+	elapsed := now.Sub(day.open)
+	return day.active(now) && elapsed >= br.MinSessionBars*time.Minute && elapsed < time.Hour
+}
+
+func openingStrength(rv, roc5, roc15 float64, set TradingSettings) bool {
+	return rv >= max(1.0, set.minRelVolume()) && roc5 > 0 && roc15 > 0
+}
+
+func openingIndicators(q *Indicators, now int64, set TradingSettings) bool {
+	return q != nil && q.Bar == now/60*60-60 && openingStrength(q.Values["rvol5"], q.Values["roc5_pct"], q.Values["roc15_pct"], set)
+}
+
+func openingDispatchOK(set TradingSettings, p PendingDecision, pair br.Pair, price float64, now int64) bool {
+	if !p.OpeningExtension && !pair.Data.Signal.OpeningExtension {
+		return true
+	}
+	if !p.OpeningExtension || !pair.Data.Signal.OpeningExtension || !positive(p.Avg30) || !positive(price) || !set.openingExtension(p.CreatedAt, p.Avg30Deviation) || !set.openingExtension(now, p.Avg30Deviation) || len(pair.Votes) != 3 {
+		return false
+	}
+	for _, vote := range pair.Votes {
+		if vote.Action != br.Buy {
+			return false
+		}
+	}
+	return (price-p.Avg30)/p.Avg30 <= openingDevCap && openingStrength(pair.Data.Signal.RVOL, pair.Data.ROC[5], pair.Data.ROC[15], set)
 }
