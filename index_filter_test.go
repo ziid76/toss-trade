@@ -369,3 +369,13 @@ func TestReleaseIndexWatches(t *testing.T) {
 		t.Fatal("mark should fail at daily cap")
 	}
 }
+func TestIndexMinuteFutureLabelExcluded(t *testing.T) {
+	now := time.Date(2026, 12, 30, 9, 15, 4, 0, kst)
+	data := decodeJSON(t, `{"result":{"candles":[{"timestamp":"2026-12-30T09:16:00+09:00","closePrice":"120"},{"timestamp":"2026-12-30T09:15:00+09:00","closePrice":"101"},{"timestamp":"2026-12-30T09:00:00+09:00","closePrice":"100"}]}}`)
+	if px, _, ok := latestMinuteClose(data, now); !ok || px != 101 {
+		t.Fatal(px)
+	}
+	if tr := indexTrend(data, now); tr == nil || *tr < .99 || *tr > 1.01 {
+		t.Fatal(tr)
+	}
+}

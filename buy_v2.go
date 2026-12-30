@@ -122,6 +122,14 @@ func (e *engine) buyPair(st *State, set TradingSettings, c entrySignal, q *Indic
 		}
 	}
 	x, d := br.Prepare(s, t, cfg)
+	if d.Action == br.Recheck && s.At >= s.FirstReviewAt() {
+		switch {
+		case q == nil || q.Bar == 0:
+			d.Reason = "완료 분봉 지표 미수집"
+		case q.Bar != s.At/60*60-60:
+			d.Reason = fmt.Sprintf("완료 분봉 시각 불일치 · 필요 %s · 수집 %s", time.Unix(s.At-60, 0).In(kst).Format("15:04"), time.Unix(q.Bar, 0).In(kst).Format("15:04"))
+		}
+	}
 	if d.Action == "" && !x.Breakout && x.RewardRisk != nil && *x.RewardRisk < cfg.MinRewardRisk {
 		d = br.Decision{Action: br.Wait, Reason: "전고점까지 손익비 미달"}
 	}
@@ -358,6 +366,12 @@ func (e *engine) screenBuys(cfg *Config, st *State, set TradingSettings, found [
 			continue
 		}
 		pair := e.buyPair(st, set, *c, q, names[c.symbol], mode, index, "")
+		if pair.Improved.Action == br.Recheck {
+			pair.NextAt = now.Unix() + 180
+			if first := pair.Data.Signal.FirstReviewAt(); c.at < first {
+				pair.NextAt = first
+			}
+		}
 
 		pass := pair.Improved.Action == ""
 		if pass && !set.reviewBuys() {
@@ -374,7 +388,7 @@ func (e *engine) screenBuys(cfg *Config, st *State, set TradingSettings, found [
 			return c, q, index, pair
 		}
 		if pair.Improved.Action == br.Recheck {
-			st.Cooldown[c.symbol] = max(st.Cooldown[c.symbol], now.Unix()+180)
+			st.Cooldown[c.symbol] = max(st.Cooldown[c.symbol], pair.NextAt)
 		}
 		e.log("당일 추세 보류 " + c.symbol + " · " + pair.Improved.Reason)
 		if set.reviewBuys() {

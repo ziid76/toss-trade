@@ -156,7 +156,7 @@ func latestMinuteClose(data any, now time.Time) (float64, time.Time, bool) {
 		}
 		t := indexTime(m)
 		close, _ := toFloat(m["closePrice"])
-		if !positive(close) || !freshIndex(t, now, indexMinuteMaxAge) {
+		if !positive(close) || t.After(now) || !freshIndex(t, now, indexMinuteMaxAge) {
 			continue
 		}
 		if bestT.IsZero() || t.After(bestT) {
@@ -312,7 +312,7 @@ func indexTrend(data any, now time.Time) *float64 {
 		}
 		t := indexTime(m)
 		close, _ := toFloat(m["closePrice"])
-		if t.IsZero() || t.After(now.Add(indexPriceMaxFuture)) || t.Format("2006-01-02") != now.Format("2006-01-02") || !positive(close) {
+		if t.IsZero() || t.After(now) || t.Format("2006-01-02") != now.Format("2006-01-02") || !positive(close) {
 			continue
 		}
 		closes[t.Unix()] = close

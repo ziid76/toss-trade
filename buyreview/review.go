@@ -70,6 +70,9 @@ func Evaluate(ctx context.Context, s Signal, t Tape, c Config, panel Panel, refr
 	defer func() {
 		if p.Improved.Action == Recheck || p.Improved.Action == Wait || p.Improved.Action == Reject && len(p.Votes) > 0 {
 			p.NextAt = s.At + 180
+			if s.At < s.FirstReviewAt() {
+				p.NextAt = s.FirstReviewAt()
+			}
 			if s.History.Stop.At > 0 && c.AllowReentry {
 				p.NextAt = max(p.NextAt, s.History.Stop.At+int64(c.CooldownMinutes)*60)
 			}

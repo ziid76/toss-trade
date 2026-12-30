@@ -159,3 +159,21 @@ func TestPreview(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestSessionWarmupAndMissingData(t *testing.T) {
+	s, b := fixture()
+	s.History = History{First: Point{s.Session, s.Price}}
+	s.RVOL = 0
+	s.At = s.Session + 15*60 + 4
+	p := Evaluate(context.Background(), s, b, Defaults(), nil, nil, nil)
+	if p.NextAt != s.Session+960 || p.Improved.Action != Recheck || !strings.Contains(p.Improved.Reason, "09:16") {
+		t.Fatal(p)
+	}
+	s.At += 60
+	if _, d := Prepare(s, b, Defaults()); !strings.Contains(d.Reason, "RVOL") {
+		t.Fatal(d)
+	}
+	delete(b, s.Session+120)
+	if _, d := Prepare(s, b, Defaults()); !strings.Contains(d.Reason, "09:02") {
+		t.Fatal(d)
+	}
+}

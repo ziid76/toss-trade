@@ -115,6 +115,11 @@ func (s Signal) check() bool {
 	return s.History.First.At != 0
 }
 
+// A 15-minute ROC requires the latest completed close and one 15 minutes earlier.
+const MinSessionBars = 16
+
+func (s Signal) FirstReviewAt() int64 { return s.Session + MinSessionBars*60 }
+
 // Prepare ignores in-progress bars and all later observations, including later intraday highs.
 func Prepare(s Signal, t Tape, c Config) (Context, Decision) {
 	x := Context{Signal: s, ROC: map[int]float64{}, Phase: "자료 확인"}
@@ -138,14 +143,17 @@ func Prepare(s Signal, t Tape, c Config) (Context, Decision) {
 	}
 	end := s.At / 60 * 60
 	n := int((end - s.Session) / 60)
-	if n < 16 || !valid(s.RVOL) {
-		return stop(Recheck, "분봉 또는 거래량 부족")
+	if n < MinSessionBars {
+		return stop(Recheck, fmt.Sprintf("개장 후 %d분 경과 · %s부터 %d개 완료 분봉 검사", n, time.Unix(s.FirstReviewAt(), 0).In(zone).Format("15:04"), MinSessionBars))
 	}
 	var peakAt int64
 	for k := s.Session; k < end; k += 60 {
 		b, ok := t[k]
-		if !ok || !valid(b[0]) || !valid(b[1]) || !valid(b[2]) || b[1] > b[2] || b[0] < b[2] || b[3] < 0 || math.IsNaN(b[3]) || math.IsInf(b[3], 0) {
-			return stop(Recheck, "당일 완료 분봉 누락 또는 오류")
+		if !ok {
+			return stop(Recheck, fmt.Sprintf("완료 분봉 누락 · 첫 공백 %s · 수집 %d/%d개", time.Unix(k, 0).In(zone).Format("15:04"), len(t), n))
+		}
+		if !valid(b[0]) || !valid(b[1]) || !valid(b[2]) || b[1] > b[2] || b[0] < b[2] || b[3] < 0 || math.IsNaN(b[3]) || math.IsInf(b[3], 0) {
+			return stop(Recheck, "완료 분봉 값 오류 · "+time.Unix(k, 0).In(zone).Format("15:04"))
 		}
 		if b[0] >= x.High {
 			x.High = b[0]
@@ -157,6 +165,9 @@ func Prepare(s Signal, t Tape, c Config) (Context, Decision) {
 		if k < end-120 {
 			x.PreviousHigh = math.Max(x.PreviousHigh, b[0])
 		}
+	}
+	if !valid(s.RVOL) {
+		return stop(Recheck, "최근 5분 상대 거래량(RVOL) 미확인 또는 0")
 	}
 	x.MinutesSinceHigh = int((end - peakAt - 60) / 60)
 	for _, m := range []int{5, 15, 30, 60, 120} {
