@@ -178,7 +178,7 @@ func testUniverseCapture(t *testing.T, start time.Time, minutes, rounds int) {
 				t.Fatal(err)
 			}
 			for i := 0; i < 200; i++ {
-				ts := end.Add(-time.Duration(i) * time.Minute).Truncate(time.Minute)
+				ts := end.Add(-time.Duration(i+1) * time.Minute).Truncate(time.Minute)
 				c := 10000 + float64(ts.Unix()-start.Unix())/60*4
 				vol := 5000.
 				if ts.Before(start) || strings.HasPrefix(path, "market-indicators/") {
@@ -189,7 +189,7 @@ func testUniverseCapture(t *testing.T, start time.Time, minutes, rounds int) {
 				if size > 40 && p.Get("symbol") <= "000040" && ts.Before(start.Add(30*time.Minute)) {
 					width = 10
 				}
-				rows = append(rows, map[string]any{"timestamp": stamp(ts), "closePrice": c, "highPrice": c + width, "lowPrice": c - width, "volume": vol})
+				rows = append(rows, map[string]any{"timestamp": stamp(ts.Add(time.Minute)), "closePrice": c, "highPrice": c + width, "lowPrice": c - width, "volume": vol})
 			}
 		}
 		return map[string]any{"result": map[string]any{"candles": rows}}, nil

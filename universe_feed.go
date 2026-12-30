@@ -260,7 +260,8 @@ func (f *universeFeed) initial(start time.Time) (*shadowDay, error) {
 type shadowBars map[int64][4]float64
 
 func (f *universeFeed) tape(sym string, start int64) string {
-	return filepath.Join(f.dir, "bars", time.Unix(start, 0).In(kst).Format(time.DateOnly), sym+".json")
+	// Do not mix previously cached raw timestamps with normalized minute starts.
+	return filepath.Join(f.dir, "bars-v2", time.Unix(start, 0).In(kst).Format(time.DateOnly), sym+".json")
 }
 func (f *universeFeed) readTape(sym string, start int64) (shadowBars, error) {
 	path := f.tape(sym, start)
@@ -281,14 +282,13 @@ func (f *universeFeed) collect(sym string, start int64, n int, prior bool) error
 	if prior && len(raw) >= n-10 {
 		return nil
 	}
-	// Each request covers at most 200 closed minutes. The requested upper bound
-	// lies inside the last closed minute, supporting inclusive and exclusive APIs.
+	// Each request covers at most 200 closed minutes, inclusive of the last close.
 	for last := n - 1; last >= 0; last -= 200 {
 		end := start + int64(last)*60
 		if raw[end][2] > 0 && (!prior || raw[start+int64(max(0, last-199))*60][2] > 0) {
 			continue
 		}
-		data, err := f.get("candles", url.Values{"symbol": {sym}, "interval": {"1m"}, "count": {"200"}, "before": {time.Unix(end+59, 0).In(kst).Format(time.RFC3339)}, "adjusted": {"false"}})
+		data, err := f.get("candles", url.Values{"symbol": {sym}, "interval": {"1m"}, "count": {"200"}, "before": {time.Unix(end+60, 0).In(kst).Format(time.RFC3339)}, "adjusted": {"false"}})
 		if err != nil {
 			return err
 		}
@@ -328,7 +328,7 @@ func (f *universeFeed) refresh(d *shadowDay, n int) error {
 	rotate := n <= krxDay(time.Unix(d.Start, 0)).lastRotation()
 	if rotate || d.Through == 0 {
 		for _, mkt := range []string{"KOSPI", "KOSDAQ"} {
-			data, err := f.get("market-indicators/"+mkt+"/candles", url.Values{"interval": {"1m"}, "count": {"20"}, "before": {time.Unix(d.at(n)-1, 0).In(kst).Format(time.RFC3339)}})
+			data, err := f.get("market-indicators/"+mkt+"/candles", url.Values{"interval": {"1m"}, "count": {"20"}, "before": {time.Unix(d.at(n), 0).In(kst).Format(time.RFC3339)}})
 			if err != nil {
 				return err
 			}
@@ -336,7 +336,7 @@ func (f *universeFeed) refresh(d *shadowDay, n int) error {
 			for _, item := range indexItems(data, "candles") {
 				m := asMap(item)
 				c, _ := toFloat(m["closePrice"])
-				idx[mkt][indexTime(m).Unix()] = c
+				idx[mkt][minuteStart(indexTime(m))] = c
 			}
 		}
 		if idx["KOSPI"][d.at(n-1)] == 0 && idx["KOSDAQ"][d.at(n-1)] == 0 {

@@ -18,7 +18,7 @@ const (
 	// 10분까지는 허용하되 그보다 오래된 지수로는 급락 판정을 하지 않습니다.
 	indexPriceMaxAge    = 10 * time.Minute
 	indexPriceMaxFuture = 2 * time.Minute // 시계 오차 허용
-	// 1분봉은 봉 시작 시각 기준이라 최신 봉이 최대 약 1분+제공 지연만큼 오래될 수 있습니다.
+	// 완료된 1분봉의 종료 시각부터 허용하는 최대 지연.
 	indexMinuteMaxAge = 5 * time.Minute
 	// timestamp가 null/지연인 lastPrice를 1분봉 최신 종가와 대조할 때 허용하는 차이(%).
 	// 이 안이면 lastPrice를 유효한 현재가로 보고 우선 사용합니다.
@@ -145,7 +145,7 @@ func freshIndex(t, now time.Time, maxAge time.Duration) bool {
 }
 
 // 1분봉 최신 종가. prices timestamp가 null/지연이라 현재가를 못 쓸 때의 대체값입니다.
-// 봉 timestamp는 봉 시작 시각(공식 스펙)입니다.
+// 대조에는 조회 시각을 넘지 않는 종료 시각만 사용합니다.
 func latestMinuteClose(data any, now time.Time) (float64, time.Time, bool) {
 	var best float64
 	var bestT time.Time
@@ -168,7 +168,7 @@ func latestMinuteClose(data any, now time.Time) (float64, time.Time, bool) {
 
 // 지수 응답 파싱. 두 번째 반환값은 실패 원인 또는 대체 경로를 쓴 경우의 참고 사유입니다.
 // 공식 스펙(openapi 1.2.32): prices는 result 배열, 항목은 symbol/timestamp(nullable)/lastPrice(문자열 십진수).
-// candles는 result.candles 배열(최신순), 항목 timestamp는 봉 시작 시각, 가격은 문자열 십진수입니다.
+// candles는 result.candles 배열(최신순), 1분봉 timestamp는 종료 시각으로 처리하며, 가격은 문자열 십진수입니다.
 func parseIndexQuote(symbol string, prices, daily, minutes any, now time.Time) (*IndexQuote, string) {
 	bad := &IndexQuote{Symbol: symbol, FetchedAt: now.Unix()}
 	today := now.Format("2006-01-02")

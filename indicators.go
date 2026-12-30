@@ -12,8 +12,10 @@ import (
 // Rates in this record are percentages, not fractions. A missing key means unavailable.
 type Indicators struct {
 	bars      quantBars
+	source    minuteEvidence
 	At        int64              `json:"observed_at"`
 	Bar       int64              `json:"bar_start,omitempty"`
+	BarEnd    int64              `json:"bar_end,omitempty"`
 	Market    string             `json:"market"`
 	Estimated bool               `json:"estimated_market,omitempty"`
 	Values    map[string]float64 `json:"values"`
@@ -21,7 +23,38 @@ type Indicators struct {
 type quantBar struct{ h, l, c, v float64 }
 type quantBars map[int64]quantBar
 
+// Keep the source labels independently of the normalized tape. Do not log
+// raw response bodies, request headers or account information.
+type minuteEvidence struct {
+	first, last time.Time
+	lastClose   float64
+	atOpen      bool
+}
+
+func (m *minuteEvidence) observe(open, cutoff, t time.Time, close float64) {
+	if t.Equal(open) {
+		m.atOpen = true
+	}
+	if !t.After(open) || t.After(cutoff) {
+		return
+	}
+	if m.first.IsZero() || t.Before(m.first) {
+		m.first = t
+	}
+	if t.After(m.last) {
+		m.last = t
+		m.lastClose = close
+	}
+}
+
+// Toss 1m timestamps mark the right edge. Keep engine tapes keyed by start.
+// This conversion is specific to minute candles, never trades or daily bars.
+func minuteStart(t time.Time) int64 { return t.Unix() - 60 }
 func readBars(data any, bars quantBars) {
+	decodeMinuteBars(data, bars, nil)
+}
+
+func decodeMinuteBars(data any, bars quantBars, observe func(time.Time, float64)) {
 	for _, item := range indexItems(data, "candles") {
 		m := asMap(item)
 		t := indexTime(m)
@@ -32,7 +65,13 @@ func readBars(data any, bars quantBars) {
 		if t.IsZero() || !positive(l) || !positive(h) || !positive(c) || c < l || c > h || !ok || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 			continue
 		}
-		bars[t.Unix()] = quantBar{h, l, c, v}
+		if t.Second() != 0 || t.Nanosecond() != 0 {
+			continue
+		}
+		if observe != nil {
+			observe(t, c)
+		}
+		bars[minuteStart(t)] = quantBar{h, l, c, v}
 	}
 }
 func (b quantBars) volume5(end int64) (float64, bool) {
@@ -54,6 +93,7 @@ func (q *Indicators) calculate(b quantBars, start, end int64, history []float64,
 		return
 	}
 	q.Bar = end
+	q.BarEnd = end + 60
 	q.bars = b
 	v["close"] = last.c
 	for _, n := range []int64{1, 5, 15, 30} {
@@ -67,7 +107,7 @@ func (q *Indicators) calculate(b quantBars, start, end int64, history []float64,
 			m := asMap(item)
 			p, _ := toFloat(m["closePrice"])
 			if positive(p) {
-				prices[indexTime(m).Unix()] = p
+				prices[minuteStart(indexTime(m))] = p
 			}
 		}
 		if prices[end] > 0 && prices[end-900] > 0 {
@@ -202,6 +242,11 @@ func (e *engine) sample(cfg *Config, sym string) *Indicators {
 	if q != nil {
 		q.At = time.Now().Unix()
 		e.store.quant.Store(sym, q)
+		if m := q.source; !m.last.IsZero() && q.BarEnd > 0 {
+			e.noteOnce("minute-source:"+m.last.Format(time.DateOnly)+":"+sym,
+				fmt.Sprintf("분봉 원본 대조 %s · 개장 정각 라벨 %t · 개장 후 첫 %s · 마지막 %s 종가 %g · 내부 마지막 시작 %s · 완료 %d개",
+					sym, m.atOpen, m.first.Format("15:04:05"), m.last.Format("15:04:05"), m.lastClose, time.Unix(q.Bar, 0).In(kst).Format("15:04:05"), len(q.bars)))
+		}
 	}
 	return q
 }
@@ -221,13 +266,41 @@ func (e *engine) sampleAt(sym string, now time.Time, get func(string, url.Values
 		return get("candles", url.Values{"symbol": {sym}, "interval": {"1m"}, "count": {"200"}, "before": {before.Format(time.RFC3339)}, "adjusted": {"false"}})
 	}
 	b := quantBars{}
-	resp := candles(end)
-	readBars(resp, b)
+	cutoff := end.Add(time.Minute)
+	observe := func(t time.Time, close float64) { q.source.observe(start, cutoff, t, close) }
+	resp := candles(cutoff)
+	decodeMinuteBars(resp, b, observe)
 	if end.Sub(start) >= 200*time.Minute {
-		if next := toString(asMap(apiResult(resp))["nextBefore"]); next != "" {
-			if t, err := time.Parse(time.RFC3339Nano, next); err == nil {
-				readBars(candles(t), b)
+		// A normal KRX session fits two pages. An absent cursor must not
+		// silently discard the open when a full first page was returned.
+		next := end.Add(-199 * time.Minute)
+		if t, err := time.Parse(time.RFC3339Nano, toString(asMap(apiResult(resp))["nextBefore"])); err == nil && t.After(start) && t.Before(end) {
+			next = t
+		}
+		decodeMinuteBars(candles(next), b, observe)
+	}
+	// At most one targeted retry, also covering delayed opening prints.
+	// Only accept actual OHLCV. Never interpolate a missing interval.
+	for ts := end.Unix(); ts >= start.Unix(); ts -= 60 {
+		if _, ok := b[ts]; ok {
+			continue
+		}
+		if resp != nil {
+			extra := quantBars{}
+			decodeMinuteBars(candles(time.Unix(ts+60, 0).In(kst)), extra, observe)
+			for k, bar := range extra {
+				if k >= start.Unix() && k <= ts {
+					if _, seen := b[k]; !seen {
+						b[k] = bar
+					}
+				}
 			}
+		}
+		break
+	}
+	for ts := range b {
+		if ts < start.Unix() || ts > end.Unix() {
+			delete(b, ts)
 		}
 	}
 	q.book(get("orderbook", url.Values{"symbol": {sym}}), now.Add(2*time.Second))
@@ -240,7 +313,7 @@ func (e *engine) sampleAt(sym string, now time.Time, get func(string, url.Values
 		}
 		return q
 	}
-	idx := get("market-indicators/"+market+"/candles", url.Values{"interval": {"1m"}, "count": {"16"}, "before": {end.Format(time.RFC3339)}})
+	idx := get("market-indicators/"+market+"/candles", url.Values{"interval": {"1m"}, "count": {"16"}, "before": {end.Add(time.Minute).Format(time.RFC3339)}})
 	var hist []float64
 	day := now.Format("2006-01-02")
 	cache := volumeCache{day: day, bars: quantBars{}}
@@ -261,7 +334,7 @@ func (e *engine) sampleAt(sym string, now time.Time, get func(string, url.Values
 		if _, ok := cache.bars.volume5(target.Unix()); !ok {
 			before := target.Add(90 * time.Minute)
 			if close := krxDay(d).close; !before.Before(close) {
-				before = close.Add(-time.Minute)
+				before = close
 			}
 			data := candles(before)
 			if data == nil {

@@ -45,7 +45,7 @@ DATA_DIR/universe-shadow 아래 다음 자료가 쌓인다. 저장 시각은 Uni
 | 파일 | 내용 |
 |---|---|
 | YYYY-MM-DD.json | 당일 설정, 종목 모수, 원천, 선별 점수·사유, A 관측 목록, B 고정 목록, C 교체 이력과 예비 명단 |
-| bars/YYYY-MM-DD/종목코드.json | 분봉 시작 Unix 초별 고가·저가·종가·거래량. 과거 동일 시간대 거래량 계산에도 사용 |
+| bars-v2/YYYY-MM-DD/종목코드.json | 분봉 시작 Unix 초별 고가·저가·종가·거래량. 과거 동일 시간대 거래량 계산에도 사용 |
 | YYYY-MM-DD-events.json | 그룹별 신호·차단, 편입·제외 사건 및 이후 가격 경로 요약 |
 | YYYY-MM-DD-report.json | 시간별 후보 수, 교체 수, 그룹별 신호와 차단 사유, 15·30·60분 성과 |
 

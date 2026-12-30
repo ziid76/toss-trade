@@ -31,7 +31,7 @@ func TestSampleAtTossPages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !ts.Before(now.Truncate(time.Minute)) {
+		if ts.After(now.Truncate(time.Minute)) {
 			t.Fatal("unfinished bar", ts)
 		}
 		n := 200
@@ -73,7 +73,7 @@ func TestQuantIndicators(t *testing.T) {
 	at := func(d time.Time, p string) any {
 		return map[string]any{"timestamp": d.Format(time.RFC3339), "closePrice": p}
 	}
-	index := map[string]any{"result": map[string]any{"candles": []any{at(now, "101"), at(now.Add(-15*time.Minute), "100")}}}
+	index := map[string]any{"result": map[string]any{"candles": []any{at(now.Add(time.Minute), "101"), at(now.Add(-14*time.Minute), "100")}}}
 	q := &Indicators{Values: map[string]float64{}}
 	q.calculate(bars, base.Unix(), now.Unix(), []float64{20, 25, 30}, index)
 	price := func(p string) any { return map[string]any{"price": p} }
@@ -108,7 +108,7 @@ func TestQuantCandleDecode(t *testing.T) {
 	b := quantBars{}
 	m := map[string]any{"timestamp": "2026-12-17T09:11:00+09:00", "closePrice": "100", "highPrice": "102", "lowPrice": "98", "volume": "123"}
 	readBars(map[string]any{"result": map[string]any{"candles": []any{m, m, nil}}}, b)
-	if len(b) != 1 || b[indexTime(m).Unix()].v != 123 {
+	if len(b) != 1 || b[indexTime(m).Unix()-60].v != 123 {
 		t.Fatal(b)
 	}
 }
@@ -152,5 +152,75 @@ func TestQuantPartialCloseAndReport(t *testing.T) {
 	}
 	if s.latestIndicators(sig.Symbol, now.Unix()+121) != nil {
 		t.Fatal("stale")
+	}
+}
+
+// Reproduce the 09:23 missing-open pattern with synthetic OHLCV. The two
+// 09:22 closes are from observed indicators; the next close is a test value.
+func TestCompletedMinuteAlignment(t *testing.T) {
+	for _, tc := range []struct {
+		sym     string
+		close   float64
+		gap     int
+		recover bool
+	}{
+		{"178320", 35850, 0, false}, {"009830", 27250, 0, false},
+		{"178320", 35850, 7, true}, {"009830", 27250, 7, false},
+	} {
+		t.Run(tc.sym, func(t *testing.T) {
+			e, _ := testEngine(t)
+			start := time.Date(2026, 12, 30, 9, 0, 0, 0, kst)
+			now := start.Add(23*time.Minute + 2*time.Second)
+			calls := 0
+			get := func(path string, q url.Values) any {
+				if path != "candles" || q.Get("interval") != "1m" {
+					return nil
+				}
+				calls++
+				before, err := time.Parse(time.RFC3339, q.Get("before"))
+				want := 23
+				if calls == 2 {
+					want = tc.gap
+				}
+				if err != nil || !before.Equal(start.Add(time.Duration(want)*time.Minute)) {
+					t.Fatalf("request %d: %v", calls, before)
+				}
+				var rows []any
+				for n := 24; n >= 0; n-- {
+					if n == tc.gap && (!tc.recover || calls == 1) {
+						continue
+					}
+					price := tc.close
+					if n == 0 || n == 24 {
+						price = 90000
+					}
+					if n == 23 {
+						price += 100
+					}
+					rows = append(rows, map[string]any{"timestamp": start.Add(time.Duration(n) * time.Minute).Format(time.RFC3339), "closePrice": price, "highPrice": price + 1, "lowPrice": price - 1, "volume": "10"})
+				}
+				return map[string]any{"result": map[string]any{"candles": rows}}
+			}
+			x := e.sampleAt(tc.sym, now, get)
+			if x == nil || !x.source.first.Equal(start.Add(time.Minute)) || !x.source.last.Equal(start.Add(23*time.Minute)) || x.source.atOpen != (tc.gap != 0) || x.source.lastClose != tc.close+100 {
+				t.Fatalf("source labels: %+v", x)
+			}
+			if x == nil || x.Bar != start.Unix()+22*60 || x.BarEnd != start.Unix()+23*60 || x.Values["close"] != tc.close+100 || x.bars[x.Bar-60].c != tc.close {
+				t.Fatal(x)
+			}
+			if x.bars[start.Unix()].c != tc.close || x.bars[x.Bar+60].c != 0 || x.bars[start.Unix()-60].c != 0 {
+				t.Fatal("wrong session boundary")
+			}
+			if tc.gap == 0 && calls != 1 || tc.gap != 0 && calls != 2 {
+				t.Fatal(calls)
+			}
+			if tc.gap > 0 && !tc.recover {
+				if len(x.bars) != 22 || x.Values["vwap"] != 0 || x.bars[start.Unix()+360].c != 0 {
+					t.Fatal("gap silently filled")
+				}
+			} else if len(x.bars) != 23 || x.Values["vwap"] == 0 {
+				t.Fatal("lost completed bars", x)
+			}
+		})
 	}
 }
